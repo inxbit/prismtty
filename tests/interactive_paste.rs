@@ -28,6 +28,9 @@ const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CAPTURE_BYTE_LIMIT: usize = 1024 * 1024;
 const CLEANUP_WAIT_LIMIT: Duration = Duration::from_secs(2);
 const THREAD_JOIN_LIMIT: Duration = Duration::from_millis(250);
+/// How long a PTY test waits for its child to exit and its output to end
+/// before it fails as a timeout.
+const COMPLETION_LIMIT: Duration = Duration::from_secs(30);
 
 struct PtyChildGuard {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -45,6 +48,28 @@ impl PtyChildGuard {
 
     fn pid(&self) -> libc::pid_t {
         self.pid
+    }
+
+    /// Whether the child has exited. It is not reaped here, so its pid stays
+    /// this test's until `terminate_and_wait` reaps it.
+    fn has_exited(&self) -> bool {
+        if self.child.is_none() {
+            return true;
+        }
+        // SAFETY: siginfo_t is plain data, for which all zero bytes are valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid siginfo_t for waitid to write; WNOWAIT
+        // leaves the child waitable, and the pid is this test's own child.
+        let checked = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        // SAFETY: waitid filled `info` (or left it zeroed with WNOHANG).
+        checked != 0 || unsafe { info.si_pid() } != 0
     }
 
     fn terminate_and_wait(&mut self) {
@@ -261,6 +286,28 @@ impl PtySession {
 
     fn capture(&self) -> &CaptureTask {
         &self.capture
+    }
+
+    /// All the output, once the child has exited and the capture has read
+    /// the PTY to its end. A run that takes longer than `COMPLETION_LIMIT`
+    /// fails as a timeout, with what had arrived, and is never compared as
+    /// if it were the whole output.
+    fn output_at_exit(&mut self, what: &str) -> Vec<u8> {
+        let deadline = Instant::now() + COMPLETION_LIMIT;
+        let exited = wait_for_condition(COMPLETION_LIMIT, || self.child.has_exited());
+        let finished = self.capture.finished_flag();
+        let out = self
+            .capture
+            .wait_until(deadline.saturating_duration_since(Instant::now()), |_| {
+                finished.load(Ordering::Acquire)
+            });
+        assert!(
+            exited && finished.load(Ordering::Acquire),
+            "TIMED OUT after {COMPLETION_LIMIT:?}: {what} (child exited: {exited}, PTY read to its end: {}); output so far: {:?}",
+            finished.load(Ordering::Acquire),
+            String::from_utf8_lossy(&out)
+        );
+        out
     }
 }
 
@@ -1241,21 +1288,6 @@ fn quiet_piped_output_tail_is_visible_after_holdback() {
 /// the highlight closes before the whole CSI and opens again after it.
 #[test]
 fn a_line_end_in_a_raw_9b_sequence_leaves_the_highlight_as_the_locale_reads_it() {
-    let home = tempfile::tempdir().expect("scratch home");
-    let runtime = home.path().join("runtime");
-    std::fs::create_dir(&runtime).expect("runtime dir");
-    std::fs::set_permissions(
-        &runtime,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .expect("runtime dir mode");
-    let config = home.path().join("rules.yml");
-    std::fs::write(
-        &config,
-        "rules:\n  - description: failure\n    regex: 'failed'\n    color: f#ff0000\n",
-    )
-    .expect("config");
-
     const RED: &str = "\x1b[38;2;255;0;0m";
     let utf8_minimal = "failed\x1b[39m\u{9b}3\r\n1mnext".to_string();
     let utf8_full = "failed\x1b[0m\x1b[7m\u{9b}3\r\n1mnext".to_string();
@@ -1289,32 +1321,15 @@ fn a_line_end_in_a_raw_9b_sequence_leaves_the_highlight_as_the_locale_reads_it()
             .map(|c| if c == '\u{9b}' { 0x9b } else { c as u8 })
             .collect();
         let expected = expected.as_slice();
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("openpty");
-        let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
-        builder.env("LC_ALL", locale);
-        builder.env("HOME", home.path());
-        builder.env("XDG_CONFIG_HOME", home.path());
-        builder.env("PRISMTTY_RUNTIME_DIR", &runtime);
-        builder.arg("-c");
-        builder.arg(&config);
-        builder.args(["--rgb", "--no-auto-detect", "--no-dynamic-profile"]);
-        builder.args(flags);
-        builder.args(["sh", "-c"]);
-        builder.arg(format!("printf '\\033[7mfailed{printed}next\\033[0m\\n'"));
-
-        let child = pair.slave.spawn_command(builder).expect("spawn ptty");
-        drop(pair.slave);
-        let session = PtySession::new(child, &*pair.master);
-        let out = session
-            .capture()
-            .wait_until(Duration::from_secs(5), |out| contains_bytes(out, b"next"));
+        // The input arrives in one read, so the highlight cannot depend on
+        // how it falls into reads.
+        let out = printf_on_a_pty_with_rules(
+            OnPty::Stdout,
+            &[("LC_ALL", locale)],
+            flags,
+            &format!("\\033[7mfailed{printed}next\\033[0m\\n"),
+            "rules:\n  - description: failure\n    regex: 'failed'\n    color: f#ff0000\n",
+        );
 
         assert!(
             contains_bytes(&out, expected),
@@ -1325,16 +1340,21 @@ fn a_line_end_in_a_raw_9b_sequence_leaves_the_highlight_as_the_locale_reads_it()
     }
 }
 
+/// The rules file that paints `rule` in its color: `WARN` black on yellow,
+/// anything else red.
+fn rules_painting(rule: &str) -> String {
+    let color = if rule == "WARN" {
+        "b#ffff00 f#000000"
+    } else {
+        "f#ff0000"
+    };
+    format!("rules:\n  - description: rule\n    regex: '{rule}'\n    color: {color}\n")
+}
+
 /// Runs `ptty` around `sh -c "printf <format>"` on a PTY this test creates,
-/// with `rule` painted in its color, and returns the output once it is at
-/// least `expected_len` bytes long or five seconds have passed.
-fn ptty_printf_output(
-    locale: &str,
-    full_reset: bool,
-    rule: &str,
-    format: &str,
-    expected_len: usize,
-) -> Vec<u8> {
+/// with `rule` painted in its color, and returns all the output once `ptty`
+/// has exited and its PTY has closed.
+fn ptty_printf_output(locale: &str, full_reset: bool, rule: &str, format: &str) -> Vec<u8> {
     let home = tempfile::tempdir().expect("scratch home");
     let runtime = home.path().join("runtime");
     std::fs::create_dir(&runtime).expect("runtime dir");
@@ -1344,16 +1364,7 @@ fn ptty_printf_output(
     )
     .expect("runtime dir mode");
     let config = home.path().join("rules.yml");
-    let color = if rule == "WARN" {
-        "b#ffff00 f#000000"
-    } else {
-        "f#ff0000"
-    };
-    std::fs::write(
-        &config,
-        format!("rules:\n  - description: rule\n    regex: '{rule}'\n    color: {color}\n"),
-    )
-    .expect("config");
+    std::fs::write(&config, rules_painting(rule)).expect("config");
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -1377,10 +1388,8 @@ fn ptty_printf_output(
     builder.arg(format!("printf '{format}'"));
     let child = pair.slave.spawn_command(builder).expect("spawn ptty");
     drop(pair.slave);
-    let session = PtySession::new(child, &*pair.master);
-    session
-        .capture()
-        .wait_until(Duration::from_secs(5), |out| out.len() >= expected_len)
+    let mut session = PtySession::new(child, &*pair.master);
+    session.output_at_exit(&format!("ptty around printf '{format}', {locale}"))
 }
 
 /// A raw 9B sequence that ends in a command saving the rendition (`s`, mode
@@ -1427,14 +1436,44 @@ fn a_raw_9b_sequence_with_the_highlight_closed_before_it_keeps_its_bytes() {
         ("C", true, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b\x0d\x0as\x1b[38;2;255;0;0m\x1b[0m\x1b[7mnext\x1b[0m\x0d\x0a"),
         ("C", true, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aK\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
     ];
+    // Exact bytes are compared where the input arrives in one read: printf
+    // into prismtty's standard input, with the PTY as its standard output.
     for (locale, full_reset, rule, format, expected) in RELEASE_RAW_9B_FAMILY {
-        let out = ptty_printf_output(locale, *full_reset, rule, format, expected.len());
+        let flags: &[&str] = if *full_reset {
+            &["--no-minimal-reset"]
+        } else {
+            &[]
+        };
+        let out = printf_on_a_pty_with_rules(
+            OnPty::Stdout,
+            &[("LC_ALL", locale)],
+            flags,
+            format,
+            &rules_painting(rule),
+        );
         assert!(
             out == *expected,
             "{locale} full reset {full_reset}: {format}\n  got {:?}\n want {:?}",
             String::from_utf8_lossy(&out),
             String::from_utf8_lossy(expected)
         );
+    }
+    // Wrapped, with nothing highlighted, so how the child's output falls
+    // into reads cannot change the bytes: they pass as they came.
+    for locale in ["en_US.UTF-8", "C"] {
+        for full_reset in [false, true] {
+            let out = ptty_printf_output(
+                locale,
+                full_reset,
+                "nomatch",
+                "\\033[7mplain\\233\\nsnext\\033[0m\\n",
+            );
+            assert!(
+                out == b"\x1b[7mplain\x9b\r\nsnext\x1b[0m\r\n",
+                "{locale} full reset {full_reset}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
     }
 }
 
@@ -1452,7 +1491,7 @@ fn prompt_background_ends_where_the_program_ends_it() {
     for (full_reset, reset) in [(false, "\x1b[39m"), (true, "\x1b[0m")] {
         let expected =
             format!("\x1b[44mR1#\x1b[49m {reset}show int\r\r\nnext output here\r\r\nR1#");
-        let out = ptty_printf_output("en_US.UTF-8", full_reset, "nomatch", format, expected.len());
+        let out = ptty_printf_output("en_US.UTF-8", full_reset, "nomatch", format);
         assert!(
             out == expected.as_bytes(),
             "full reset {full_reset}\n  got {:?}\n want {:?}",
@@ -1483,9 +1522,26 @@ enum OnPty {
 
 /// Puts the output of `printf <format>` through prismtty on a PTY this test
 /// creates, with `up` painted green, in an environment that holds only the
-/// given locale variables, and returns what reached the PTY when it closes or
-/// after five seconds.
+/// given locale variables, and returns all that reached the PTY once the
+/// child has exited and the PTY has closed.
 fn printf_on_a_pty(how: OnPty, locale: &[(&str, &str)], flags: &[&str], format: &str) -> Vec<u8> {
+    printf_on_a_pty_with_rules(
+        how,
+        locale,
+        flags,
+        format,
+        "rules:\n  - description: up\n    regex: '\\bup\\b'\n    color: f#00ff00\n",
+    )
+}
+
+/// `printf_on_a_pty` with the rules file `rules`.
+fn printf_on_a_pty_with_rules(
+    how: OnPty,
+    locale: &[(&str, &str)],
+    flags: &[&str],
+    format: &str,
+    rules: &str,
+) -> Vec<u8> {
     let home = tempfile::tempdir().expect("scratch home");
     let runtime = home.path().join("runtime");
     std::fs::create_dir(&runtime).expect("runtime dir");
@@ -1495,11 +1551,7 @@ fn printf_on_a_pty(how: OnPty, locale: &[(&str, &str)], flags: &[&str], format: 
     )
     .expect("runtime dir mode");
     let config = home.path().join("rules.yml");
-    std::fs::write(
-        &config,
-        "rules:\n  - description: up\n    regex: '\\bup\\b'\n    color: f#00ff00\n",
-    )
-    .expect("config");
+    std::fs::write(&config, rules).expect("config");
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -1542,11 +1594,8 @@ fn printf_on_a_pty(how: OnPty, locale: &[(&str, &str)], flags: &[&str], format: 
     }
     let child = pair.slave.spawn_command(builder).expect("spawn prismtty");
     drop(pair.slave);
-    let session = PtySession::new(child, &*pair.master);
-    let finished = session.capture().finished_flag();
-    session
-        .capture()
-        .wait_until(Duration::from_secs(5), |_| finished.load(Ordering::Acquire))
+    let mut session = PtySession::new(child, &*pair.master);
+    session.output_at_exit(&format!("{how:?} printf '{format}', {locale:?}, {flags:?}"))
 }
 
 const UTF8_LOCALES_ON_A_PTY: &[&[(&str, &str)]] = &[
@@ -1570,14 +1619,26 @@ const EIGHT_BIT_LOCALES_ON_A_PTY: &[&[(&str, &str)]] = &[
 #[test]
 fn a_stray_raw_c1_byte_reaches_a_terminal_as_the_locale_reads_it() {
     const UP: &[u8] = b"\x1b[38;2;0;255;0mup";
-    let stav = "Stav: dr\\236\\355, rest of line up\\nnext up\\n";
     for how in [OnPty::Stdout, OnPty::Wrapped] {
+        // Wrapped, the child's output can fall into reads in any way, so
+        // nothing there is highlighted and the bytes pass as they came.
+        let (stav, after_byte, next): (_, &[u8], &[u8]) = match how {
+            OnPty::Stdout => (
+                "Stav: dr\\236\\355, rest of line up\\nnext up\\n",
+                &[b"Stav: dr\x9e\xed, rest of line ".as_slice(), UP].concat(),
+                &[b"next ".as_slice(), UP].concat(),
+            ),
+            OnPty::Wrapped => (
+                "Stav: dr\\236\\355, rest of line\\nnext\\n",
+                b"Stav: dr\x9e\xed, rest of line\r\nnext\r\n",
+                b"next",
+            ),
+        };
         for flags in [&[][..], &["--sanitize"][..]] {
             for locale in UTF8_LOCALES_ON_A_PTY {
                 let out = printf_on_a_pty(how, locale, flags, stav);
-                let kept = [b"Stav: dr\x9e\xed, rest of line ".as_slice(), UP].concat();
                 assert!(
-                    contains_bytes(&out, &kept) && contains_bytes(&out, &[b"next ", UP].concat()),
+                    contains_bytes(&out, after_byte) && contains_bytes(&out, next),
                     "{how:?} {flags:?} {locale:?}: {:?}",
                     String::from_utf8_lossy(&out)
                 );
