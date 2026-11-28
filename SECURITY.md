@@ -90,15 +90,20 @@ examples that preserve only the token shape needed to reproduce the issue.
   UTF-8. Without a UTF-8 locale a raw `9B` is read as the control an 8-bit
   terminal runs, and a color it sets is written back in the 7-bit form after
   a highlight. In a UTF-8 locale the color PrismTTY restores after a
-  highlight is not taken from the UTF-8 form `C2 9B` either, because
-  terminals that read UTF-8 do not agree on running it. On one that runs
-  it, a style that form turns on is not restored after a highlight, and one
-  it turns off, by a reset, a soft reset or a cursor restore, can come back
-  there; one that prints it gets no new live control from a restore. The
-  prompt-echo handling and the choice to close a highlight before a line
-  end do read that form: a style it may have set is ended after a prompt
-  like any other, and on a terminal that printed it the off ends a style
-  that is not there, which changes nothing.
+  highlight is not taken from any sequence in the UTF-8 form `C2 9B`
+  either, because terminals that read UTF-8 do not agree on running it.
+  On one that runs it, a style such a sequence turns on is not restored
+  after a highlight, and one it turns off, by a reset, a soft reset or a
+  cursor restore, can come back there; its cursor save and restore
+  (`C2 9B s`, `C2 9B u`) and its alternate-screen switches
+  (`C2 9B ?1049h`, `C2 9B ?1049l`) are not followed either, so the color
+  restored after them can be the wrong saved one. One that prints it gets
+  no new live control from a restore. The prompt-echo handling and the
+  choice to close a highlight before a line end do read that form, so a
+  style it may have set is ended after a prompt like any other. On a
+  terminal that printed it, the off for a style that only such a sequence
+  opened ends a style that is not there, which changes nothing; an off can
+  also end a style an ordinary SGR set, as the removed reset would have.
 - By default PrismTTY reads an ESC followed by a byte from 80 up as an ESC
   that ends before that byte. A terminal like xterm ignores an invalid byte
   there and still holds the ESC open, and output PrismTTY adds can then

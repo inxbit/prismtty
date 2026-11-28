@@ -29,8 +29,12 @@ All notable changes to PrismTTY are documented here.
   set is not restored after a highlight and one it ended can come back
   there: for `ESC[7m failed C2 9B 3 LF 1m next` with `failed` highlighted,
   PrismTTY ends the highlight with `ESC[39m` where 1.5.1 wrote `ESC[31m`.
-  The prompt-echo handling and the choice to close a highlight before a
-  line end still read that form, as 1.5.1 does.
+  Its cursor save and restore and its alternate-screen switches are not
+  followed either, so on such a terminal the color restored after them can
+  be the wrong saved one: for `ESC[34m C2 9B ?1049h ESC[31m C2 9B ?1049l`
+  and then a highlighted word, PrismTTY restores red where 1.5.1 restored
+  blue. The prompt-echo handling and the choice to close a highlight
+  before a line end still read that form, as 1.5.1 does.
 
 ### Known limits
 
