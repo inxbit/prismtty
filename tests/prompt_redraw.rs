@@ -1806,9 +1806,10 @@ fn pty_text_past_ascii_is_judged_by_the_locale_review_84() {
             String::from_utf8_lossy(&run.renders)
         );
     }
-    let invalid: [(&str, &[&[u8]]); 2] = [
+    let invalid: [(&str, &[&[u8]]); 3] = [
         ("a lone FF", &[b"x\xffy", read]),
         ("a cut lead byte", &[b"x\xc3y", read]),
+        ("a lead byte cut off by a control", &[b"x\xc3\x1b[1m", read]),
     ];
     for (name, reads) in invalid {
         let run = pty_reads(5, 40, &[], reads);
