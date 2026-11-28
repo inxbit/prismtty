@@ -3765,8 +3765,8 @@ struct NativeSgrState {
     /// not touch it, so nothing clears this.
     sgr_stack_used: bool,
     /// This state as 1.4.1 tracks it, without the prompt-echo offs written
-    /// since the two last agreed; `None` while they agree. It is taken over
-    /// at the first use of the SGR stack.
+    /// since the two last agreed; `None` while they agree, in both views
+    /// (`encoded_csi`). It is taken over at the first use of the SGR stack.
     without_offs: Option<Box<NativeSgrState>>,
     /// Set on the copy in `encoded_csi`, which also takes rendition from the
     /// UTF-8 form `C2 9B` in a UTF-8 locale.
@@ -3800,20 +3800,25 @@ impl NativeSgrState {
                 *self = *without_offs;
             }
             self.sgr_stack_used = true;
-            return;
+        } else if !encoded_csi {
+            // In a UTF-8 locale no rendition is taken from the UTF-8 form
+            // `C2 9B`: terminals that read UTF-8 do not agree on running it,
+            // and a color taken from one that shows it as text would come
+            // back as a live `ESC [` control after a highlight.
+            // `encoded_csi` keeps it.
+            self.apply_to_rendition(bytes);
         }
-        // In a UTF-8 locale no rendition is taken from the UTF-8 form `C2 9B`:
-        // terminals that read UTF-8 do not agree on running it, and a color
-        // taken from one that shows it as text would come back as a live
-        // `ESC [` control after a highlight. `encoded_csi` keeps it.
-        if encoded_csi {
-            return;
-        }
+        self.drop_copies_that_agree();
+    }
+
+    /// Runs `bytes` on this view's rendition, saved renditions and screen.
+    fn apply_to_rendition(&mut self, bytes: &[u8]) {
         match bytes {
             _ if escape_final_byte(bytes) == Some(b'c') => {
                 *self = Self {
                     sgr_stack_used: self.sgr_stack_used,
                     without_offs: self.without_offs.take(),
+                    reads_encoded_csi: self.reads_encoded_csi,
                     ..Self::default()
                 };
             }
@@ -3845,10 +3850,16 @@ impl NativeSgrState {
                 None => self.rendition.apply_sequence(bytes),
             },
         }
+    }
+
+    /// Drops `without_offs` once it holds what this state holds in both
+    /// views, and `encoded_csi` once it holds what the main view holds, so
+    /// each copy is kept exactly while it differs.
+    fn drop_copies_that_agree(&mut self) {
         if self
             .without_offs
             .as_deref()
-            .is_some_and(|without_offs| without_offs.agrees_with(self))
+            .is_some_and(|without_offs| without_offs.agrees_in_both_views_with(self))
         {
             self.without_offs = None;
         }
@@ -3859,6 +3870,17 @@ impl NativeSgrState {
         {
             self.encoded_csi = None;
         }
+    }
+
+    /// This state as a terminal that also runs `C2 9B` holds it.
+    fn encoded_view(&self) -> &Self {
+        self.encoded_csi.as_deref().unwrap_or(self)
+    }
+
+    /// Whether `other` holds what this state holds in the main view and in
+    /// the view that also reads `C2 9B`.
+    fn agrees_in_both_views_with(&self, other: &Self) -> bool {
+        self.agrees_with(other) && self.encoded_view().agrees_with(other.encoded_view())
     }
 
     /// A copy of this state that also takes rendition from `C2 9B`.
@@ -3890,6 +3912,7 @@ impl NativeSgrState {
         if let Some(encoded) = self.encoded_csi.as_deref_mut() {
             encoded.rendition.apply_sequence(off);
         }
+        self.drop_copies_that_agree();
     }
 
     /// Follows a prompt-echo line written as `written`, which may begin
@@ -3916,7 +3939,7 @@ impl NativeSgrState {
         }
         if self.sgr_stack_used && !stack_used {
             *self = untouched;
-        } else if !untouched.agrees_with(self) {
+        } else if !untouched.agrees_in_both_views_with(self) {
             self.without_offs = Some(Box::new(untouched));
         }
     }
