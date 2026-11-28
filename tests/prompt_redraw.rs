@@ -1187,6 +1187,37 @@ fn reads_after_a_string_holding_a_control_stay_on_the_bypass_review_82() {
     }
 }
 
+/// To a terminal that reads 8-bit bytes, a byte from 80 to 9F is a C1
+/// control even inside what UTF-8 reads as one character: `E2 80 9B` is
+/// U+201B in UTF-8 and a CSI to such a terminal, so `?2l` after it selects
+/// VT52 mode. While the terminal is not known to read UTF-8, as here, text
+/// past ASCII in any read keeps the session on the bypass.
+#[test]
+fn reads_after_text_past_ascii_stay_on_the_bypass_while_the_terminal_may_read_8_bit_bytes_review_84()
+ {
+    let read: &[u8] = b"error\r\n\x1b[1GR# ";
+    let cases: [(&str, &[&[u8]]); 6] = [
+        (
+            "a CSI inside U+201B, then VT52 mode",
+            &[b"\xe2\x80\x9b?2l", read],
+        ),
+        (
+            "a CSI inside U+26DB, then VT52 mode",
+            &[b"\xe2\x9b\x9b?2l", read],
+        ),
+        ("reverse index inside U+014D", &[b"\xc5\x8d", read]),
+        ("a letter past ASCII", &["caf\u{e9}".as_bytes(), read]),
+        (
+            "the CSI and VT52 mode split across reads",
+            &[b"\xe2\x80", b"\x9b?2l", read],
+        ),
+        ("a letter split across reads", &[b"x\xc3", b"\xa9y", read]),
+    ];
+    for (name, reads) in cases {
+        assert_bypassed_on(name, 6, 24, reads);
+    }
+}
+
 /// Accepted limit: the lines are colored when they are written, and a later
 /// read that goes back into one and rewrites only part of it without
 /// erasing leaves color on the rest. Pinned so a change to it is seen.
@@ -1308,6 +1339,18 @@ fn run_in_pty_with(
     script: &str,
     during: impl FnOnce(&dyn portable_pty::MasterPty, &Path),
 ) -> Run {
+    run_in_pty_in("en_US.UTF-8", rows, cols, extra, script, during)
+}
+
+/// As [`run_in_pty_with`], with prismtty in the locale `lang`.
+fn run_in_pty_in(
+    lang: &str,
+    rows: u16,
+    cols: u16,
+    extra: &[&str],
+    script: &str,
+    during: impl FnOnce(&dyn portable_pty::MasterPty, &Path),
+) -> Run {
     let dir = tempfile::tempdir().expect("tempdir");
     let home = dir.path().join("home");
     let runtime = dir.path().join("rt");
@@ -1336,7 +1379,7 @@ fn run_in_pty_with(
     builder.env("PRISMTTY_RUNTIME_DIR", &runtime);
     builder.env("PATH", "/usr/bin:/bin");
     builder.env("TERM", "xterm-256color");
-    builder.env("LANG", "en_US.UTF-8");
+    builder.env("LANG", lang);
     builder.env("FIFOS", dir.path());
     builder.args(["-c"]);
     builder.arg(&config);
@@ -1640,12 +1683,17 @@ fn pty_a_unicode_prompt_followed_by_an_erase_keeps_the_bypass_review_79() {
 /// The reads written by the child one after another, each in one write,
 /// in a PTY `rows` by `cols`.
 fn pty_reads(rows: u16, cols: u16, extra: &[&str], reads: &[&[u8]]) -> Run {
+    pty_reads_in("en_US.UTF-8", rows, cols, extra, reads)
+}
+
+/// As [`pty_reads`], with prismtty in the locale `lang`.
+fn pty_reads_in(lang: &str, rows: u16, cols: u16, extra: &[&str], reads: &[&[u8]]) -> Run {
     let script = reads
         .iter()
         .map(|read| printf_script(read).replace("; sleep 0.2", "; sleep 0.3"))
         .collect::<Vec<_>>()
         .join("; ");
-    let run = run_in_pty_with(rows, cols, extra, &script, |_, _| {});
+    let run = run_in_pty_in(lang, rows, cols, extra, &script, |_, _| {});
     assert_eq!(
         run.reads.len(),
         reads.len(),
@@ -1720,6 +1768,62 @@ fn pty_local_echo_keeps_every_read_on_the_bypass_review_82() {
         "{:?}",
         String::from_utf8_lossy(&run.renders)
     );
+}
+
+/// The command line takes the terminal's decoding from the locale. In the C
+/// locale text past ASCII in an earlier read keeps the session on the bypass,
+/// whatever UTF-8 would make of it; under a UTF-8 locale invalid UTF-8 does,
+/// and valid UTF-8 text, a character split across reads included, does not.
+#[test]
+fn pty_text_past_ascii_is_judged_by_the_locale_review_84() {
+    let read: &[u8] = b"error\r\n\x1b[1GR# ";
+    let c_locale: [(&str, &[&[u8]]); 4] = [
+        (
+            "a CSI inside U+201B, then VT52 mode",
+            &[b"\xe2\x80\x9b?2l", read],
+        ),
+        (
+            "a CSI inside U+26DB, then VT52 mode",
+            &[b"\xe2\x9b\x9b?2l", read],
+        ),
+        ("reverse index inside U+014D", &[b"\xc5\x8d", read]),
+        ("split across reads", &[b"\xe2\x80", b"\x9b?2l", read]),
+    ];
+    for (name, reads) in c_locale {
+        let run = pty_reads_in("C", 5, 40, &[], reads);
+        assert_eq!(
+            run.renders,
+            reads.concat(),
+            "C locale, {name}: {:?}",
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
+    let invalid: [(&str, &[&[u8]]); 2] = [
+        ("a lone FF", &[b"x\xffy", read]),
+        ("a cut lead byte", &[b"x\xc3y", read]),
+    ];
+    for (name, reads) in invalid {
+        let run = pty_reads(5, 40, &[], reads);
+        assert_eq!(
+            run.renders,
+            reads.concat(),
+            "UTF-8 locale, {name}: {:?}",
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
+    let valid: [(&str, &[&[u8]]); 3] = [
+        ("a letter past ASCII", &["caf\u{e9}".as_bytes(), read]),
+        ("a letter split across reads", &[b"x\xc3", b"\xa9y", read]),
+        ("U+201B and ?2l as text", &[b"\xe2\x80\x9b?2l", read]),
+    ];
+    for (name, reads) in valid {
+        let run = pty_reads(5, 40, &[], reads);
+        assert!(
+            contains(&run.renders, b"\x1b[38;2;255;0;0m"),
+            "UTF-8 locale, {name}: {:?}",
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
 }
 
 #[test]
