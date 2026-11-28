@@ -4090,8 +4090,8 @@ const CONTROL_TABLE: &[TableEntry] = &[
     followed(Form::Bytes(b"\x1b%G"), "DOCS: back to UTF-8"),
     followed(
         Form::Bytes(b"\x1bc"),
-        "RIS: resets the followed states, but not a decoding switch nor a \
-         control off the table seen before it",
+        "RIS: resets the followed states but the decoding switch and national \
+         character sets, and clears nothing seen off the table before it",
     ),
 ];
 
@@ -4265,22 +4265,24 @@ fn listed_text_control(byte: u8) -> bool {
         .any(|entry| matches!(entry.form, Form::C0(listed) if listed == byte))
 }
 
-/// The guard over everything PrismTTY has seen since it started or since
-/// the last RIS: whether a control off [`CONTROL_TABLE`] came, and the
-/// states that the table's followed controls leave, under which a line
-/// feed, a backward move or text past the margin can land on a cell that is
-/// already drawn: a scroll region that is not the whole screen (a cursor
-/// below it stays on the last row when a line feed comes), left and right
-/// margins (mode 69), reverse wraparound (modes 45 and 1045: BS and `CSI D`
-/// at the first column step back onto the row above), autowrap off (mode 7:
-/// text past the margin overwrites the last column), insert mode (text
-/// shifts the prompt right), and a decoding other than UTF-8.
+/// The guard over everything PrismTTY has seen since it started: whether a
+/// control off [`CONTROL_TABLE`] or text that is not inert came, which no
+/// later control clears, and the states that the table's followed controls
+/// leave, under which a line feed, a backward move or text past the margin
+/// can land on a cell that is already drawn: a scroll region that is not
+/// the whole screen (a cursor below it stays on the last row when a line
+/// feed comes), left and right margins (mode 69), reverse wraparound (modes
+/// 45 and 1045: BS and `CSI D` at the first column step back onto the row
+/// above), autowrap off (mode 7: text past the margin overwrites the last
+/// column), insert mode (text shifts the prompt right), and a decoding other
+/// than UTF-8 or national character sets (mode 42).
 ///
 /// A followed state is set by any listed form that may set it, a mode
 /// number at any position or past what a terminal keeps included, and
 /// cleared only by its exact reset within the first `MAX_RESET_PARAMETERS`,
-/// or by RIS. The terminal is taken to start in the default modes; a mode it
-/// was already in is not seen.
+/// or by RIS, which leaves the decoding switch and national character sets
+/// as they are. The terminal is taken to start in the default modes; a mode
+/// it was already in is not seen.
 ///
 /// Xterm keeps one scroll region for both screens (`top_marg` and `bot_marg`
 /// in its `TScreen`, which a switch of screens leaves alone), and that is
@@ -4289,9 +4291,10 @@ fn listed_text_control(byte: u8) -> bool {
 /// it.
 #[derive(Clone, Debug, Default)]
 struct LayoutModes {
-    /// A control off [`CONTROL_TABLE`] came, or a save of the cursor while a
-    /// followed state was hazardous, or output reached the terminal outside
-    /// the highlighter. Nothing clears it during the session.
+    /// A control off [`CONTROL_TABLE`] came, or text that is not inert
+    /// ([`text_is_inert`]), or a save of the cursor while a followed state
+    /// was hazardous, or output reached the terminal outside the
+    /// highlighter. Nothing clears it during the session.
     unlisted_control: bool,
     scroll_region: ScrollRegion,
     /// The main screen's region on a terminal that keeps one for each
