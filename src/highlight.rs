@@ -3825,18 +3825,19 @@ const fn followed(form: Form, reason: &'static str) -> TableEntry {
 }
 
 /// The controls a read may follow and still be promoted: each one PrismTTY
-/// has seen since it started, or since the last RIS, must be on this table.
-/// Any other control, known or not, keeps every later read on the bypass
-/// until RIS: a private mode, an ANSI mode, an escape, a CSI final, a
+/// has seen since it started must be on this table, and its text must be
+/// inert ([`text_is_inert`]). Any other control, known or not, keeps every
+/// later read on the bypass for the rest of the session, RIS after it
+/// included: a private mode, an ANSI mode, an escape, a CSI final, a
 /// private marker or an intermediate that is not here, every DCS, SOS, PM
-/// and APC string but one, every C1 form, and a mode restored by XTRESTORE.
-/// Among them are VT52 mode (`CSI ? 2 l`, which hands the terminal's parser
-/// to VT52, where `ESC [` starts nothing), Tektronix mode (`CSI ? 38 h`),
-/// column mode (`CSI ? 3 h` and `l`), rows of double width or height
-/// (`ESC # 3`, `4` and `6`), window resizes, status lines, newline mode
-/// (`CSI 20 h`),
-/// character sets other than ASCII as G0, and shift out. The references are
-/// to xterm's source.
+/// and APC string but one, every C1 form, a string holding a control, and a
+/// mode restored by XTRESTORE. Among them are VT52 mode (`CSI ? 2 l`, which
+/// hands the terminal's parser to VT52, where `ESC [` starts nothing),
+/// Tektronix mode (`CSI ? 38 h`), column mode (`CSI ? 3 h` and `l`), rows of
+/// double width or height (`ESC # 3`, `4` and `6`), window resizes, status
+/// lines, newline mode (`CSI 20 h`), soft reset (DECSTR), character sets
+/// other than ASCII as G0, and shift out. The references are to xterm's
+/// source unless named.
 const CONTROL_TABLE: &[TableEntry] = &[
     // The text's own controls.
     inert(Form::C0(0x00), "NUL: ignored"),
@@ -4082,6 +4083,16 @@ const CONTROL_TABLE: &[TableEntry] = &[
         "DECNRCM: national character sets, until `CSI ? 42 l`, across RIS",
     ),
     followed(Form::AnsiMode(4), "IRM: insert mode, until `CSI 4 l`"),
+    followed(
+        Form::Bytes(b"\x1b%@"),
+        "DOCS: leaves UTF-8, until `ESC % G`, across RIS",
+    ),
+    followed(Form::Bytes(b"\x1b%G"), "DOCS: back to UTF-8"),
+    followed(
+        Form::Bytes(b"\x1bc"),
+        "RIS: resets the followed states, but not a decoding switch nor a \
+         control off the table seen before it",
+    ),
 ];
 
 /// How [`CONTROL_TABLE`] takes `bytes`, a control token, or `None` when it
@@ -4322,22 +4333,6 @@ impl LayoutModes {
     }
 
     fn observe_control(&mut self, bytes: &[u8]) {
-        if bytes == b"\x1bc" {
-            // After a control off the table these bytes need not be RIS: in
-            // VT52 mode `ESC c` is no reset, and in Tektronix mode it sets a
-            // vector style. The off-table flag stays set for the session.
-            *self = Self {
-                unlisted_control: self.unlisted_control,
-                decoding_switched: self.decoding_switched,
-                national_charsets: self.national_charsets,
-                ..Self::default()
-            };
-            return;
-        }
-        if let Some(coding) = bytes.strip_prefix(b"\x1b%") {
-            self.decoding_switched = coding != b"G";
-            return;
-        }
         let hazard_before = self.holds_a_hazard();
         match listed_control(bytes) {
             None => {
@@ -4352,7 +4347,30 @@ impl LayoutModes {
             }
             Some(Listed::Followed) => {}
         }
-        // A followed control: an exact `ESC [` form with plain parameters.
+        match bytes {
+            b"\x1bc" => {
+                // After a control off the table these bytes need not be RIS:
+                // in VT52 mode `ESC c` is no reset, and in Tektronix mode it
+                // sets a vector style. So the off-table flag stays set.
+                *self = Self {
+                    unlisted_control: self.unlisted_control,
+                    decoding_switched: self.decoding_switched,
+                    national_charsets: self.national_charsets,
+                    ..Self::default()
+                };
+                return;
+            }
+            b"\x1b%@" => {
+                self.decoding_switched = true;
+                return;
+            }
+            b"\x1b%G" => {
+                self.decoding_switched = false;
+                return;
+            }
+            _ => {}
+        }
+        // A followed CSI: an exact `ESC [` form with plain parameters.
         let Some((&final_byte, parameters)) = bytes[2..].split_last() else {
             return;
         };
