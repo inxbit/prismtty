@@ -1754,3 +1754,59 @@ fn a_highlight_closes_before_a_line_end_where_a_c2_9b_style_may_draw_blank_cells
         }
     }
 }
+
+/// Review 83's witness: a prompt off ends a style a `C2 9B` SGR opened, and
+/// a highlight on a later line still closes before its line end where that
+/// style drew blank cells, as in 1.5.1: the state without the off, which
+/// decides where the highlight ends, still holds the style. With full resets
+/// 1.5.1 closes the highlight after the line end, and so does this. The
+/// bytes are 1.5.1's in both locales, both reset modes and under
+/// `--sanitize`.
+#[test]
+fn a_prompt_off_after_a_c2_9b_style_still_closes_a_later_highlight_before_its_line_end() {
+    const GREEN: &[u8] = b"\x1b[38;2;0;255;0m";
+    for (code, off) in [("7", "27"), ("9", "29"), ("53", "55")] {
+        let format =
+            format!("\\302\\233{code}mR1#\\033[0m show \\033[1mint\\r\\nup\\r\\nnext\\r\\n");
+        let head = [
+            b"\xc2\x9b".as_slice(),
+            code.as_bytes(),
+            b"mR1#\x1b[",
+            off.as_bytes(),
+            b"m ",
+        ]
+        .concat();
+        let minimal = [
+            head.as_slice(),
+            b"\x1b[39mshow int\r\r\n",
+            GREEN,
+            b"up\x1b[39m\r\r\n",
+            GREEN,
+            b"\x1b[39mnext\r\r\n",
+        ]
+        .concat();
+        let full = [
+            head.as_slice(),
+            b"\x1b[0mshow int\r\r\n",
+            GREEN,
+            b"up\r\r\n\x1b[0mnext\r\r\n",
+        ]
+        .concat();
+        for (flags, expected) in [
+            (&[][..], &minimal),
+            (&["--sanitize"][..], &minimal),
+            (&["--no-minimal-reset"][..], &full),
+            (&["--sanitize", "--no-minimal-reset"][..], &full),
+        ] {
+            for locale in [&[("LC_ALL", "en_US.UTF-8")][..], &[("LC_ALL", "C")][..]] {
+                let out = printf_on_a_pty(OnPty::Stdout, locale, flags, &format);
+                assert!(
+                    out == *expected,
+                    "{code} {flags:?} {locale:?}\n  got {:?}\n want {:?}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(expected)
+                );
+            }
+        }
+    }
+}
