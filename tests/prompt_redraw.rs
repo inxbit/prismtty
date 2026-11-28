@@ -934,7 +934,15 @@ fn a_read_with_text_past_ascii_keeps_the_bypass_until_the_terminal_reads_utf8() 
 #[test]
 fn reads_after_a_control_off_the_table_stay_on_the_bypass_until_ris_review_79() {
     let read: &[u8] = b"error\r\n\x1b[1GR# ";
-    let cases: [(&str, &[&[u8]]); 32] = [
+    let cases: [(&str, &[&[u8]]); 34] = [
+        (
+            "a decoding switch not on the table, then back to UTF-8",
+            &[b"\x1b%8", b"\x1b%G", read],
+        ),
+        (
+            "a decoding switch with no standard return, then `ESC % G`",
+            &[b"\x1b%/G", b"\x1b%G", read],
+        ),
         (
             "VT52 mode, then what looks like RIS",
             &[b"\x1b[?2l\x1bc", read],
