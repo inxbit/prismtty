@@ -6079,6 +6079,8 @@ mod watch_stream_tests {
         };
         let grouped = child("grouped");
         started.0.push(grouped);
+        // A shell that cannot be found is never alone.
+        assert!(!super::PtyProbe::new(-1, libc::pid_t::MAX).shell_session_alone());
         let probe = super::PtyProbe::new(-1, pid);
         assert!(
             !probe.shell_session_alone(),
