@@ -342,9 +342,16 @@ fn shell_has_jobs(_shell: libc::pid_t) -> Option<bool> {
     None
 }
 
-/// One `/proc/<pid>/stat` read: the parent and the group of a living
-/// process; `Some(None)` if it has ended or is a zombie, which can no
-/// longer write; `None` if it cannot be read.
+/// One `/proc/<pid>/stat` read: the parent, the group and the session of
+/// a living process; `Some(None)` if it has ended or is a zombie, which
+/// can no longer write; `None` if it cannot be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_relations(
+    _stat: std::io::Result<String>,
+) -> Option<Option<(libc::pid_t, libc::pid_t, libc::pid_t)>> {
+    None
+}
+
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn proc_parent_and_group(
     stat: std::io::Result<String>,
@@ -6090,10 +6097,11 @@ mod watch_stream_tests {
     }
 
     /// Design review 95, rule 7: the jobs a shell can bring forward are its
-    /// children. A stopped child, a child in a group of its own and a
-    /// process left in the shell's own group keep it from being alone; a
-    /// zombie child, and a process whose parent has exited, in a group of
-    /// its own as a prompt's helper is, do not.
+    /// children in its session. A stopped child, a child in a group of its
+    /// own and a process left in the shell's own group keep it from being
+    /// alone; a zombie child, a child in a session of its own, and a process
+    /// whose parent has exited, in a group of its own as a prompt's helper
+    /// is, do not.
     #[test]
     fn the_probe_counts_the_shell_s_living_children() {
         use std::io::{BufRead, Write};
@@ -6120,6 +6128,15 @@ elif mode == "zombie":
     other = os.fork()
     if other == 0:
         os._exit(0)
+elif mode == "other_session":
+    r, w = os.pipe()
+    other = os.fork()
+    if other == 0:
+        os.setsid()
+        os.write(w, b"x")
+        time.sleep(60)
+        os._exit(0)
+    os.read(r, 1)
 elif mode in ("helper", "own_group"):
     r, w = os.pipe()
     middle = os.fork()
@@ -6143,6 +6160,9 @@ sys.stdin.readline()
             ("zombie", true),
             ("helper", true),
             ("own_group", false),
+            // On a terminal of its own, as a zpty worker (zsh-async) is:
+            // the shell cannot bring it forward on this one.
+            ("other_session", true),
         ] {
             let mut shell = in_a_session_of_its_own(
                 std::process::Command::new("python3").args(["-c", SHELL, mode]),
@@ -6208,38 +6228,35 @@ sys.stdin.readline()
         // A command name may hold spaces and parentheses.
         let named = "4600 (a) b (c) S 4242 4600 4242 34816 4242 4194560".to_string();
         assert_eq!(
-            super::proc_parent_and_group(Ok(shell)),
-            Some(Some((4000, 4242)))
+            super::proc_relations(Ok(shell)),
+            Some(Some((4000, 4242, 4242)))
         );
         assert_eq!(
-            super::proc_parent_and_group(Ok(job)),
-            Some(Some((4242, 4300)))
+            super::proc_relations(Ok(job)),
+            Some(Some((4242, 4300, 4242)))
         );
         assert_eq!(
-            super::proc_parent_and_group(Ok(helper)),
-            Some(Some((1, 4400)))
+            super::proc_relations(Ok(helper)),
+            Some(Some((1, 4400, 4242)))
         );
-        assert_eq!(super::proc_parent_and_group(Ok(zombie)), Some(None));
+        assert_eq!(super::proc_relations(Ok(zombie)), Some(None));
         assert_eq!(
-            super::proc_parent_and_group(Ok(named)),
-            Some(Some((4242, 4600)))
+            super::proc_relations(Ok(named)),
+            Some(Some((4242, 4600, 4242)))
         );
         // Gone since the listing: not a process any more.
         assert_eq!(
-            super::proc_parent_and_group(Err(std::io::ErrorKind::NotFound.into())),
+            super::proc_relations(Err(std::io::ErrorKind::NotFound.into())),
             Some(None)
         );
         // Unreadable, or not a stat line: unknown.
         assert_eq!(
-            super::proc_parent_and_group(Err(std::io::ErrorKind::PermissionDenied.into())),
+            super::proc_relations(Err(std::io::ErrorKind::PermissionDenied.into())),
             None
         );
+        assert_eq!(super::proc_relations(Ok("garbage".to_string())), None);
         assert_eq!(
-            super::proc_parent_and_group(Ok("garbage".to_string())),
-            None
-        );
-        assert_eq!(
-            super::proc_parent_and_group(Ok("4700 (sh) S x 4700".to_string())),
+            super::proc_relations(Ok("4700 (sh) S 4242 4700 x".to_string())),
             None
         );
     }

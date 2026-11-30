@@ -131,6 +131,23 @@ if select.select([input_fd], [], [], 300.0)[0]:
 os.close(input_fd)
 "#;
 
+/// A worker for `zpty`, as zsh-async keeps one: it says its pid and waits.
+const ZPTYWORKER: &str = "#!/bin/sh\necho $$ > \"$ORPHAN_PID_FILE\"\nexec cat\n";
+
+/// A process of a pipeline (not its group's leader) that starts a session
+/// of its own while the shell is still its parent, keeps the terminal as
+/// its output, and prints a device line once the test opens `job.gate`.
+const SETSIDTALKER: &str = r#"#!/usr/bin/env python3
+import os
+
+os.setsid()
+with open(os.environ['ORPHAN_PID_FILE'], 'w') as handle:
+    handle.write(str(os.getpid()))
+with open(os.environ['JOB_GATE_FILE']) as gate:
+    gate.readline()
+os.write(1, b'Gi0/1 is up, line protocol is up (left the session)\n')
+"#;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
     Zsh,
@@ -180,6 +197,8 @@ impl Session {
             ("detached-client", DETACHED_CLIENT),
             ("helper", HELPER),
             ("orphantalker", ORPHANTALKER),
+            ("setsidtalker", SETSIDTALKER),
+            ("zptyworker", ZPTYWORKER),
         ] {
             let path = bin.join(name);
             std::fs::write(&path, body).expect("fake writes");
@@ -1220,5 +1239,87 @@ fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
             );
             session.type_keys(b"exit\r");
         }
+    }
+}
+
+/// Design review 95: a prompt that keeps a worker on a terminal of its own
+/// (zsh-async does with zpty, for the pure prompt) leaves a child of the
+/// shell in another session. The shell cannot bring it forward here, so it
+/// does not keep the colors.
+#[test]
+fn a_zpty_worker_does_not_keep_the_colors() {
+    for (kind, shell) in shells() {
+        if kind != Kind::Zsh {
+            continue;
+        }
+        let mut session = Session::start(kind, &shell, "single");
+        session.run_until(
+            "zmodload zsh/zpty && zpty worker zptyworker && echo STARTED",
+            "STARTED",
+        );
+        session.wait_pid("orphan.pid");
+        session.run_until("cat long.log; echo LOGGED", "LOGGED");
+        session.type_keys(b"echo NEXT$((40+2))\r");
+        session.wait_for("NEXT42", 1);
+        assert_eq!(
+            session.profile_before("NEXT42"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.run_until("zpty -d worker; echo ENDED", "ENDED");
+    }
+}
+
+/// Known limit, design review 95: a child of the shell that starts a
+/// session of its own is not a job the shell can bring forward, so it does
+/// not keep the colors, and what it then prints to this terminal is drawn
+/// in the laptop's colors.
+#[test]
+fn known_limit_a_child_that_leaves_the_session_is_colored_as_local_output() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start(kind, &shell, "single");
+        session.run_until("echo $$ > shell.pid; echo NOTED", "NOTED");
+        let shell_pid = session.wait_pid("shell.pid");
+        let prompts = session.prompts();
+        // Not the first process of its pipeline, so not a group leader:
+        // setsid succeeds while the shell stays its parent.
+        let line = if kind == Kind::Zsh {
+            "cat long.log; { true | setsidtalker &; }"
+        } else {
+            "cat long.log; true | setsidtalker &"
+        };
+        session.type_keys(format!("{line}\r").as_bytes());
+        let talker = session.wait_pid("orphan.pid");
+        let parent = std::process::Command::new("ps")
+            .args(["-o", "ppid=", "-p", &talker.to_string()])
+            .output()
+            .expect("ps");
+        assert_eq!(
+            String::from_utf8_lossy(&parent.stdout).trim(),
+            shell_pid.to_string(),
+            "{}: the talker is the shell's own child",
+            session.name()
+        );
+        session.wait_for(session.prompt(), prompts + 1);
+        session.type_keys(b"echo STILL$((40+2))\r");
+        session.wait_for("STILL42", 1);
+        assert_eq!(
+            session.profile_before("STILL42"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.open_gate("job.gate");
+        session.wait_for("(left the session)", 1);
+        assert_eq!(
+            session.profile_before("(left the session)"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
     }
 }
