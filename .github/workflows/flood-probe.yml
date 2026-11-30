@@ -159,6 +159,10 @@ jobs:
           # messages were given back no longer catches them again first.
           sed -i -e 's/^                catch_the_messages_again();$/                \/\/ fix taken out for the red leg/' src/cli/pty.rs
           red_leg late-end 1 the_messages_are_not_given_back_once_an_end_is_recorded
+          # Inherited SIG_IGN: the late catch puts the handler back on both
+          # messages, also on one the session never caught.
+          sed -i -e 's/^        if !caught.load(Ordering::SeqCst) {$/        if false { \/\/ fix taken out for the red leg/' src/cli/pty.rs
+          red_leg inherited-ignore 1 the_messages_are_not_given_back_once_an_end_is_recorded
           exit $status
       - name: sigaction to SIG_IGN while a flood is delivered
         if: always()
