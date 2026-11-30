@@ -24,8 +24,9 @@ All notable changes to PrismTTY are documented here.
   - a control that is not on the list, such as VT52 mode, a soft reset
     (DECSTR) or a character set designation other than ASCII as G0;
   - local echo (`--local-echo`);
-  - a program that saves the cursor while a state PrismTTY follows is set,
-    such as a scroll region, as apt's and dpkg's progress bar does;
+  - a program that saves the cursor while a scroll region remains set (even
+    across the full screen) or another state in the document's Followed
+    states table is on, as apt's and dpkg's progress bar does;
   - a window title or directory holding a character whose UTF-8 form has a
     byte from 80 to 9F, such as `界` or `❯`;
   - under a locale that is not UTF-8, any text past ASCII, in the output or

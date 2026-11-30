@@ -20,9 +20,11 @@ The lines are colored only when all of these hold:
 
 - PrismTTY could read the terminal's size just before it processed the read.
 - The read's last line holds text shaped like a prompt, and it is still
-  there when the read ends. PrismTTY tests the shape of the text written on
-  that line since the last carriage return, tab, cursor move or erase, not
-  the shell's actual prompt, so other text of that shape counts too. Without
+  there when the read ends. PrismTTY tests stretches of text separated by
+  carriage returns, tabs, cursor moves and erases, and remembers a
+  prompt-shaped stretch while later output leaves it visible. It tests the
+  text's shape, not the shell's actual prompt, so other text of that shape
+  counts too. Without
   its trailing spaces the text must end in `>`, `#`, `$` or `%`, or in a
   Unicode prompt mark such as `❯`, among the other conditions in
   `looks_like_prompt_tail`. A number followed by `%`, such as `50% `, does
@@ -38,8 +40,8 @@ The lines are colored only when all of these hold:
   ASCII character and two for each other one, fits on the row. A write or
   erase that may reach the prompt's columns, or that comes while the column
   is uncertain, forgets the prompt, and so does a line feed.
-- Every control in the read is SGR or one of these, none of which moves the
-  cursor off its row: `CSI G`, `CSI C` and `CSI D` with one decimal count or
+- Every escape sequence in the read is SGR or one of these, none of which
+  moves the cursor off its row: `CSI G`, `CSI C` and `CSI D` with one decimal count or
   none, erase in line (`CSI K` with no parameter, 0, 1 or 2), erase below
   (`CSI J` with no parameter or 0), bracketed paste and cursor-key mode
   (`CSI ? 2004` and `CSI ? 1`, set or reset), keypad mode (`ESC =`, `ESC >`),
@@ -47,7 +49,8 @@ The lines are colored only when all of these hold:
   below).
   The text holds no control but CR, LF and HT.
 - Only lines that end in a line feed before the first cursor move, and hold
-  nothing but text and SGR, are colored. A line with a tab, a carriage
+  nothing but text and SGR, are colored; carriage returns directly before
+  that line feed are allowed. A line with a tab, a carriage
   return followed by more of the line, or text that reads as a prompt
   followed by a typed command stays as it came, and so does every line after
   it.
@@ -91,9 +94,10 @@ turns it back on, RIS included:
   parameters, or a switch to the alternate screen (`CSI ? 47 h`,
   `CSI ? 1047 h`, `CSI ? 1049 h`, also inside a longer list). Some terminals
   save autowrap with the cursor and restore it, where PrismTTY cannot see it.
-  For this rule a scroll region counts as set, even one that spans the
-  screen, unless the last `CSI r` had a top of at most 1 and no bottom or a
-  bottom of 0, or RIS came after it. apt's and dpkg's progress bar saves the
+  For this save rule, even a region spanning the screen counts as set.
+  `CSI r` with a top of at most 1 and no bottom or a bottom of 0 clears the
+  shared-region state; it clears a recorded main-screen region only when
+  PrismTTY knows output is on the main screen. RIS clears both. apt's and dpkg's progress bar saves the
   cursor while a scroll region is set, so after it such reads are written as
   before.
 - Local echo (`--local-echo`), which writes typed bytes to the terminal
@@ -127,11 +131,11 @@ the states marked Yes and nothing in the session guard.
 `CONTROL_TABLE` lists each entry with the reason it is there; the references
 are to xterm's source unless named. A CSI matches an entry only with plain
 parameters (digits and `;`, and `:` as well for SGR) and at most one
-intermediate byte. The entries for a CSI with neither a private marker nor an
-intermediate limit how many parameters it may hold, SGR excepted; a window
-operation (`CSI t`) is matched by its first parameter alone; and a mode set or
-reset (`CSI h`, `CSI l`) is on the table only when every mode number in it
-is, however a terminal reads the list. An OSC is matched by its number, or
+intermediate byte. Ordinary CSI entries with neither a private marker nor an
+intermediate limit how many parameters they may hold, except SGR. A window
+operation (`CSI t`) is matched by its first parameter alone, without a
+parameter-count limit. A mode set or reset (`CSI h`, `CSI l`) is on the table
+only when every mode number in it is, however a terminal reads the list. An OSC is matched by its number, or
 for iTerm2's by how its text starts, and its text must pass the string rule.
 In short, the entries that change no followed state are:
 
