@@ -18,12 +18,21 @@ permissions:
 jobs:
   probe:
     name: Flood probe ${{ matrix.shard }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
+        os: [ubuntu-latest]
+        # flood_loop.py's FULL ALONE PROBE CONTROL.
+        loop: ["20 150 100 20"]
+        include:
+          # One aarch64 shard: the first run of the ARM64 Linux code of
+          # `resumed_mask`. No full-binary runs and no control leg there.
+          - shard: arm
+            os: ubuntu-24.04-arm
+            loop: "0 150 100 0"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -73,7 +82,42 @@ jobs:
           PTY2_TEST_TAG: flood-probe
         run: |
           python3 -I .github/probe/flood_loop.py "$(cat "$RUNNER_TEMP/test-bin")" \
-            "$PWD/target/debug/ptty" "$RUNNER_TEMP/flood-out" 20 150 100 20
+            "$PWD/target/debug/ptty" "$RUNNER_TEMP/flood-out" ${{ matrix.loop }}
+      - name: The two lib flood tests alone (aarch64)
+        if: always() && matrix.shard == 'arm'
+        timeout-minutes: 20
+        run: |
+          set +e
+          out="$RUNNER_TEMP/flood-out"
+          mkdir -p "$out"
+          cargo test --locked --lib --no-run --message-format=json > "$RUNNER_TEMP/lib-build.json"
+          lib=$(python3 -I - "$RUNNER_TEMP/lib-build.json" <<'EOF'
+          import json, sys
+          for line in open(sys.argv[1]):
+              message = json.loads(line)
+              target = message.get("target", {})
+              if message.get("reason") == "compiler-artifact" and message.get("executable") \
+                      and target.get("src_path", "").endswith("src/lib.rs"):
+                  print(message["executable"])
+          EOF
+          )
+          test -x "$lib" || { echo "no lib test binary" | tee -a "$out/summary.txt"; exit 1; }
+          echo "machine: $(uname -m)" | tee -a "$out/summary.txt"
+          status=0
+          for test in a_flood_of_messages_cannot_hold_up_the_normal_end \
+              an_end_recorded_while_the_watcher_waits_for_the_reap_lock_frees_the_flooded_thread; do
+            failed=0
+            for run in $(seq 1 150); do
+              if ! "$lib" --exact "cli::pty::tests::$test" > "$out/lib-$test-$run.txt" 2>&1; then
+                failed=$((failed + 1))
+              else
+                rm -f "$out/lib-$test-$run.txt"
+              fi
+            done
+            echo "lib $test alone: 150 runs, $failed failed" | tee -a "$out/summary.txt"
+            [ "$failed" = 0 ] || status=1
+          done
+          exit $status
       - name: Linux unit tests and clippy, and the red legs without the fixes
         if: always()
         timeout-minutes: 20
