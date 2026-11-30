@@ -1501,7 +1501,32 @@ fn file_counter(path: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Runs the job-control round for `signal`, and once more if the wrapped
+/// child ran while ptty was stopped. A SIGCONT from outside (see
+/// JOB_CONTROL_OBSERVE_LIMIT) can run it for a moment in one round; ptty
+/// continuing it before its own stop would do so in every round, and fails.
 fn assert_job_control_stop_resume(signal: libc::c_int) {
+    let Some(first) = job_control_round(signal) else {
+        return;
+    };
+    if let Some(second) = job_control_round(signal) {
+        panic!(
+            "wrapped child kept running while ptty was stopped by signal {signal}, in two \
+             rounds: {first}; then {second}"
+        );
+    }
+}
+
+fn resumed_lines(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |contents| {
+        contents.lines().filter(|line| *line == "resumed").count()
+    })
+}
+
+/// One stop and resume of a wrapped shell by `signal`. Returns what was seen
+/// when the shell's heartbeat moved while ptty was stopped, after finishing
+/// the round; every other failure panics.
+fn job_control_round(signal: libc::c_int) -> Option<String> {
     use nix::sys::termios::{LocalFlags, tcgetattr};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     use nix::unistd::Pid;
@@ -1631,14 +1656,27 @@ fn assert_job_control_stop_resume(signal: libc::c_int) {
     );
     // The stop persists until this test resumes the wrapper, so the child must
     // stay frozen: a momentary stop followed by a spurious continue would
-    // advance the heartbeat here.
+    // advance the heartbeat here. When it does, what continued whom is
+    // recorded: whether the wrapper was continued (WCONTINUED) and whether
+    // the shell's CONT trap ran.
     let frozen_heartbeat = file_counter(&heartbeat_path);
+    let resumed_before = resumed_lines(&resume_path);
     thread::sleep(HEARTBEAT_FREEZE_WINDOW);
-    assert_eq!(
-        file_counter(&heartbeat_path),
-        frozen_heartbeat,
-        "wrapped child kept running while ptty was stopped by signal {signal}"
-    );
+    let heartbeat_after = file_counter(&heartbeat_path);
+    let missed_freeze = (heartbeat_after != frozen_heartbeat).then(|| {
+        let wrapper_continued = matches!(
+            waitpid(
+                Pid::from_raw(pid),
+                Some(WaitPidFlag::WCONTINUED | WaitPidFlag::WNOHANG)
+            ),
+            Ok(WaitStatus::Continued(_))
+        );
+        format!(
+            "heartbeat {frozen_heartbeat:?} then {heartbeat_after:?}, wrapper continued \
+             (WCONTINUED) {wrapper_continued}, CONT trap lines {resumed_before} then {}",
+            resumed_lines(&resume_path)
+        )
+    });
     let stopped_heartbeat = file_counter(&heartbeat_path).unwrap_or(heartbeat_before_stop);
 
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
@@ -1679,6 +1717,7 @@ fn assert_job_control_stop_resume(signal: libc::c_int) {
         "wrapped child survived cleanup after job-control signal {signal}"
     );
     child_guard.disarm();
+    missed_freeze
 }
 
 #[test]
