@@ -737,7 +737,8 @@ fn noninteractive_termination_reaps_a_signal_immune_child_group() {
     let marker_path = marker.path().to_path_buf();
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
-    let ptty = Command::new(env!("CARGO_BIN_EXE_ptty"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
+    command
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -4925,11 +4926,14 @@ fn an_unhandled_usr1_ends_the_command_and_the_session_as_any_command_death() {
 }
 
 /// The command handles SIGUSR1 and SIGUSR2 by writing a line each, and
-/// SIGTERM by writing `term` and exiting 7.
+/// SIGTERM by writing `term` and exiting 7. Its EXIT trap writes `exit`: a
+/// shell runs it when it exits by itself and never when a signal kills it,
+/// though bash 3.2 on macOS sometimes skips it under a flood of signals.
 fn message_counting_script() -> String {
     format!(
         "trap 'echo x >> \"$SCRATCH/got\"' USR1; trap 'echo y >> \"$SCRATCH/got\"' USR2; \
-         trap 'echo term > \"$SCRATCH/term\"; exit 7' TERM; echo READY; {IDLE}"
+         trap 'echo term > \"$SCRATCH/term\"; exit 7' TERM; trap 'echo exit > \"$SCRATCH/exit\"' EXIT; \
+         echo READY; {IDLE}"
     )
 }
 
@@ -5043,18 +5047,22 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
     let term_sent = Instant::now();
     send(pid, libc::SIGTERM);
     let mut trap_ran = None;
+    let mut command_exited = None;
     let mut ended = None;
-    let mut seen_trap = |at: Duration| {
+    let mut seen_markers = |at: Duration| {
         if trap_ran.is_none() && scratch.path("term").exists() {
             trap_ran = Some(at);
         }
+        if command_exited.is_none() && scratch.path("exit").exists() {
+            command_exited = Some(at);
+        }
     };
     while term_sent.elapsed() < Duration::from_secs(8) {
-        seen_trap(term_sent.elapsed());
+        seen_markers(term_sent.elapsed());
         if has_exited(pid) {
             let at = term_sent.elapsed();
             // A marker written just before this check is seen here, by `at`.
-            seen_trap(at);
+            seen_markers(at);
             ended = Some(at);
             break;
         }
@@ -5062,9 +5070,15 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
     }
     let sent = flood.stop();
     let status = run.wait(Duration::from_secs(5));
+    // Which end it was: no SIGTERM trap (the command never handled it), the
+    // trap and no EXIT trap (the command was killed in or after its trap),
+    // or both (it exited by itself, and any code but 7 is the wrapper's).
+    // A shell under a flood of signals can also crash: bash 3.2 on macOS
+    // did, three times in three, with the messages sent to it directly.
     let seen = format!(
-        "after {sent} messages ({} handled), the command's trap ran {trap_ran:?} and the \
-         wrapper ended {ended:?} after SIGTERM with {status:?}: {:?}",
+        "after {sent} messages ({} handled), the command's SIGTERM trap ran {trap_ran:?}, \
+         its EXIT trap ran {command_exited:?}, and the wrapper ended {ended:?} after SIGTERM \
+         with {status:?}: {:?}",
         lines_in(&scratch, "got"),
         run.output()
     );
