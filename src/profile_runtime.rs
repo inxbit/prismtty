@@ -274,6 +274,96 @@ enum InputEscapeState {
     Ss3,
 }
 
+/// The terminal's foreground job, as the read loop sampled it after a read.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Foreground {
+    /// The wrapped command's own process group: its shell reads the keys.
+    Shell,
+    /// Another process group: a job the shell started.
+    Group(i32),
+    /// Not sampled, or the terminal could not tell.
+    #[default]
+    Unknown,
+}
+
+/// Whether a process group still has a member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GroupState {
+    Gone,
+    Live,
+    Unknown,
+}
+
+/// What the read loop can ask about the terminal and its jobs.
+pub(crate) trait TerminalProbe {
+    fn foreground(&self) -> Foreground;
+    fn group_state(&self, group: i32) -> GroupState;
+    /// The wrapped command still runs the program it ran at its first
+    /// output, with the same arguments: an `exec` has not made it something
+    /// else. Unknown is false.
+    fn program_unchanged(&self) -> bool;
+    /// No other process is in the wrapped command's own process group: with
+    /// job control off, a program the shell started runs there and owns the
+    /// terminal as much as the shell does. Unknown is false.
+    fn shell_group_alone(&self) -> bool;
+    /// Called with each read while dynamic profiling is on.
+    fn note_output(&self) {}
+}
+
+/// Distinct foreground groups a watch keeps; past that it never restores.
+const WATCHED_GROUP_LIMIT: usize = 8;
+
+/// The first key of an input line: the line waiting then, and who owned the
+/// terminal at the read before.
+#[derive(Clone, Debug)]
+struct CommandStart {
+    prompt: Option<String>,
+    owner: Foreground,
+}
+
+/// A line typed at the shell, not into a job, waiting for its first output.
+#[derive(Clone, Debug)]
+struct PendingCommand {
+    /// The line it was typed at.
+    prompt: Option<String>,
+    groups: Vec<i32>,
+}
+
+/// Commands typed at the local shell since the local baseline, while a
+/// profile their output switched to may still be active.
+#[derive(Clone, Debug)]
+struct CommandWatch {
+    /// The line the current command was typed at: its prompt, if the shell
+    /// prints the same line when it is done.
+    prompt: Option<String>,
+    /// Every foreground group other than the shell's seen since the local
+    /// baseline. A restore clears every frame, and any of them may belong to
+    /// any of these groups, so each must be gone.
+    groups: Vec<i32>,
+    /// More than `WATCHED_GROUP_LIMIT` groups were seen.
+    overflow: bool,
+    /// A group of its own was seen while the current command ran.
+    current_seen: bool,
+}
+
+impl CommandWatch {
+    fn add_group(&mut self, group: i32) {
+        self.current_seen = true;
+        add_watched_group(&mut self.groups, &mut self.overflow, group);
+    }
+}
+
+fn add_watched_group(groups: &mut Vec<i32>, overflow: &mut bool, group: i32) {
+    if groups.contains(&group) {
+        return;
+    }
+    if groups.len() < WATCHED_GROUP_LIMIT {
+        groups.push(group);
+    } else {
+        *overflow = true;
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct ProfileRuntime {
     active_profiles: Vec<String>,
@@ -318,6 +408,23 @@ pub(crate) struct ProfileRuntime {
     /// A parent prompt candidate whose typed line failed its echo: the line
     /// was typed in the child, so it is not that line's parent prompt.
     untrusted_prompt: Option<String>,
+    /// The read loop's sample for the last read, and the one for the read
+    /// before it: keys drained with a read were typed after that one.
+    foreground: Foreground,
+    foreground_at_last_output: Foreground,
+    command_start: Option<CommandStart>,
+    /// A command just typed at the local prompt, watched from its next
+    /// output if the local baseline is still active.
+    pending_command: Option<PendingCommand>,
+    command_watch: Option<CommandWatch>,
+    /// The watched command's prompt is the waiting line and the shell owns
+    /// the terminal: the read loop checks after its holdback.
+    prompt_candidate: bool,
+    /// A key was typed at that prompt: the read loop checks after this read.
+    completion_due: bool,
+    /// The wrapped command was seen running another program: nothing is
+    /// watched again in this session.
+    program_replaced: bool,
 }
 
 impl ProfileRuntime {
@@ -352,6 +459,14 @@ impl ProfileRuntime {
             pending_telnet_escape: None,
             clock: None,
             untrusted_prompt: None,
+            foreground: Foreground::Unknown,
+            foreground_at_last_output: Foreground::Unknown,
+            command_start: None,
+            pending_command: None,
+            command_watch: None,
+            prompt_candidate: false,
+            completion_due: false,
+            program_replaced: false,
         }
     }
 
@@ -388,6 +503,20 @@ impl ProfileRuntime {
                     self.exit_key_typed(*byte);
                 }
                 self.observe_telnet_command_byte(*byte);
+            }
+            if self.prompt_candidate
+                && self.input_escape_state == InputEscapeState::None
+                && *byte != 0x1b
+            {
+                // A key typed at the watched command's waiting prompt.
+                self.prompt_candidate = false;
+                self.completion_due = true;
+            }
+            if self.command_start.is_none() && !matches!(byte, b'\r' | b'\n') {
+                self.command_start = Some(CommandStart {
+                    prompt: self.waiting_line(),
+                    owner: self.foreground_at_last_output,
+                });
             }
             match self.input_escape_state {
                 InputEscapeState::Esc => {
@@ -462,6 +591,8 @@ impl ProfileRuntime {
                     self.pending_remote = None;
                     self.exit_intent = None;
                     self.line_start_prompt = None;
+                    self.command_start = None;
+                    self.pending_command = None;
                 }
                 0x15 => {
                     self.input_line.clear();
@@ -476,6 +607,7 @@ impl ProfileRuntime {
                     self.line_start_prompt = None;
                 }
                 b'\r' | b'\n' => {
+                    self.note_command_line();
                     if self.input_line_reliable {
                         self.submit_input_line();
                     } else if let Some(attempt) = self.unreliable_remote_attempt.take() {
@@ -704,6 +836,194 @@ impl ProfileRuntime {
         })
     }
 
+    /// Enter: a line typed at the shell becomes the current command at its
+    /// first output. A line typed into a job is that job's.
+    fn note_command_line(&mut self) {
+        let start = self.command_start.take();
+        let owner = start
+            .as_ref()
+            .map_or(self.foreground_at_last_output, |start| start.owner);
+        if matches!(owner, Foreground::Group(_)) {
+            return;
+        }
+        if self.input_line_reliable {
+            let first_word = self.input_line.split_whitespace().next();
+            if first_word.is_none() {
+                // An empty line runs nothing: the current command stays.
+                return;
+            }
+            if first_word == Some("exec") {
+                // The shell becomes what it runs: nothing is watched across.
+                self.command_watch = None;
+                self.pending_command = None;
+                return;
+            }
+        }
+        // An edited line could be anything; it is watched all the same, and
+        // only its foreground group can end its colors.
+        self.pending_command = Some(PendingCommand {
+            prompt: start.and_then(|start| start.prompt),
+            groups: Vec::new(),
+        });
+    }
+
+    /// The first output after a command line: it is the current command now.
+    fn start_current_command(&mut self, pending: PendingCommand, store: &ProfileStore) {
+        if self.program_replaced {
+            return;
+        }
+        let at_baseline = self.at_local_baseline(store);
+        if at_baseline
+            && pending
+                .prompt
+                .as_deref()
+                .is_some_and(|prompt| store.matches_device_prompt(prompt))
+        {
+            // A device prompt typed at before its device was detected is not
+            // the local prompt.
+            self.command_watch = None;
+            return;
+        }
+        let watch = match self.command_watch.as_mut() {
+            Some(watch) => watch,
+            None if at_baseline => self.command_watch.insert(CommandWatch {
+                prompt: None,
+                groups: Vec::new(),
+                overflow: false,
+                current_seen: false,
+            }),
+            // Away from the baseline with nothing watched since it: nothing
+            // can show what owns the frames.
+            None => return,
+        };
+        if at_baseline {
+            // No frame is left from the groups seen so far.
+            watch.groups.clear();
+            watch.overflow = false;
+        }
+        watch.prompt = pending.prompt;
+        watch.current_seen = false;
+        for group in pending.groups {
+            watch.add_group(group);
+        }
+    }
+
+    /// The read loop samples the foreground job only while a command is
+    /// watched.
+    pub(crate) fn wants_foreground_sample(&self) -> bool {
+        self.command_watch.is_some() || self.pending_command.is_some()
+    }
+
+    /// The read loop's sample for the read it is about to hand over.
+    pub(crate) fn note_foreground(&mut self, sample: Foreground) {
+        self.foreground = sample;
+        if sample == Foreground::Shell {
+            self.shell_owns_terminal();
+        }
+        let Foreground::Group(group) = sample else {
+            return;
+        };
+        if let Some(pending) = self.pending_command.as_mut() {
+            let mut overflow = false;
+            add_watched_group(&mut pending.groups, &mut overflow, group);
+        } else if let Some(watch) = self.command_watch.as_mut() {
+            watch.add_group(group);
+        }
+    }
+
+    /// Keys a job took without an Enter, like a pager's `q`, were the job's;
+    /// the shell owns the next ones.
+    fn shell_owns_terminal(&mut self) {
+        if self
+            .command_start
+            .as_ref()
+            .is_some_and(|start| matches!(start.owner, Foreground::Group(_)))
+        {
+            self.command_start = None;
+        }
+    }
+
+    /// The watched command's prompt waits with the shell owning the
+    /// terminal; the read loop calls `confirm_completion` after its holdback.
+    pub(crate) fn waiting_prompt_pending(&self) -> bool {
+        self.prompt_candidate
+    }
+
+    /// A key was typed at that prompt; the read loop calls
+    /// `confirm_completion` after the read it came with.
+    pub(crate) fn completion_due(&self) -> bool {
+        self.completion_due
+    }
+
+    /// The current command ended: the shell owns the terminal now, a group
+    /// of its own was seen while it ran, and every group seen since the local
+    /// baseline is gone, not stopped or in the background. Only then do the
+    /// profiles its output, or an earlier command's, switched to end.
+    /// Anything unknown declines and keeps the colors.
+    pub(crate) fn confirm_completion(&mut self, probe: &dyn TerminalProbe) -> Option<Vec<String>> {
+        let due =
+            std::mem::take(&mut self.prompt_candidate) | std::mem::take(&mut self.completion_due);
+        if !due || probe.foreground() != Foreground::Shell {
+            return None;
+        }
+        if !probe.program_unchanged() {
+            // The shell's pid runs something else now: its "prompt" is that
+            // program's, and nothing can show when it ends.
+            self.program_replaced = true;
+            self.end_command_watch();
+            return None;
+        }
+        if !probe.shell_group_alone() {
+            // A program in the shell's own group may have printed the prompt;
+            // the shell's next prompt after it ends is checked again.
+            return None;
+        }
+        self.shell_owns_terminal();
+        if self.active_profiles == self.baseline_profiles && self.stack.is_empty() {
+            // Nothing to restore; the next command starts a new watch.
+            self.command_watch = None;
+            return None;
+        }
+        let watch = self.command_watch.as_mut()?;
+        // A group proven gone stays gone; any other answer keeps it as a veto.
+        watch
+            .groups
+            .retain(|group| probe.group_state(*group) != GroupState::Gone);
+        if !watch.current_seen || watch.overflow || !watch.groups.is_empty() {
+            return None;
+        }
+        self.command_watch = None;
+        self.transition_rollback = Some(self.transition_state());
+        self.stack.clear();
+        // Frames the clear removed may hold an exit intent or a telnet
+        // exchange; neither may outlive them.
+        self.stack_generation += 1;
+        self.exit_intent = None;
+        self.telnet_exchange = None;
+        self.active_profiles = self.baseline_profiles.clone();
+        self.active_evidence = ActiveEvidence::Weak;
+        self.local_client = None;
+        self.clear_output_window();
+        self.clear_pending_prompt();
+        Some(self.active_profiles.clone())
+    }
+
+    fn end_command_watch(&mut self) {
+        self.command_watch = None;
+        self.pending_command = None;
+        self.prompt_candidate = false;
+        self.completion_due = false;
+    }
+
+    /// The unterminated last line of the output, whatever its shape.
+    fn waiting_line(&self) -> Option<String> {
+        let line = self
+            .last_output_line
+            .trim_end()
+            .trim_start_matches(|ch: char| ch.is_ascii_control());
+        (!line.is_empty()).then(|| line.to_string())
+    }
+
     fn invalidate_input_line(&mut self) {
         if self.input_line_reliable {
             self.unreliable_remote_attempt =
@@ -730,6 +1050,22 @@ impl ProfileRuntime {
         let rollback = self.transition_state();
         let transition = self.observe_output_inner(visible_output, store);
         self.note_child_prompt();
+        if transition.is_some() && !matches!(self.foreground, Foreground::Group(_)) {
+            // A switch made while no job of its own owned the terminal: the
+            // shell's pid or group wrote it (`exec`, job control off), or
+            // nothing could tell. Nothing can show its owner gone.
+            self.end_command_watch();
+        }
+        self.prompt_candidate = self.foreground == Foreground::Shell
+            && self
+                .command_watch
+                .as_ref()
+                .and_then(|watch| watch.prompt.as_deref())
+                .is_some_and(|prompt| {
+                    self.waiting_line()
+                        .is_some_and(|line| line.ends_with(prompt))
+                });
+        self.foreground_at_last_output = self.foreground;
         if transition.is_some() {
             self.transition_rollback = Some(rollback);
         }
@@ -754,6 +1090,9 @@ impl ProfileRuntime {
             None => self.last_output_line.push_str(&text),
         }
         trim_to_recent_chars(&mut self.last_output_line, 512);
+        if let Some(pending) = self.pending_command.take() {
+            self.start_current_command(pending, store);
+        }
         self.note_telnet_escape(&text);
         if let Some(decision) = self.confirm_exit_close(visible_output) {
             if let Some(rest) = decision
@@ -1548,6 +1887,8 @@ impl ProfileRuntime {
         {
             line.remote_armed = true;
         }
+        // Frames decide what a remote session's prompts mean.
+        self.end_command_watch();
         self.pending_parent_prompt = None;
         self.pending_telnet_escape = None;
         self.pending_remote = Some(attempt);
@@ -6014,5 +6355,755 @@ mod leave_tests {
             &store,
         );
         assert_eq!(runtime.active_profiles(), names(JUNIPER));
+    }
+}
+
+/// The local command watch: a profile a command typed at the local prompt
+/// switched to ends only when that command's own foreground job is proven
+/// gone. Witnesses from design review 78.
+#[cfg(test)]
+mod command_watch_tests {
+    use super::{Foreground, GroupState, ProfileRuntime, TerminalProbe};
+    use crate::profiles::ProfileStore;
+    use std::cell::Cell;
+
+    const LOCAL: &[&str] = &["generic", "linux-unix"];
+    const CISCO: &[&str] = &["generic", "cisco"];
+    const JUNIPER: &[&str] = &["generic", "juniper"];
+    const LOG: &[u8] = b"Router#show clock\r\n12:00 UTC\r\nRouter#show version\r\nVersion 1\r\n";
+    const JOB: i32 = 4242;
+
+    fn names(names: &[&str]) -> Vec<String> {
+        names.iter().map(|name| (*name).to_string()).collect()
+    }
+
+    /// The terminal as a test sets it: every group answers `group` unless
+    /// `live` names it.
+    struct Probe {
+        foreground: Cell<Foreground>,
+        group: Cell<GroupState>,
+        live: Cell<Option<i32>>,
+        program_unchanged: Cell<bool>,
+        shell_group_alone: Cell<bool>,
+    }
+
+    impl Probe {
+        fn new() -> Self {
+            Self {
+                foreground: Cell::new(Foreground::Shell),
+                group: Cell::new(GroupState::Gone),
+                live: Cell::new(None),
+                program_unchanged: Cell::new(true),
+                shell_group_alone: Cell::new(true),
+            }
+        }
+    }
+
+    impl TerminalProbe for Probe {
+        fn foreground(&self) -> Foreground {
+            self.foreground.get()
+        }
+
+        fn group_state(&self, group: i32) -> GroupState {
+            if self.live.get() == Some(group) {
+                GroupState::Live
+            } else {
+                self.group.get()
+            }
+        }
+
+        fn program_unchanged(&self) -> bool {
+            self.program_unchanged.get()
+        }
+
+        fn shell_group_alone(&self) -> bool {
+            self.shell_group_alone.get()
+        }
+    }
+
+    /// One read as the read loop hands it over: the sample first, then the
+    /// keys typed since the last read, then the output.
+    fn read(
+        runtime: &mut ProfileRuntime,
+        store: &ProfileStore,
+        sample: Foreground,
+        keys: &[u8],
+        output: &[u8],
+    ) -> Option<Vec<String>> {
+        let sample = if runtime.wants_foreground_sample() {
+            sample
+        } else {
+            Foreground::Unknown
+        };
+        runtime.note_foreground(sample);
+        runtime.observe_input(keys);
+        runtime.observe_output(output, store)
+    }
+
+    fn at_prompt(store: &ProfileStore) -> ProfileRuntime {
+        let mut runtime = ProfileRuntime::new(names(LOCAL));
+        runtime.observe_output(b"laptop% ", store);
+        runtime
+    }
+
+    /// `cat long.log` running as job `JOB`, switching to Cisco.
+    fn cat_long_log(store: &ProfileStore) -> ProfileRuntime {
+        let mut runtime = at_prompt(store);
+        read(
+            &mut runtime,
+            store,
+            Foreground::Shell,
+            b"cat long.log",
+            b"cat long.log",
+        );
+        read(&mut runtime, store, Foreground::Shell, b"\r", b"\r\n");
+        let mut switched = None;
+        for _ in 0..4 {
+            switched = switched.or(read(&mut runtime, store, Foreground::Group(JOB), b"", LOG));
+        }
+        assert_eq!(switched, Some(names(CISCO)));
+        runtime
+    }
+
+    #[test]
+    fn a_local_command_s_colors_end_once_its_job_is_gone() {
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert!(runtime.waiting_prompt_pending());
+        let probe = Probe::new();
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+        assert_eq!(runtime.stack_len(), 0);
+        assert!(!runtime.wants_foreground_sample(), "the watch ended");
+    }
+
+    #[test]
+    fn a_job_that_is_stopped_or_in_the_background_keeps_the_colors() {
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"\r\nzsh: suspended  cat long.log\r\nlaptop% ",
+        );
+        let probe = Probe::new();
+        probe.group.set(GroupState::Live);
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+        // Once the job is gone, the prompt that follows ends it.
+        probe.group.set(GroupState::Gone);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+    }
+
+    #[test]
+    fn unknown_never_authorizes() {
+        let store = ProfileStore::builtin();
+        for (foreground, group) in [
+            (Foreground::Unknown, GroupState::Gone),
+            (Foreground::Group(7), GroupState::Gone),
+            (Foreground::Shell, GroupState::Unknown),
+        ] {
+            let mut runtime = cat_long_log(&store);
+            read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+            let probe = Probe::new();
+            probe.foreground.set(foreground);
+            probe.group.set(group);
+            assert_eq!(
+                runtime.confirm_completion(&probe),
+                None,
+                "{foreground:?} {group:?}"
+            );
+            assert_eq!(runtime.active_profiles(), names(CISCO));
+        }
+        // The read's own sample is unknown: no candidate at all.
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Unknown, b"", b"laptop% ");
+        assert!(!runtime.waiting_prompt_pending());
+    }
+
+    /// An alias or function reaching a device whose live prompt is exactly
+    /// the local prompt.
+    fn device_with_the_local_prompt(
+        store: &ProfileStore,
+        typed: &[u8],
+        sample: Foreground,
+    ) -> ProfileRuntime {
+        let mut runtime = cat_long_log(store);
+        read(&mut runtime, store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(
+            runtime.confirm_completion(&Probe::new()),
+            Some(names(LOCAL))
+        );
+        read(&mut runtime, store, Foreground::Shell, typed, typed);
+        read(&mut runtime, store, Foreground::Shell, b"\r", b"\r\n");
+        assert_eq!(
+            read(
+                &mut runtime,
+                store,
+                sample,
+                b"",
+                b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlaptop% "
+            ),
+            Some(names(JUNIPER))
+        );
+        runtime
+    }
+
+    #[test]
+    fn a_command_seen_only_with_the_shell_s_group_keeps_the_device() {
+        // Job control turned off after an earlier job: the client runs in the
+        // shell's own group, so nothing shows it ended.
+        let store = ProfileStore::builtin();
+        let mut runtime = device_with_the_local_prompt(&store, b"sw", Foreground::Shell);
+        let probe = Probe::new();
+        runtime.confirm_completion(&probe);
+        assert_eq!(runtime.active_profiles(), names(JUNIPER));
+        assert_eq!(
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Shell,
+                b"show version\r",
+                b"show version\r\nHostname: sw1\r\nlaptop% "
+            ),
+            None
+        );
+        runtime.confirm_completion(&probe);
+        assert_eq!(
+            runtime.active_profiles(),
+            names(JUNIPER),
+            "the device answers in its colors"
+        );
+    }
+
+    #[test]
+    fn exec_replaces_the_shell_and_nothing_is_watched_across_it() {
+        let store = ProfileStore::builtin();
+        let mut runtime =
+            device_with_the_local_prompt(&store, b"exec ssh match", Foreground::Shell);
+        assert!(!runtime.waiting_prompt_pending());
+        assert_eq!(runtime.confirm_completion(&Probe::new()), None);
+        assert_eq!(runtime.active_profiles(), names(JUNIPER));
+    }
+
+    #[test]
+    fn a_live_device_job_printing_the_local_prompt_keeps_the_device() {
+        let store = ProfileStore::builtin();
+        let mut runtime = device_with_the_local_prompt(&store, b"sw", Foreground::Group(JOB));
+        assert!(
+            !runtime.waiting_prompt_pending(),
+            "the job owns the terminal"
+        );
+        // Even if the read loop checked, the job is still there.
+        let probe = Probe::new();
+        probe.group.set(GroupState::Live);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(runtime.active_profiles(), names(JUNIPER));
+    }
+
+    #[test]
+    fn a_key_typed_at_the_waiting_prompt_asks_for_the_check() {
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert!(runtime.waiting_prompt_pending());
+        read(&mut runtime, &store, Foreground::Shell, b"p", b"p");
+        assert!(runtime.completion_due());
+        assert_eq!(
+            runtime.confirm_completion(&Probe::new()),
+            Some(names(LOCAL))
+        );
+    }
+
+    #[test]
+    fn lines_typed_into_a_job_stay_the_job_s_and_remote_commands_are_not_watched() {
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        // A line typed while the job owns the terminal goes to the job: `cat`
+        // is still the current command, and its end is still proven.
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Group(JOB),
+            b"pwd\r",
+            b"pwd\r\n",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(
+            runtime.confirm_completion(&Probe::new()),
+            Some(names(LOCAL))
+        );
+        // A remote command leaves its prompts to the frames.
+        let mut runtime = at_prompt(&store);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"ssh sw1\r",
+            b"ssh sw1\r\n",
+        );
+        assert!(!runtime.wants_foreground_sample());
+    }
+
+    #[test]
+    fn a_job_stopped_before_the_baseline_does_not_veto() {
+        // No frame is left that a job stopped at the baseline could own;
+        // `fg` would make it a command of its own again.
+        const VIM: i32 = 7171;
+        let store = ProfileStore::builtin();
+        let mut runtime = at_prompt(&store);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"vim\r",
+            b"vim\r\n",
+        );
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Group(VIM),
+            b"",
+            b"~\r\n~\r\n",
+        );
+        // Ctrl-Z; the prompt shows a job count, so no check runs.
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"\r\nzsh: suspended  vim\r\nlaptop [1]% ",
+        );
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"cat long.log\r",
+            b"cat long.log\r\n",
+        );
+        let mut switched = None;
+        for _ in 0..4 {
+            switched = switched.or(read(&mut runtime, &store, Foreground::Group(JOB), b"", LOG));
+        }
+        assert_eq!(switched, Some(names(CISCO)));
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"laptop [1]% ",
+        );
+        let probe = Probe::new();
+        probe.live.set(Some(VIM));
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+    }
+
+    #[test]
+    fn the_restore_ends_leave_state_for_the_frames_it_clears_and_rolls_back() {
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        runtime.exit_intent = Some(super::ExitIntent {
+            depth: 1,
+            armed_at: std::time::Instant::now(),
+            word: "exit".to_string(),
+            seen: Vec::new(),
+            origin: None,
+            scanned: 0,
+            bracket_seen: false,
+            parent_waiting: false,
+            line_echo: None,
+            ctrl_d: false,
+            after_empty_line: false,
+        });
+        runtime.telnet_exchange = Some(super::TelnetExchange {
+            command: String::new(),
+            enter_at: None,
+            seen: Vec::new(),
+            stack_generation: runtime.stack_generation,
+        });
+        let generation = runtime.stack_generation;
+        let frames = runtime.stack_len();
+        assert_eq!(
+            runtime.confirm_completion(&Probe::new()),
+            Some(names(LOCAL))
+        );
+        assert!(runtime.exit_intent.is_none() && runtime.telnet_exchange.is_none());
+        assert_eq!(runtime.stack_generation, generation + 1);
+        // The session rejects the switch: the frames and colors come back,
+        // the cancelled leave state does not.
+        runtime.reject_transition();
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+        assert_eq!(runtime.stack_len(), frames);
+        assert!(runtime.exit_intent.is_none() && runtime.telnet_exchange.is_none());
+    }
+
+    #[test]
+    fn a_later_command_must_show_a_group_of_its_own() {
+        // review 78's `nojob` witness after an earlier job: the earlier
+        // job's group is gone, and the client that follows runs in the
+        // shell's own group. Here it switches nothing, so only the missing
+        // group of its own declines.
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        // The shell's prompt changed, so no check ran for `cat`.
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop2% ");
+        assert!(!runtime.waiting_prompt_pending());
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"set +m; sw",
+            b"set +m; sw",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"\r", b"\r\n");
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"Welcome\r\nlaptop2% ",
+        );
+        assert!(runtime.waiting_prompt_pending());
+        assert_eq!(runtime.confirm_completion(&Probe::new()), None);
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+    }
+
+    #[test]
+    fn a_stopped_job_vetoes_the_commands_after_it() {
+        const DEVICE: i32 = 5151;
+        const LS: i32 = 6161;
+        let store = ProfileStore::builtin();
+        let mut runtime = at_prompt(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"sw\r", b"sw\r\n");
+        assert_eq!(
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Group(DEVICE),
+                b"",
+                b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlab@sw1> "
+            ),
+            Some(names(JUNIPER))
+        );
+        let probe = Probe::new();
+        probe.live.set(Some(DEVICE));
+        // The device stops (Ctrl-Z or by itself): the shell's prompt is back.
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"\r\nzsh: suspended  sw\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        // A local command with a job of its own ends; the device is still there.
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"cat long.log\r",
+            b"cat long.log\r\n",
+        );
+        read(&mut runtime, &store, Foreground::Group(JOB), b"", LOG);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        // `kill %1` ends the device, but a builtin shows no group of its own.
+        probe.live.set(None);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"kill %1\r",
+            b"kill %1\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_ne!(runtime.active_profiles(), names(LOCAL));
+        // The next command with a job of its own does.
+        read(&mut runtime, &store, Foreground::Shell, b"ls\r", b"ls\r\n");
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Group(LS),
+            b"",
+            b"a b c\r\n",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+    }
+
+    #[test]
+    fn an_empty_line_keeps_the_current_command() {
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        let probe = Probe::new();
+        probe.foreground.set(Foreground::Unknown);
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        probe.foreground.set(Foreground::Shell);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"\r",
+            b"\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+    }
+
+    #[test]
+    fn at_the_baseline_the_watch_ends_at_the_prompt() {
+        let store = ProfileStore::builtin();
+        let mut runtime = at_prompt(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"ls\r", b"ls\r\n");
+        assert!(runtime.wants_foreground_sample());
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Group(JOB),
+            b"",
+            b"a b c\r\n",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(runtime.confirm_completion(&Probe::new()), None);
+        assert!(
+            !runtime.wants_foreground_sample(),
+            "typing at the next prompt asks nothing"
+        );
+    }
+
+    #[test]
+    fn an_edited_line_is_ended_by_its_own_group() {
+        let store = ProfileStore::builtin();
+        let mut runtime = at_prompt(&store);
+        // Up arrow recalls `cat long.log`: the line's text is unknown.
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"\x1b[A",
+            b"cat long.log",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"\r", b"\r\n");
+        let mut switched = None;
+        for _ in 0..4 {
+            switched = switched.or(read(&mut runtime, &store, Foreground::Group(JOB), b"", LOG));
+        }
+        assert_eq!(switched, Some(names(CISCO)));
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(
+            runtime.confirm_completion(&Probe::new()),
+            Some(names(LOCAL))
+        );
+    }
+
+    #[test]
+    fn a_pager_s_q_does_not_make_the_next_line_the_pager_s() {
+        const LESS: i32 = 8181;
+        let store = ProfileStore::builtin();
+        // `q` goes to less with no Enter after it, and the shell's prompt
+        // comes in a later read, or in the same read once less is gone.
+        for same_read in [false, true] {
+            let mut runtime = at_prompt(&store);
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Shell,
+                b"less long.log\r",
+                b"less long.log\r\n",
+            );
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Group(LESS),
+                b"",
+                b"Gi0/1 up\r\n:",
+            );
+            if same_read {
+                read(&mut runtime, &store, Foreground::Shell, b"q", b"\rlaptop% ");
+            } else {
+                read(&mut runtime, &store, Foreground::Group(LESS), b"q", b"\r");
+                read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+            }
+            assert!(runtime.waiting_prompt_pending(), "same read: {same_read}");
+            assert_eq!(runtime.confirm_completion(&Probe::new()), None);
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Shell,
+                b"cat long.log\r",
+                b"cat long.log\r\n",
+            );
+            let mut switched = None;
+            for _ in 0..4 {
+                switched =
+                    switched.or(read(&mut runtime, &store, Foreground::Group(JOB), b"", LOG));
+            }
+            assert_eq!(switched, Some(names(CISCO)), "same read: {same_read}");
+            read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+            assert_eq!(
+                runtime.confirm_completion(&Probe::new()),
+                Some(names(LOCAL)),
+                "same read: {same_read}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_switch_no_job_was_seen_making_never_restores() {
+        // `cat long.log; exec ssh match`, or `cat long.log; set +m; ssh
+        // match`: `cat`'s group was seen and is gone, then the client writes
+        // from the shell's own pid or group.
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        assert_eq!(
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Shell,
+                b"",
+                b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlaptop% "
+            ),
+            Some(names(JUNIPER))
+        );
+        assert!(!runtime.waiting_prompt_pending());
+        assert_eq!(runtime.confirm_completion(&Probe::new()), None);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"show version\r",
+            b"show version\r\nHostname: sw1\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&Probe::new()), None);
+        assert_eq!(runtime.active_profiles(), names(JUNIPER));
+    }
+
+    #[test]
+    fn a_replaced_program_never_restores() {
+        // The same, with a client that switches nothing: only the program
+        // running in the shell's pid tells.
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"Welcome\r\nlaptop% ",
+        );
+        let probe = Probe::new();
+        probe.program_unchanged.set(false);
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+        // Nothing is watched again in this session.
+        probe.program_unchanged.set(true);
+        read(&mut runtime, &store, Foreground::Shell, b"ls\r", b"ls\r\n");
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Group(JOB),
+            b"",
+            b"a b c\r\n",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert!(!runtime.wants_foreground_sample());
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+    }
+
+    #[test]
+    fn an_exec_line_ends_the_watch_and_its_sampling() {
+        // The other checks would decline too; this one also stops asking
+        // the terminal for the rest of what `exec` runs.
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop2% ");
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"exec plainhost\r",
+            b"exec plainhost\r\n",
+        );
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"Welcome\r\nlaptop2% ",
+        );
+        assert!(!runtime.wants_foreground_sample());
+        assert!(!runtime.waiting_prompt_pending());
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+    }
+
+    #[test]
+    fn a_program_in_the_shell_s_own_group_keeps_the_colors_until_it_ends() {
+        // `cat long.log; set +m; ciscohost`: the client's banner matches the
+        // profile already active, so no switch shows it, and its prompt is
+        // the local prompt. Only the shell's group, not alone, tells.
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        assert_eq!(
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Shell,
+                b"",
+                b"Cisco IOS Software, C2960 Software\r\nlaptop% "
+            ),
+            None
+        );
+        let probe = Probe::new();
+        probe.shell_group_alone.set(false);
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"show version\r",
+            b"show version\r\nHostname: sw1\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+        // The client ends. Lines typed to it looked like the shell's, so
+        // the next command with a group of its own ends the colors.
+        probe.shell_group_alone.set(true);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"exit\r",
+            b"exit\r\nbye\r\nlaptop% ",
+        );
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+        read(&mut runtime, &store, Foreground::Shell, b"ls\r", b"ls\r\n");
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Group(JOB + 1),
+            b"",
+            b"a b c\r\n",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
     }
 }

@@ -27,7 +27,7 @@ use super::CliError;
 use super::args::Options;
 use super::profile_selection::dynamic_profile_enabled;
 use super::runtime::{register_for_reload, unregister_before_exit};
-use super::stream::{InputSource, PreparedSession, highlight_stream, prepare_session};
+use super::stream::{InputSource, PreparedSession, PtyProbe, highlight_stream, prepare_session};
 use super::trace::IoTrace;
 
 const STRIPPED_ITERM_ENV: [&str; 6] = [
@@ -1644,6 +1644,16 @@ fn run_session(
             pty_fd,
             idle_fd,
             recent_input: Some(recent_input),
+            terminal: idle_fd
+                .zip(
+                    child
+                        .process_id()
+                        .and_then(|pid| libc::pid_t::try_from(pid).ok()),
+                )
+                .map(|(master_fd, shell_pid)| {
+                    Arc::new(PtyProbe::new(master_fd, shell_pid))
+                        as Arc<dyn crate::profile_runtime::TerminalProbe + Send + Sync>
+                }),
         },
         reload_watcher,
         trace,

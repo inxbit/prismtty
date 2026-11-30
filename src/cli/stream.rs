@@ -16,7 +16,7 @@ use crate::highlight::{
     incomplete_sanitize_start, is_incomplete_utf8_prefix, read_screen_titles_as_apc, strip_ansi,
     strip_string_escapes,
 };
-use crate::profile_runtime::ProfileRuntime;
+use crate::profile_runtime::{Foreground, GroupState, ProfileRuntime, TerminalProbe};
 use crate::profiles::ProfileStore;
 use crate::terminal_text::escape_untrusted;
 
@@ -76,6 +76,250 @@ pub(super) struct InputSource {
     pub(super) pty_fd: Option<RawFd>,
     pub(super) idle_fd: Option<RawFd>,
     pub(super) recent_input: Option<Arc<Mutex<Vec<u8>>>>,
+    /// The wrapped command's terminal, asked which job owns it and whether
+    /// a job is gone, while a typed command is watched.
+    pub(super) terminal: Option<Arc<dyn TerminalProbe + Send + Sync>>,
+}
+
+/// The PTY master of the wrapped command and that command's pid.
+pub(super) struct PtyProbe {
+    pub(super) master_fd: RawFd,
+    pub(super) shell_pid: libc::pid_t,
+    /// The program the wrapped pid ran at the session's first output.
+    pub(super) program: std::sync::OnceLock<Option<ProgramIdentity>>,
+}
+
+/// An executable and the arguments it was started with.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct ProgramIdentity {
+    path: std::path::PathBuf,
+    args: Vec<u8>,
+}
+
+fn program_identity(pid: libc::pid_t) -> Option<ProgramIdentity> {
+    Some(ProgramIdentity {
+        path: program_path(pid)?,
+        args: program_args(pid)?,
+    })
+}
+
+impl PtyProbe {
+    pub(super) fn new(master_fd: RawFd, shell_pid: libc::pid_t) -> Self {
+        Self {
+            master_fd,
+            shell_pid,
+            program: std::sync::OnceLock::new(),
+        }
+    }
+}
+
+/// The executable a process runs.
+#[cfg(target_os = "macos")]
+fn program_path(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    let mut buffer = vec![0_u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
+    // SAFETY: the buffer is writable for the length passed.
+    let length = unsafe {
+        libc::proc_pidpath(
+            pid,
+            buffer.as_mut_ptr().cast(),
+            libc::PROC_PIDPATHINFO_MAXSIZE as u32,
+        )
+    };
+    let length = usize::try_from(length).ok().filter(|length| *length > 0)?;
+    buffer.truncate(length);
+    Some(std::ffi::OsString::from_vec(buffer).into())
+}
+
+#[cfg(target_os = "linux")]
+fn program_path(pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn program_path(_pid: libc::pid_t) -> Option<std::path::PathBuf> {
+    None
+}
+
+/// The arguments a process was started with, each ending in a NUL.
+#[cfg(target_os = "macos")]
+fn program_args(pid: libc::pid_t) -> Option<Vec<u8>> {
+    let mut name = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    let mut size: libc::size_t = 0;
+    // SAFETY: a size query writes only `size`.
+    let queried = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if queried != 0 || size < 4 {
+        return None;
+    }
+    let mut buffer = vec![0_u8; size];
+    // SAFETY: the buffer is writable for `size` bytes, which is passed.
+    let read = unsafe {
+        libc::sysctl(
+            name.as_mut_ptr(),
+            3,
+            buffer.as_mut_ptr().cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if read != 0 {
+        return None;
+    }
+    buffer.truncate(size);
+    // argc, the executable path and its padding, then argc arguments.
+    let argc = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
+    let mut rest = buffer.get(4..)?;
+    rest = &rest[rest.iter().position(|byte| *byte == 0)?..];
+    rest = &rest[rest.iter().position(|byte| *byte != 0)?..];
+    let mut args = Vec::new();
+    for _ in 0..argc {
+        let end = rest.iter().position(|byte| *byte == 0)?;
+        args.extend_from_slice(&rest[..=end]);
+        rest = &rest[end + 1..];
+    }
+    Some(args)
+}
+
+#[cfg(target_os = "linux")]
+fn program_args(pid: libc::pid_t) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn program_args(_pid: libc::pid_t) -> Option<Vec<u8>> {
+    None
+}
+
+/// Whether a process other than `group`'s leader is in that group.
+#[cfg(target_os = "macos")]
+fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
+    let mut pids = [0 as libc::pid_t; 64];
+    let size = libc::c_int::try_from(std::mem::size_of_val(&pids)).ok()?;
+    // SAFETY: the buffer is writable for the size passed.
+    let listed = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size) };
+    if listed < 0 || !pids.contains(&group) {
+        // A listing without the leader itself says nothing.
+        return None;
+    }
+    Some(pids.iter().any(|pid| *pid > 0 && *pid != group))
+}
+
+#[cfg(target_os = "linux")]
+fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
+    // Any error listing /proc is unknown, not alone.
+    for entry in std::fs::read_dir("/proc").ok()? {
+        let Some(pid) = entry
+            .ok()?
+            .file_name()
+            .to_str()
+            .and_then(|name| name.parse::<libc::pid_t>().ok())
+        else {
+            continue;
+        };
+        if pid == group {
+            continue;
+        }
+        // A process that exited since the listing has no stat any more.
+        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
+            continue;
+        };
+        // pid (comm) state ppid pgrp ...
+        let pgrp = stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(2))
+            .and_then(|field| field.parse::<libc::pid_t>().ok())?;
+        if pgrp == group {
+            return Some(true);
+        }
+    }
+    Some(false)
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn group_has_other_members(_group: libc::pid_t) -> Option<bool> {
+    None
+}
+
+impl TerminalProbe for PtyProbe {
+    fn foreground(&self) -> Foreground {
+        // SAFETY: tcgetpgrp has no memory-safety preconditions; a stale or
+        // foreign descriptor only makes it fail.
+        let group = unsafe { libc::tcgetpgrp(self.master_fd) };
+        if group <= 0 {
+            Foreground::Unknown
+        } else if group == self.shell_pid {
+            Foreground::Shell
+        } else {
+            Foreground::Group(group)
+        }
+    }
+
+    fn group_state(&self, group: i32) -> GroupState {
+        // kill(-1, ...) would mean every process this user may signal.
+        if group <= 1 {
+            return GroupState::Unknown;
+        }
+        // SAFETY: signal 0 delivers nothing; kill only checks that the
+        // group exists and may be signalled.
+        if unsafe { libc::kill(-group, 0) } == 0 {
+            return GroupState::Live;
+        }
+        match io::Error::last_os_error().raw_os_error() {
+            Some(libc::ESRCH) => GroupState::Gone,
+            // A group that exists but may not be signalled is still there.
+            Some(libc::EPERM) => GroupState::Live,
+            _ => GroupState::Unknown,
+        }
+    }
+
+    fn program_unchanged(&self) -> bool {
+        match self.program.get() {
+            Some(Some(program)) => program_identity(self.shell_pid).as_ref() == Some(program),
+            _ => false,
+        }
+    }
+
+    fn shell_group_alone(&self) -> bool {
+        group_has_other_members(self.shell_pid) == Some(false)
+    }
+
+    /// Records the wrapped pid's program once: its first output means it
+    /// has started.
+    fn note_output(&self) {
+        self.program
+            .get_or_init(|| program_identity(self.shell_pid));
+    }
+}
+
+/// No terminal to ask: nothing is ever proven.
+struct NoTerminal;
+
+impl TerminalProbe for NoTerminal {
+    fn foreground(&self) -> Foreground {
+        Foreground::Unknown
+    }
+
+    fn group_state(&self, _group: i32) -> GroupState {
+        GroupState::Unknown
+    }
+
+    fn program_unchanged(&self) -> bool {
+        false
+    }
+
+    fn shell_group_alone(&self) -> bool {
+        false
+    }
 }
 
 /// The profile store, overlay config and initial highlighter, loaded and
@@ -123,6 +367,10 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
 ) -> Result<(), CliError> {
     let mut session = prepared.session;
     let options = session.options;
+    let terminal: &dyn TerminalProbe = match input.terminal.as_deref() {
+        Some(terminal) => terminal,
+        None => &NoTerminal,
+    };
     let started = Instant::now();
     let mut input_bytes = 0usize;
     let mut buffer = [0_u8; 8192];
@@ -175,6 +423,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         profile_input_rx.as_ref(),
         dynamic_profiles.then_some(session.profile_store()),
         &first_chunk,
+        terminal,
     ) {
         apply_automatic_profile_switch(
             &mut session,
@@ -207,14 +456,33 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         // only so long; a program that has gone quiet still gets its output
         // drawn. Once the command has exited nothing can complete it, so the
         // end of the stream draws it instead.
-        if input.interactive
-            && !session.buffered_echo().is_empty()
+        // The watched command's prompt is the waiting line: once the
+        // terminal stays quiet for the same holdback, check that the
+        // command ended.
+        let echo_held = input.interactive && !session.buffered_echo().is_empty();
+        let prompt_held = profile_runtime
+            .as_ref()
+            .is_some_and(ProfileRuntime::waiting_prompt_pending);
+        if (echo_held || prompt_held)
             && !session.child_exit_seen()
             && wait_idle(input.idle_fd, PROGRAM_OUTPUT_HOLDBACK)
         {
-            trace.log("FLUSH", b"holdback");
-            session.flush_input_echo(writer, &trace)?;
-            flush_before_wait(&mut session, writer, &trace, &input)?;
+            if let Some(runtime) = profile_runtime.as_mut().filter(|_| prompt_held) {
+                if let Some(next_profile_names) = runtime.confirm_completion(terminal) {
+                    apply_automatic_profile_switch(
+                        &mut session,
+                        writer,
+                        &trace,
+                        Some(runtime),
+                        next_profile_names,
+                    );
+                }
+            }
+            if echo_held {
+                trace.log("FLUSH", b"holdback");
+                session.flush_input_echo(writer, &trace)?;
+                flush_before_wait(&mut session, writer, &trace, &input)?;
+            }
         }
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -233,6 +501,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             profile_input_rx.as_ref(),
             dynamic_profiles.then_some(session.profile_store()),
             &chunk,
+            terminal,
         ) {
             apply_automatic_profile_switch(
                 &mut session,
@@ -770,15 +1039,30 @@ fn observe_dynamic_profile(
     profile_input_rx: Option<&mpsc::Receiver<Vec<u8>>>,
     store: Option<&ProfileStore>,
     chunk: &AnsiChunk,
+    terminal: &dyn TerminalProbe,
 ) -> Option<Vec<String>> {
     let runtime = runtime.as_mut()?;
     let store = store?;
+    terminal.note_output();
+    // The ioctl runs only while a typed command is watched. The sample
+    // describes who owns the terminal now, not who wrote this read.
+    let sample = if runtime.wants_foreground_sample() {
+        terminal.foreground()
+    } else {
+        Foreground::Unknown
+    };
+    runtime.note_foreground(sample);
     if let Some(receiver) = profile_input_rx {
         while let Ok(input) = receiver.try_recv() {
             runtime.observe_input(&input);
         }
     }
-    runtime.observe_output(chunk.visible_bytes(), store)
+    let transition = runtime.observe_output(chunk.visible_bytes(), store);
+    if transition.is_none() && runtime.completion_due() {
+        // A key typed at the watched command's prompt came with this read.
+        return runtime.confirm_completion(terminal);
+    }
+    transition
 }
 
 /// Whether startup detection should rescan its sample after a chunk whose
@@ -820,6 +1104,9 @@ fn apply_automatic_profile_switch<W: Write>(
         }
     };
 
+    if accepted {
+        trace.log("PROFILE", session.profile_names().join(", ").as_bytes());
+    }
     if let Some(runtime) = runtime {
         if accepted {
             runtime.accept_transition();
@@ -1576,6 +1863,7 @@ mod tests {
             pty_fd: interactive.then(|| pty.master.as_raw_fd()),
             idle_fd: None,
             recent_input: None,
+            terminal: None,
         };
         let reads_made = Rc::new(Cell::new(0));
         let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
@@ -2736,6 +3024,7 @@ mod tests {
             pty_fd: None,
             idle_fd,
             recent_input: None,
+            terminal: None,
         };
         let trace = super::IoTrace::open(trace_path).expect("trace opens");
         let reader = ChunkedReader(chunks.iter().map(|chunk| chunk.to_vec()).collect());
@@ -4597,6 +4886,7 @@ mod tests {
             pty_fd: Some(master_fd),
             idle_fd: None,
             recent_input: Some(recent.clone()),
+            terminal: None,
         };
         // Real trace so we can assert the prompt-echo flush fired DURING the read
         // loop (a FLUSH marker), distinguishing it from finish() emitting the
@@ -4680,6 +4970,7 @@ mod tests {
             pty_fd: Some(master_fd),
             idle_fd: None,
             recent_input: Some(recent.clone()),
+            terminal: None,
         };
         let trace_file = tempfile::NamedTempFile::new().expect("trace temp file");
         let trace_path = trace_file.path().to_path_buf();
@@ -4762,6 +5053,7 @@ mod tests {
             pty_fd,
             idle_fd: None,
             recent_input: None,
+            terminal: None,
         };
         let prepared = super::prepare_session(&options, true).expect("session prepares");
         let trace = super::IoTrace::open(None).expect("no-op trace");
@@ -4898,6 +5190,7 @@ mod tests {
             pty_fd: None,
             idle_fd: Some(quiet.master.as_raw_fd()),
             recent_input: None,
+            terminal: None,
         };
         let trace_file = tempfile::NamedTempFile::new().expect("trace temp file");
         let trace = super::IoTrace::open(Some(trace_file.path())).expect("trace opens");
@@ -4991,6 +5284,7 @@ mod tests {
                 pty_fd: None,
                 idle_fd: None,
                 recent_input: None,
+                terminal: None,
             };
             // The built-in store, so a profiles.d detection hint on this host
             // cannot end detection early and change the count.
@@ -5013,5 +5307,458 @@ mod tests {
 
         assert_eq!(detection_passes(b"show version\nuptime"), 3);
         assert_eq!(detection_passes(b"show version\nuptime\n"), 3);
+    }
+}
+
+/// The read loop and the local command watch: the per-read foreground
+/// sample, the waiting-prompt holdback, a key typed during it, and handoffs
+/// in one read or split across reads. A real PTY carries the output, so the
+/// holdback waits on a real descriptor; a scripted probe stands in for the
+/// terminal's jobs.
+#[cfg(test)]
+mod watch_stream_tests {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::Duration;
+
+    use crate::profile_runtime::{Foreground, GroupState, TerminalProbe};
+
+    #[derive(Default)]
+    struct Probe {
+        state: Mutex<(Foreground, bool)>,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl TerminalProbe for Probe {
+        fn foreground(&self) -> Foreground {
+            self.calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.state.lock().expect("probe").0
+        }
+
+        fn group_state(&self, _group: i32) -> GroupState {
+            if self.state.lock().expect("probe").1 {
+                GroupState::Gone
+            } else {
+                GroupState::Live
+            }
+        }
+
+        fn program_unchanged(&self) -> bool {
+            true
+        }
+
+        fn shell_group_alone(&self) -> bool {
+            true
+        }
+    }
+
+    #[derive(Clone)]
+    enum Step {
+        /// Bytes the program writes to its terminal.
+        Out(&'static [u8]),
+        /// Keys the user types.
+        Keys(&'static [u8]),
+        /// Who owns the terminal from now on, and whether the job is gone.
+        Owner(Foreground, bool),
+        Wait(u64),
+        /// Records how many times the terminal's owner was asked so far.
+        Mark,
+    }
+
+    /// The master side of the PTY; a hung-up slave ends the stream.
+    struct Master(std::fs::File);
+
+    impl Read for Master {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            match self.0.read(buf) {
+                Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
+                other => other,
+            }
+        }
+    }
+
+    /// Runs the steps and returns the trace in order: each output read and
+    /// each profile switch.
+    fn run(steps: &[Step]) -> Vec<(String, String)> {
+        run_counting(steps).0
+    }
+
+    /// The same, with how many times the terminal's owner was asked.
+    fn run_counting(steps: &[Step]) -> (Vec<(String, String)>, usize) {
+        let (trace, calls, _) = run_marked(steps);
+        (trace, calls)
+    }
+
+    /// The same, with the count at each `Step::Mark`.
+    fn run_marked(steps: &[Step]) -> (Vec<(String, String)>, usize, Vec<usize>) {
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut termios = nix::sys::termios::tcgetattr(&pty.slave).expect("termios");
+        nix::sys::termios::cfmakeraw(&mut termios);
+        nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &termios)
+            .expect("raw slave");
+        let master_fd = pty.master.as_raw_fd();
+        let reader = Master(std::fs::File::from(pty.master));
+        let probe = Arc::new(Probe::default());
+        *probe.state.lock().expect("probe") = (Foreground::Shell, true);
+        let (keys, keys_rx) = mpsc::sync_channel(64);
+
+        let mut config = tempfile::NamedTempFile::new().expect("temp config");
+        std::io::Write::write_all(&mut config, b"rules: []\n").expect("write temp config");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let session = super::HighlightSession::new(
+            &options,
+            crate::profiles::ProfileStore::builtin(),
+            true,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds");
+        let trace_file = tempfile::NamedTempFile::new().expect("trace");
+        let trace = super::IoTrace::open(Some(trace_file.path())).expect("trace opens");
+        let input = super::InputSource {
+            interactive: true,
+            pty_fd: None,
+            idle_fd: Some(master_fd),
+            recent_input: None,
+            terminal: Some(Arc::clone(&probe) as Arc<dyn TerminalProbe + Send + Sync>),
+        };
+        let script_steps = steps.to_vec();
+        let slave = pty.slave;
+        let mut marks = Vec::new();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut slave = std::fs::File::from(slave);
+                for step in script_steps {
+                    match step {
+                        Step::Out(bytes) => {
+                            std::io::Write::write_all(&mut slave, bytes).expect("write");
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        Step::Keys(bytes) => keys.send(bytes.to_vec()).expect("keys"),
+                        Step::Owner(foreground, gone) => {
+                            *probe.state.lock().expect("probe") = (foreground, gone);
+                        }
+                        Step::Wait(ms) => std::thread::sleep(Duration::from_millis(ms)),
+                        Step::Mark => {
+                            marks.push(probe.calls.load(std::sync::atomic::Ordering::Relaxed));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(400));
+            });
+            let mut output = Vec::new();
+            super::highlight_stream(
+                reader,
+                &mut output,
+                super::PreparedSession { session },
+                input,
+                None,
+                trace,
+                Some(keys_rx),
+            )
+            .expect("stream runs");
+        });
+
+        let calls = probe.calls.load(std::sync::atomic::Ordering::Relaxed);
+        let trace = std::fs::read_to_string(trace_file.path())
+            .expect("read trace")
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split_whitespace();
+                let _time = fields.next()?;
+                let kind = fields.next()?.to_string();
+                let bytes: Vec<u8> = fields
+                    .map(|hex| u8::from_str_radix(hex, 16).unwrap_or(b'?'))
+                    .collect();
+                matches!(kind.as_str(), "OUT" | "PROFILE")
+                    .then(|| (kind, String::from_utf8_lossy(&bytes).into_owned()))
+            })
+            .collect();
+        (trace, calls, marks)
+    }
+
+    const PROMPT: &[u8] = b"laptop% ";
+    const LOG: &[u8] = b"Router#show clock\r\n12:00 UTC\r\nRouter#show version\r\nVersion 1\r\n";
+
+    /// `cat long.log` typed at the prompt, its job printing a Cisco log.
+    fn command_switching_to_cisco() -> Vec<Step> {
+        vec![
+            Step::Out(PROMPT),
+            Step::Wait(100),
+            Step::Keys(b"cat long.log\r"),
+            Step::Out(b"cat long.log\r\n"),
+            Step::Owner(Foreground::Group(4242), false),
+            Step::Out(LOG),
+            Step::Out(LOG),
+            Step::Out(LOG),
+        ]
+    }
+
+    fn profiles(trace: &[(String, String)]) -> Vec<&str> {
+        trace
+            .iter()
+            .filter(|(kind, _)| kind == "PROFILE")
+            .map(|(_, text)| text.as_str())
+            .collect()
+    }
+
+    /// The index of the first record matching, or `usize::MAX`.
+    fn position(trace: &[(String, String)], kind: &str, text: &str) -> usize {
+        trace
+            .iter()
+            .position(|(k, t)| k == kind && t.contains(text))
+            .unwrap_or(usize::MAX)
+    }
+
+    #[test]
+    fn the_prompt_quiet_for_the_holdback_ends_the_command_s_colors() {
+        let mut steps = command_switching_to_cisco();
+        steps.extend([
+            Step::Owner(Foreground::Shell, true),
+            Step::Out(b"\r\nlaptop% "),
+            Step::Wait(400),
+            Step::Keys(b"p"),
+            Step::Out(b"p"),
+        ]);
+        let trace = run(&steps);
+        assert_eq!(profiles(&trace), ["generic, cisco", "generic"], "{trace:?}");
+        let restore = trace
+            .iter()
+            .rposition(|(k, t)| k == "PROFILE" && t == "generic")
+            .unwrap();
+        assert!(restore > position(&trace, "OUT", "laptop% "), "{trace:?}");
+        assert!(
+            restore
+                < trace
+                    .iter()
+                    .rposition(|(k, t)| k == "OUT" && t == "p")
+                    .unwrap(),
+            "{trace:?}"
+        );
+    }
+
+    #[test]
+    fn a_key_typed_during_the_holdback_ends_them_before_its_echo_is_drawn() {
+        let mut steps = command_switching_to_cisco();
+        steps.extend([
+            Step::Owner(Foreground::Shell, true),
+            Step::Out(b"\r\nlaptop% "),
+            Step::Wait(60),
+            Step::Keys(b"p"),
+            Step::Out(b"p"),
+        ]);
+        let trace = run(&steps);
+        assert_eq!(profiles(&trace), ["generic, cisco", "generic"], "{trace:?}");
+        let restore = trace
+            .iter()
+            .rposition(|(k, t)| k == "PROFILE" && t == "generic")
+            .unwrap();
+        let echo = trace
+            .iter()
+            .rposition(|(k, t)| k == "OUT" && t == "p")
+            .unwrap();
+        // The switch belongs to the echo's own read: applied after that read
+        // and before it is drawn.
+        assert_eq!(restore, echo + 1, "{trace:?}");
+    }
+
+    #[test]
+    fn the_handoff_in_one_read_or_split_across_reads_ends_them_alike() {
+        for tail in [
+            &[Step::Out(b"Version 1\r\nlaptop% ")][..],
+            &[Step::Out(b"\r\nlap"), Step::Out(b"top% ")][..],
+        ] {
+            let mut steps = command_switching_to_cisco();
+            steps.push(Step::Owner(Foreground::Shell, true));
+            steps.extend(tail.iter().cloned());
+            steps.push(Step::Wait(400));
+            let trace = run(&steps);
+            assert_eq!(profiles(&trace), ["generic, cisco", "generic"], "{trace:?}");
+        }
+    }
+
+    #[test]
+    fn a_live_job_printing_the_local_prompt_keeps_its_colors() {
+        for owner in [Foreground::Group(4242), Foreground::Shell] {
+            let mut steps = command_switching_to_cisco();
+            // The job still owns the terminal, or the shell does while the
+            // job is stopped: either way the job is not gone.
+            steps.extend([
+                Step::Owner(owner, false),
+                Step::Out(b"\r\nlap"),
+                Step::Wait(100),
+                Step::Out(b"top% "),
+                Step::Wait(400),
+                Step::Keys(b"show version\r"),
+                Step::Out(b"show version\r\nVersion 1\r\nlaptop% "),
+                Step::Wait(400),
+            ]);
+            let trace = run(&steps);
+            assert_eq!(profiles(&trace), ["generic, cisco"], "{owner:?}: {trace:?}");
+        }
+    }
+
+    #[test]
+    fn the_sample_is_taken_per_read_not_at_the_check() {
+        // The prompt's read was sampled while the job owned the terminal;
+        // the shell owning it later does not make that read the shell's.
+        let mut steps = command_switching_to_cisco();
+        steps.extend([
+            Step::Out(b"\r\nlaptop% "),
+            Step::Wait(30),
+            Step::Owner(Foreground::Shell, true),
+            Step::Wait(400),
+        ]);
+        let trace = run(&steps);
+        assert_eq!(profiles(&trace), ["generic, cisco"], "{trace:?}");
+    }
+
+    #[test]
+    fn remote_sessions_are_left_to_frames_and_the_terminal_is_not_asked() {
+        // ssh typed at the local prompt opens frames; leaving the nested
+        // device is profile-leave's (the bracket, the parent prompt, the
+        // echo of the next line), and no command is watched, so no ioctl
+        // runs.
+        let steps = [
+            Step::Out(PROMPT),
+            Step::Wait(100),
+            Step::Keys(b"ssh sw1\r"),
+            Step::Out(b"ssh sw1\r\nCisco IOS Software\r\nsw1#"),
+            Step::Wait(100),
+            Step::Keys(b"ssh sw2\r"),
+            Step::Out(b"ssh sw2\r\n--- JUNOS 22.4R3 Kernel 64-bit\r\nlab@sw2> "),
+            Step::Wait(100),
+            Step::Keys(b"exit\r"),
+            Step::Out(b"exit\r\n[Connection to sw2 closed by foreign host]\r\nsw1#"),
+            Step::Wait(400),
+            Step::Keys(b"show clock\r"),
+            Step::Out(b"show clock\r\n12:00\r\nsw1#"),
+        ];
+        let (trace, calls) = run_counting(&steps);
+        assert_eq!(
+            profiles(&trace),
+            ["generic, cisco", "generic, juniper", "generic, cisco"],
+            "{trace:?}"
+        );
+        assert_eq!(calls, 0, "{trace:?}");
+    }
+
+    #[test]
+    fn typing_at_the_prompt_after_the_check_asks_nothing() {
+        let mut steps = command_switching_to_cisco();
+        steps.extend([
+            Step::Owner(Foreground::Shell, true),
+            Step::Out(b"\r\nlaptop% "),
+            Step::Wait(400),
+            Step::Mark,
+            Step::Keys(b"e"),
+            Step::Out(b"e"),
+            Step::Keys(b"c"),
+            Step::Out(b"c"),
+            Step::Keys(b"h"),
+            Step::Out(b"h"),
+            Step::Wait(100),
+            Step::Mark,
+        ]);
+        let (trace, calls, marks) = run_marked(&steps);
+        assert_eq!(profiles(&trace), ["generic, cisco", "generic"], "{trace:?}");
+        assert!(marks[0] > 0, "the command was watched: {marks:?}");
+        assert_eq!(marks[0], marks[1], "{trace:?}");
+        assert_eq!(calls, marks[1]);
+    }
+
+    #[test]
+    fn a_device_left_with_exit_switches_back_once() {
+        // An alias reaches the device, so no remote frame is opened and the
+        // watch sees it. Its exit and the shell's prompt arrive together:
+        // profile-leave decides first, the watch after, and the colors
+        // change back once.
+        let steps = [
+            Step::Out(PROMPT),
+            Step::Wait(100),
+            Step::Keys(b"sw\r"),
+            Step::Out(b"sw\r\n"),
+            Step::Owner(Foreground::Group(5151), false),
+            Step::Out(b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlab@sw1> "),
+            Step::Wait(100),
+            Step::Keys(b"exit\r"),
+            Step::Out(b"exit\r\n"),
+            Step::Owner(Foreground::Shell, true),
+            Step::Out(b"Connection to sw1 closed.\r\nlaptop% "),
+            Step::Wait(400),
+            Step::Keys(b"e"),
+            Step::Out(b"e"),
+        ];
+        let trace = run(&steps);
+        assert_eq!(
+            profiles(&trace),
+            ["generic, juniper", "generic"],
+            "{trace:?}"
+        );
+    }
+
+    #[test]
+    fn a_client_writing_from_the_shell_s_own_group_keeps_its_colors() {
+        // `cat long.log; exec ssh match`: the client's banner and its prompt,
+        // which is the local prompt, come while the shell's pid owns the
+        // terminal. Its answer later is still drawn in its colors.
+        let mut steps = command_switching_to_cisco();
+        steps.extend([
+            Step::Owner(Foreground::Shell, true),
+            Step::Out(b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlaptop% "),
+            Step::Wait(400),
+            Step::Keys(b"show version\r"),
+            Step::Out(b"show version\r\nHostname: sw1\r\nlaptop% "),
+            Step::Wait(400),
+        ]);
+        let trace = run(&steps);
+        assert_eq!(
+            profiles(&trace),
+            ["generic, cisco", "generic, juniper"],
+            "{trace:?}"
+        );
+    }
+
+    #[test]
+    fn the_probe_sees_an_exec_and_another_process_in_the_shell_s_group() {
+        use std::os::unix::process::CommandExt;
+
+        // A shell that runs a child in its own group, then becomes the same
+        // shell binary with other arguments.
+        let mut shell = std::process::Command::new("/bin/sh")
+            .args(["-c", "sleep 0.4; exec /bin/sh -c 'sleep 1; true'"])
+            .process_group(0)
+            .spawn()
+            .expect("spawn sh");
+        let pid = libc::pid_t::try_from(shell.id()).expect("pid");
+        let probe = super::PtyProbe::new(-1, pid);
+        std::thread::sleep(Duration::from_millis(150));
+        probe.note_output();
+        assert!(probe.program_unchanged());
+        assert!(
+            !probe.shell_group_alone(),
+            "sleep runs in the shell's group"
+        );
+        std::thread::sleep(Duration::from_millis(600));
+        assert!(!probe.program_unchanged(), "the same pid was exec'd");
+
+        let mut alone = std::process::Command::new("/bin/sleep")
+            .arg("1")
+            .process_group(0)
+            .spawn()
+            .expect("spawn sleep");
+        let alone_pid = libc::pid_t::try_from(alone.id()).expect("pid");
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(super::PtyProbe::new(-1, alone_pid).shell_group_alone());
+
+        for (child, group) in [(&mut shell, pid), (&mut alone, alone_pid)] {
+            // SAFETY: the group is one this test started.
+            unsafe { libc::kill(-group, libc::SIGKILL) };
+            child.wait().expect("reap");
+        }
     }
 }
