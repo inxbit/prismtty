@@ -6118,8 +6118,10 @@ mod tests {
     }
 
     /// Arms the handler's self-pipe with a descriptor that cannot be
-    /// written, and for SIGUSR2 and then SIGTERM sets errno, runs the
-    /// handler as the kernel would, and prints errno before and after.
+    /// written, and for SIGUSR2, then SIGTERM (which records an End), then
+    /// SIGUSR2 again sets errno, runs the handler as the kernel would, with
+    /// a zeroed context, and prints errno before and after; then whether the
+    /// last run blocked both messages in that context.
     #[test]
     fn handler_errno_probe() {
         use std::os::fd::AsRawFd;
@@ -6129,30 +6131,56 @@ mod tests {
         }
         let read_only = std::fs::File::open("/dev/null").expect("open /dev/null");
         super::RAW_MODE_SIGNAL_PIPE.arm(read_only.as_raw_fd());
-        for signal in [libc::SIGUSR2, libc::SIGTERM] {
+        // Larger than any ucontext_t, and aligned for one.
+        let mut context = [0u64; 512];
+        let context = context.as_mut_ptr().cast::<libc::c_void>();
+        for (step, signal) in [libc::SIGUSR2, libc::SIGTERM, libc::SIGUSR2]
+            .into_iter()
+            .enumerate()
+        {
             nix::errno::Errno::set_raw(libc::EDOM);
-            super::restore_raw_mode_for_signal(signal, std::ptr::null_mut(), std::ptr::null_mut());
+            super::restore_raw_mode_for_signal(signal, std::ptr::null_mut(), context);
             let after = nix::errno::Errno::last_raw();
-            println!("signal {signal}: errno before={} after={after}", libc::EDOM);
+            println!(
+                "step {step} signal {signal}: errno before={} after={after}",
+                libc::EDOM
+            );
         }
         let _ = super::RAW_MODE_SIGNAL_PIPE.disarm();
+        let blocked = super::resumed_mask(context).is_some_and(|mask| {
+            // SAFETY: `mask` points into `context`, which lives here.
+            unsafe {
+                libc::sigismember(mask, libc::SIGUSR1) == 1
+                    && libc::sigismember(mask, libc::SIGUSR2) == 1
+            }
+        });
+        println!("messages blocked in the context={blocked}");
     }
 
     // The signal handler leaves errno as it found it: the code it interrupts
     // may read errno next, and a failed write to the self-pipe would
-    // otherwise have changed it.
+    // otherwise have changed it. After an End, a message is not written to
+    // the pipe, and the handler blocks both messages in the context of the
+    // thread it interrupted.
     #[test]
     fn the_signal_handler_leaves_errno_as_it_found_it() {
         let printed = run_probe("handler_errno_probe", "unwritable pipe");
-        for signal in [libc::SIGUSR2, libc::SIGTERM] {
+        for (step, signal) in [libc::SIGUSR2, libc::SIGTERM, libc::SIGUSR2]
+            .into_iter()
+            .enumerate()
+        {
             assert!(
                 printed.contains(&format!(
-                    "signal {signal}: errno before={0} after={0}",
+                    "step {step} signal {signal}: errno before={0} after={0}",
                     libc::EDOM
                 )),
                 "{printed}"
             );
         }
+        assert!(
+            printed.contains("messages blocked in the context=true"),
+            "{printed}"
+        );
     }
 
     /// The thread that takes the signals `give_back_probe` sends, a parked
