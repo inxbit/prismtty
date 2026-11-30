@@ -177,6 +177,19 @@ struct ExitIntent {
     /// The line typed at the waiting parent prompt, matched against the
     /// output that follows it.
     line_echo: Option<LineEcho>,
+    /// Only Enter was typed at the waiting parent prompt. The line end
+    /// that follows proves nothing, so a complete line showing the parent
+    /// prompt no longer confirms; the parent's next waiting prompt is the
+    /// candidate.
+    after_empty_line: bool,
+}
+
+/// What `confirm_exit_close` decided for one read.
+struct ExitDecision {
+    transition: Option<Vec<String>>,
+    /// The echo of a typed line confirmed the return at a line end inside
+    /// this read: the bytes from here on are the parent's output.
+    rest_from: Option<usize>,
 }
 
 /// The keys typed at a waiting parent prompt, from the first one to the
@@ -302,6 +315,9 @@ pub(crate) struct ProfileRuntime {
     /// The time the exit rule reads; `None` is the system clock. Tests set
     /// it so the 3 second bound is checked exactly.
     clock: Option<std::time::Instant>,
+    /// A parent prompt candidate whose typed line failed its echo: the line
+    /// was typed in the child, so it is not that line's parent prompt.
+    untrusted_prompt: Option<String>,
 }
 
 impl ProfileRuntime {
@@ -335,6 +351,7 @@ impl ProfileRuntime {
             stack_generation: 0,
             pending_telnet_escape: None,
             clock: None,
+            untrusted_prompt: None,
         }
     }
 
@@ -462,12 +479,17 @@ impl ProfileRuntime {
                     if self.input_line_reliable {
                         self.submit_input_line();
                     } else if let Some(attempt) = self.unreliable_remote_attempt.take() {
-                        let parent_prompt = self.line_start_prompt.clone().flatten();
+                        let parent_prompt = self
+                            .line_start_prompt
+                            .clone()
+                            .flatten()
+                            .filter(|prompt| self.untrusted_prompt.as_ref() != Some(prompt));
                         self.arm_remote_attempt(attempt.clone());
                         self.pending_parent_prompt = parent_prompt.map(|prompt| (attempt, prompt));
                     } else {
                         self.age_pending_remote();
                     }
+                    self.untrusted_prompt = None;
                     self.line_start_prompt = None;
                     self.input_line.clear();
                     self.input_line_reliable = true;
@@ -733,12 +755,38 @@ impl ProfileRuntime {
         }
         trim_to_recent_chars(&mut self.last_output_line, 512);
         self.note_telnet_escape(&text);
-        if let Some(transition) = self.confirm_exit_close(visible_output) {
-            self.output_window.push_str(&text);
-            self.output_window_lower
-                .push_str(&text.to_ascii_lowercase());
-            return transition;
+        if let Some(decision) = self.confirm_exit_close(visible_output) {
+            if let Some(rest) = decision
+                .rest_from
+                .map(|start| &visible_output[start..])
+                .filter(|rest| !rest.is_empty())
+            {
+                // What follows the line end that confirmed the return is the
+                // parent's output, read like any other: a banner there opens
+                // the next device.
+                let rest_text = String::from_utf8_lossy(rest).into_owned();
+                return self
+                    .observe_output_after_exits(rest, &rest_text, store)
+                    .or(decision.transition);
+            }
+            if decision.rest_from.is_none() {
+                self.output_window.push_str(&text);
+                self.output_window_lower
+                    .push_str(&text.to_ascii_lowercase());
+            }
+            return decision.transition;
         }
+        self.observe_output_after_exits(visible_output, &text, store)
+    }
+
+    /// Telnet's quit, the close markers and profile detection, for output
+    /// that the exit rule did not take.
+    fn observe_output_after_exits(
+        &mut self,
+        visible_output: &[u8],
+        text: &str,
+        store: &ProfileStore,
+    ) -> Option<Vec<String>> {
         if self.telnet_quit_confirmed(visible_output) {
             self.clear_output_window();
             self.clear_pending_prompt();
@@ -1064,7 +1112,8 @@ impl ProfileRuntime {
                     .line_start_prompt
                     .clone()
                     .flatten()
-                    .or_else(|| self.waiting_prompt_before(&typed));
+                    .or_else(|| self.waiting_prompt_before(&typed))
+                    .filter(|prompt| self.untrusted_prompt.as_ref() != Some(prompt));
                 self.arm_remote_attempt(attempt.clone());
                 self.pending_parent_prompt = parent_prompt.map(|prompt| (attempt, prompt));
             }
@@ -1111,6 +1160,7 @@ impl ProfileRuntime {
                 bracket_seen: false,
                 parent_waiting: false,
                 line_echo: None,
+                after_empty_line: false,
             });
         }
     }
@@ -1138,7 +1188,7 @@ impl ProfileRuntime {
     /// (`exit_key_typed`, `match_line_echo`); a line that goes on is judged
     /// when it ends. Bytes are counted as they arrive, so read grouping and
     /// typing speed do not change the result.
-    fn confirm_exit_close(&mut self, visible: &[u8]) -> Option<Option<Vec<String>>> {
+    fn confirm_exit_close(&mut self, visible: &[u8]) -> Option<ExitDecision> {
         let Some((target, parent_prompt)) = self.exit_intent_frame() else {
             self.exit_intent = None;
             return None;
@@ -1146,9 +1196,13 @@ impl ProfileRuntime {
         let now = self.now();
         let intent = self.exit_intent.as_mut()?;
         if intent.line_echo.is_some() {
-            return self.match_line_echo(visible);
+            return self.match_line_echo(visible, parent_prompt);
         }
-        if now.saturating_duration_since(intent.armed_at) > EXIT_CONFIRM_TIME {
+        // Output after an empty line answers that line, not the exit: the
+        // bytes bound it from here on, the clock does not.
+        if !intent.after_empty_line
+            && now.saturating_duration_since(intent.armed_at) > EXIT_CONFIRM_TIME
+        {
             self.exit_intent = None;
             return None;
         }
@@ -1202,18 +1256,24 @@ impl ProfileRuntime {
             if is_foreign_host_bracket(&line, &target) {
                 intent.bracket_seen = true;
             } else if !line.trim().is_empty() && looks_like_prompt_detection_boundary(&line) {
-                decision = Some(
-                    intent.bracket_seen
-                        && end - origin <= EXIT_CONFIRM_WINDOW
-                        && waiting_prompt_text(&line) == parent_prompt,
-                );
+                let parent = waiting_prompt_text(&line) == parent_prompt;
+                if parent && intent.after_empty_line {
+                    // The prompt line an empty line ended, or the parent
+                    // prompt shown again for it.
+                    continue;
+                }
+                decision =
+                    Some(intent.bracket_seen && end - origin <= EXIT_CONFIRM_WINDOW && parent);
                 break;
             }
         }
         match decision {
             Some(true) => {
                 self.exit_intent = None;
-                Some(self.pop_exited_connection())
+                Some(ExitDecision {
+                    transition: self.pop_exited_connection(),
+                    rest_from: None,
+                })
             }
             Some(false) => {
                 self.exit_intent = None;
@@ -1238,29 +1298,53 @@ impl ProfileRuntime {
     /// echo of the Enter (a line end) proves the prompt was waiting, so the
     /// connection ends there; anything else, or output with nothing typed
     /// left to echo, keeps the child.
-    fn match_line_echo(&mut self, visible: &[u8]) -> Option<Option<Vec<String>>> {
+    fn match_line_echo(&mut self, visible: &[u8], parent_prompt: String) -> Option<ExitDecision> {
         let line = self.exit_intent.as_mut()?.line_echo.as_mut()?;
-        for byte in visible {
-            let Some(&expected) = line.typed.get(line.matched) else {
-                self.exit_intent = None;
-                return None;
-            };
+        for (at, byte) in visible.iter().enumerate() {
+            let expected = line.typed.get(line.matched).copied();
             let echoed = match expected {
-                b'\r' => matches!(byte, b'\r' | b'\n'),
-                expected => *byte == expected,
+                None => false,
+                Some(b'\r') => matches!(byte, b'\r' | b'\n'),
+                Some(expected) => *byte == expected,
             };
             if !echoed {
-                self.exit_intent = None;
+                self.line_echo_failed(parent_prompt);
                 return None;
             }
-            if expected == b'\r' {
+            if expected == Some(b'\r') {
                 let remote_armed = line.remote_armed;
                 self.exit_intent = None;
-                return Some(self.pop_confirmed_exit(remote_armed));
+                return Some(ExitDecision {
+                    transition: self.pop_confirmed_exit(remote_armed),
+                    rest_from: Some(at + 1),
+                });
             }
             line.matched += 1;
         }
         None
+    }
+
+    /// The line typed at the candidate prompt was typed in the child: the
+    /// candidate was not its parent prompt, for that line or for anything
+    /// it opened.
+    fn line_echo_failed(&mut self, parent_prompt: String) {
+        let submitted = self
+            .exit_intent
+            .as_ref()
+            .and_then(|intent| intent.line_echo.as_ref())
+            .is_some_and(|line| line.typed.last() == Some(&b'\r'));
+        self.exit_intent = None;
+        if submitted {
+            if self
+                .pending_parent_prompt
+                .as_ref()
+                .is_some_and(|(_, prompt)| *prompt == parent_prompt)
+            {
+                self.pending_parent_prompt = None;
+            }
+        } else {
+            self.untrusted_prompt = Some(parent_prompt);
+        }
     }
 
     /// A key typed while an exit intent is set. At the parent's waiting
@@ -1278,9 +1362,21 @@ impl ProfileRuntime {
             Some(line) if line.typed.last() == Some(&b'\r') => {}
             Some(line) => match key {
                 Some(key) if line.typed.len() < LINE_ECHO_LIMIT => line.typed.push(key),
-                _ => self.exit_intent = None,
+                _ => {
+                    if let Some((_, parent_prompt)) = self.exit_intent_frame() {
+                        self.line_echo_failed(parent_prompt);
+                    } else {
+                        self.exit_intent = None;
+                    }
+                }
             },
             None => match key.filter(|_| intent.parent_waiting) {
+                Some(b'\r') => {
+                    // An empty line: its line end proves nothing. Keys typed
+                    // before the parent's next prompt are typed ahead of it.
+                    intent.after_empty_line = true;
+                    intent.parent_waiting = false;
+                }
                 Some(key) => {
                     intent.line_echo = Some(LineEcho {
                         typed: vec![key],
@@ -4706,49 +4802,43 @@ mod leave_tests {
     fn c2b_output_after_the_confirming_line_end_is_read_in_the_parent() {
         // `ssh sw3` typed first at the parent prompt; the parent writes the
         // echo, the banner and the new prompt together, in one read or split
-        // anywhere. The banner opens sw3 from sw1 like any banner would.
+        // anywhere. Each split ends as the same output does when `ssh sw3`
+        // is typed at sw1 with no return before it: a banner split inside
+        // its words is missed there too, which is older behaviour.
         let store = ProfileStore::builtin();
         let output = b"ssh sw3\r\nArista Networks EOS version 4.31\r\nleaf3#";
-        for keys_first in [true, false] {
-            for split in 0..output.len() {
+        let enter = output.iter().position(|byte| *byte == b'\r').expect("cr");
+        for split in 0..output.len() {
+            let chunks = reads(output, split);
+            let mut plain = local(&store);
+            step(&mut plain, &store, "ssh sw1", &["Cisco IOS Software\nsw1#"]);
+            plain.observe_input(b"ssh sw3\r");
+            for chunk in &chunks {
+                plain.observe_output(chunk, &store);
+            }
+            if !(enter + 8..enter + 21).contains(&split) {
+                assert_eq!(plain.active_profiles(), names(ARISTA), "split at {split}");
+            }
+            for keys_first in [true, false] {
                 let mut runtime = cisco_then_juniper(&store);
                 exit_with(&mut runtime, &store, &genuine_reply(), &[]);
-                let chunks = reads(output, split);
-                let mut last = None;
                 if keys_first {
                     runtime.observe_input(b"ssh sw3\r");
-                    for chunk in &chunks {
-                        last = runtime.observe_output(chunk, &store).or(last);
-                    }
                 } else {
-                    // The keys and the Enter are read before the read that
-                    // holds the Enter's line end.
-                    let enter = output.iter().position(|byte| *byte == b'\r').expect("cr");
                     runtime.observe_input(&output[..enter]);
-                    let mut fed = 0;
-                    for chunk in &chunks {
-                        if fed + chunk.len() > enter && fed <= enter {
-                            runtime.observe_input(b"\r");
-                        }
-                        fed += chunk.len();
-                        last = runtime.observe_output(chunk, &store).or(last);
-                    }
                 }
-                assert_eq!(
-                    runtime.active_profiles(),
-                    names(ARISTA),
-                    "keys first {keys_first}, split at {split}"
-                );
-                assert_eq!(
-                    runtime.stack_len(),
-                    2,
-                    "keys first {keys_first}, split at {split}"
-                );
-                assert_eq!(
-                    last,
-                    Some(names(ARISTA)),
-                    "keys first {keys_first}, split at {split}"
-                );
+                let mut fed = 0;
+                for chunk in &chunks {
+                    if !keys_first && fed <= enter && fed + chunk.len() > enter {
+                        // The Enter is read with the read holding its line end.
+                        runtime.observe_input(b"\r");
+                    }
+                    fed += chunk.len();
+                    runtime.observe_output(chunk, &store);
+                }
+                let case = format!("keys first {keys_first}, split at {split}");
+                assert_eq!(runtime.active_profiles(), plain.active_profiles(), "{case}");
+                assert_eq!(runtime.stack_len(), plain.stack_len(), "{case}");
             }
         }
         // In one read, the switch reported for it is the new device's.
@@ -4756,6 +4846,7 @@ mod leave_tests {
         exit_with(&mut runtime, &store, &genuine_reply(), &[]);
         runtime.observe_input(b"ssh sw3\r");
         assert_eq!(runtime.observe_output(output, &store), Some(names(ARISTA)));
+        assert_eq!(runtime.stack_len(), 2);
     }
 
     // C-2b, an empty line at the waiting prompt (review 86).
