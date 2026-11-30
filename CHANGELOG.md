@@ -13,8 +13,10 @@ All notable changes to PrismTTY are documented here.
   lines in the same read. Before, any read that held a cursor move was written
   as it came. PrismTTY colors those lines only when it can follow the cursor
   on the prompt's row and nothing in the session so far is excluded by the
-  rule in [PROMPT-REDRAW-COLORING.md](PROMPT-REDRAW-COLORING.md), which also
-  lists the controls it follows. Every other such read is written as before.
+  rule in
+  [PROMPT-REDRAW-COLORING.md](https://github.com/inxbit/prismtty/blob/main/PROMPT-REDRAW-COLORING.md),
+  which also lists the controls it follows. Every other such read is written
+  as before.
   Piped and file output, `profiles test` and the library's
   `Highlighter::highlight*` are unchanged.
 
