@@ -926,13 +926,14 @@ fn a_read_with_text_past_ascii_keeps_the_bypass_until_the_terminal_reads_utf8() 
 
 /// Only controls on the table of controls proved to leave later output
 /// drawn as it would be without them may come before a promoted read: any
-/// other one, known or not, keeps every later read on the bypass until RIS.
+/// other one, known or not, keeps every later read on the bypass for the
+/// rest of the session, RIS after it included.
 /// VT52 mode (`CSI ? 2 l`) turns the terminal's parser over to VT52, where
 /// `ESC [` starts nothing and the added SGR bytes would show as text
 /// (xterm: charproc.c, VTPrsTbl.c); Tektronix mode (`CSI ? 38 h`) leaves
 /// the VT parser altogether.
 #[test]
-fn reads_after_a_control_off_the_table_stay_on_the_bypass_until_ris_review_79() {
+fn reads_after_a_control_off_the_table_stay_on_the_bypass_for_the_session_review_79() {
     let read: &[u8] = b"error\r\n\x1b[1GR# ";
     let cases: [(&str, &[&[u8]]); 34] = [
         (
