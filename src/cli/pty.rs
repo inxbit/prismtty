@@ -6248,6 +6248,10 @@ mod tests {
                 if state != "none" {
                     pause.released.store(true, Ordering::SeqCst);
                     holds_within(limit, end_recorded);
+                    // Before `stop` catches anything again.
+                    send_to_taker(libc::SIGUSR1);
+                    std::thread::sleep(Duration::from_millis(100));
+                    println!("a SIGUSR1 right after the record did not end the process");
                 }
                 GIVE_BACK_DONE.store(true, Ordering::SeqCst);
             }
@@ -6265,11 +6269,14 @@ mod tests {
     /// give-back is done, or, should the give-back pass the gate all the
     /// same, then. In state "none", no End comes. A message given back after
     /// an End was recorded is printed, and one is sent, which kills the probe
-    /// at its default action. After the give-back, and once `stop` caught
-    /// them again where it does, prints the End recorded and whether SIGUSR1
-    /// and SIGUSR2 are caught by prismtty's handler, sends a SIGUSR1 and says
-    /// so if the probe is still there, then lets the End go on, which ends
-    /// the process with 128 plus SIGTERM.
+    /// at its default action; so is one sent right after the record, at the
+    /// end of the give-back, before `stop` catches anything again. A thread
+    /// samples the actions of SIGUSR1 and SIGUSR2 without a pause once the
+    /// End is recorded. After the give-back, prints the End recorded, whether
+    /// both are caught by prismtty's handler and whether the sampler saw any
+    /// other action after the record, sends a SIGUSR1 and says so if the
+    /// probe is still there, then lets the End go on, which ends the process
+    /// with 128 plus SIGTERM.
     #[test]
     fn give_back_probe() {
         let Some(state) = probe_state("give_back_probe") else {
@@ -6300,6 +6307,20 @@ mod tests {
         let watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
         super::END_ENTRY_PAUSE.armed.store(true, Ordering::SeqCst);
         *super::GIVE_BACK_HOOK.lock().expect("hook") = Some(act_at_give_back_step);
+        let sampling = Arc::new(AtomicBool::new(true));
+        let sampler = {
+            let sampling = Arc::clone(&sampling);
+            std::thread::spawn(move || {
+                block_messages_here();
+                let until = Instant::now() + Duration::from_secs(10);
+                while sampling.load(Ordering::SeqCst) && Instant::now() < until {
+                    if end_recorded() && !messages_caught() {
+                        return false;
+                    }
+                }
+                true
+            })
+        };
         let stopper = std::thread::spawn(move || {
             let mut watcher = watcher;
             watcher.stop();
@@ -6310,9 +6331,8 @@ mod tests {
             println!("the give-back did not finish");
             std::process::exit(3);
         }
-        if end_recorded() {
-            holds_within(Duration::from_secs(5), messages_caught);
-        }
+        sampling.store(false, Ordering::SeqCst);
+        let only_ours = sampler.join().expect("sampler");
         println!(
             "recorded={:?} caught={} held={} waited={}",
             super::PENDING_END.get(),
@@ -6320,6 +6340,7 @@ mod tests {
             super::END_HANDLER_PAUSE.held.load(Ordering::SeqCst),
             super::END_HANDLER_PAUSE.waited.load(Ordering::SeqCst)
         );
+        println!("after the record, only prismtty's handler on the messages={only_ours}");
         send_to_taker(libc::SIGUSR1);
         std::thread::sleep(Duration::from_millis(100));
         println!("a SIGUSR1 sent then did not end the process");
@@ -6335,9 +6356,11 @@ mod tests {
     // once an End is recorded, wherever the End lands in the give-back: a
     // message at its default action would otherwise kill PrismTTY instead
     // of the End returning its status. An End whose handler reaches the gate
-    // while they are being given back waits for that, and `stop` then
-    // catches them again; one whose handler passed the gate first keeps them
-    // from being given back. With no End, they are given back.
+    // while they are being given back waits for that and catches them again
+    // before it records the End, so that from the record on they are only
+    // ever caught by prismtty's handler; one whose handler passed the gate
+    // first keeps them from being given back. With no End, they are given
+    // back.
     #[test]
     fn the_messages_are_not_given_back_once_an_end_is_recorded() {
         use std::os::unix::process::ExitStatusExt;
@@ -6369,6 +6392,9 @@ mod tests {
             );
             assert!(
                 printed.contains(&format!("recorded=Some(15) caught=true {interleaving}"))
+                    && printed.contains("a SIGUSR1 right after the record did not end the process")
+                    && printed
+                        .contains("after the record, only prismtty's handler on the messages=true")
                     && printed.contains("a SIGUSR1 sent then did not end the process"),
                 "{state}: {status:?} {printed}"
             );
