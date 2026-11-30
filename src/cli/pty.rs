@@ -1333,6 +1333,26 @@ fn end_abruptly(outcome: &EndOutcome, sigint_left_default: bool) -> ! {
     unsafe { libc::_exit(128 + outcome.signal) }
 }
 
+/// Once an End is taken, SIGUSR1 and SIGUSR2 are no longer passed on, so
+/// from then on they are ignored rather than caught: the kernel drops them,
+/// and pending ones, at once. Caught, a flood of them that outran the
+/// handler kept the thread it landed on (the main thread, which finishes the
+/// session) running the handler, so the normal end never went on and the
+/// limit ended it with 128 plus the signal. Ignored, they still cannot kill
+/// prismtty.
+fn ignore_messages_from_now_on() {
+    for signal in [libc::SIGUSR1, libc::SIGUSR2] {
+        // SAFETY: sigaction is a plain C struct; SIG_IGN needs no handler or mask.
+        let mut action = unsafe { mem::zeroed::<libc::sigaction>() };
+        action.sa_sigaction = libc::SIG_IGN;
+        // SAFETY: `action` is valid for the call and a null old-action pointer is permitted.
+        unsafe {
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(signal, &action, std::ptr::null_mut());
+        }
+    }
+}
+
 /// The watcher's side of an ending signal. The limit is armed first, before
 /// anything here that can block; then the terminal is restored and the group
 /// torn down as in 1.4.0. A command that exited by itself leaves the rest of
@@ -1342,6 +1362,7 @@ fn end_session_after_signal(
     raw_mode_state: &Mutex<RawModeLifecycle>,
     sigint_left_default: bool,
 ) {
+    ignore_messages_from_now_on();
     #[cfg(test)]
     pause_at_end_entry_for_test();
     let deadline = Instant::now() + END_LIMIT;
