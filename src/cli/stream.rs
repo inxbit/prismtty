@@ -825,6 +825,12 @@ fn apply_automatic_profile_switch<W: Write>(
             runtime.accept_transition();
         } else {
             runtime.reject_transition();
+            // A return confirmed earlier in the same read stands when only
+            // the next switch fails: draw the profiles the runtime kept.
+            let kept = runtime.active_profiles();
+            if kept.as_slice() != session.profile_names() {
+                apply_automatic_profile_switch(session, writer, trace, None, kept);
+            }
         }
     }
     accepted
@@ -1308,6 +1314,98 @@ mod tests {
         assert_eq!(session.profile_names(), initial);
         assert_eq!(runtime.active_profiles(), initial);
         assert_eq!(runtime.stack_len(), 1);
+    }
+
+    #[test]
+    fn a_return_confirmed_before_a_rejected_switch_is_drawn_in_the_parent_s_colors() {
+        // Review 87: sw1 (Cisco) opened sw2 (Junos); sw2's exit printed the
+        // bracket and sw1's prompt; `ssh sw3` typed there is echoed with
+        // Arista's banner in one read, and Arista's rules cannot be built.
+        // The return to sw1 stands, so sw1's colors are drawn, and sw3
+        // stays open on sw1 until it closes with its close message or with
+        // the bracket and sw1's prompt.
+        let runtime_store = crate::profiles::ProfileStore::builtin();
+        let mut session_store = runtime_store.clone();
+        let rule = crate::config::PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: bounded\n    regex: bounded\n    color: f#ffffff\n",
+        )
+        .expect("test rule parses")
+        .rules
+        .pop()
+        .expect("test rule exists");
+        session_store.insert_profile(
+            "arista".to_string(),
+            Vec::new(),
+            vec!["Arista Networks EOS".to_string()],
+            vec![rule; 513],
+        );
+        let names = |names: &[&str]| -> Vec<String> {
+            names.iter().map(|name| (*name).to_string()).collect()
+        };
+        let local = names(&["generic", "linux-unix"]);
+        let cisco = names(&["generic", "cisco"]);
+        for bracket in [false, true] {
+            let mut runtime = crate::profile_runtime::ProfileRuntime::new(local.clone());
+            let options = crate::cli::args::Options::default();
+            let mut session =
+                super::HighlightSession::new(&options, session_store.clone(), true, local.clone())
+                    .expect("last-good session builds");
+            let trace = super::IoTrace::open(None).expect("no-op trace");
+            let mut writer = Vec::new();
+            let mut exchange = |input: &[u8], output: &[u8]| {
+                runtime.observe_input(input);
+                if let Some(proposed) = runtime.observe_output(output, &runtime_store) {
+                    super::apply_automatic_profile_switch(
+                        &mut session,
+                        &mut writer,
+                        &trace,
+                        Some(&mut runtime),
+                        proposed,
+                    );
+                }
+                (session.profile_names().to_vec(), runtime.stack_len())
+            };
+
+            exchange(b"", b"user@laptop:~$ ");
+            exchange(b"ssh sw1\r", b"ssh sw1\r\nCisco IOS Software\r\nsw1#");
+            assert_eq!(
+                exchange(
+                    b"ssh -l admin sw2\r",
+                    b"ssh -l admin sw2\r\n--- JUNOS 22.4R3 Kernel 64-bit\r\nlab@sw2> "
+                ),
+                (names(&["generic", "juniper"]), 2)
+            );
+            exchange(
+                b"exit\r",
+                b"exit\r\n\r\n[Connection to sw2 closed by foreign host]\r\nsw1#",
+            );
+            assert_eq!(
+                exchange(
+                    b"ssh sw3\r",
+                    b"ssh sw3\r\nArista Networks EOS version 4.31\r\nleaf3#"
+                ),
+                (cisco.clone(), 2),
+                "sw2 has ended; sw3 is open on sw1"
+            );
+            let left = if bracket {
+                exchange(
+                    b"exit\r",
+                    b"exit\r\n\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
+                );
+                exchange(b"show clock\r", b"show clock\r\n12:00\r\nsw1#")
+            } else {
+                exchange(b"exit\r", b"exit\r\nConnection to sw3 closed.\r\nsw1#")
+            };
+            assert_eq!(left, (cisco.clone(), 1), "bracket {bracket}");
+            assert_eq!(
+                exchange(
+                    b"exit\r",
+                    b"exit\r\nConnection to sw1 closed.\r\nuser@laptop:~$ "
+                ),
+                (local.clone(), 0),
+                "bracket {bracket}"
+            );
+        }
     }
 
     #[test]
