@@ -250,15 +250,18 @@ the shell has any job in the background or stopped (also disowned or under
 `nohup`), for commands that run no job of their own (job control off, builtins,
 sourced scripts that run no other program), after a line that starts with
 `exec`, and for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`,
-`cu`, `minicom` or `picocom`. A connection started in the background after the
-colors came back is colored once it identifies itself. PrismTTY cannot tell
-which program wrote a line: a program that is no longer the shell's job (it left
-the shell's session, or the process that started it has ended) and keeps writing
-to the terminal is drawn in the laptop's colors once the prompt is back, even
-while it is still connected. In normal foreground use `ssh`, `telnet`, `screen`
-and the serial clients stay in the job you start; `ssh -f` and `screen -dm`
-leave it on purpose. Only colors change, with the same `--show-profile`
-exception.
+`cu`, `minicom` or `picocom`. A line you start typing after other output has
+followed the prompt, such as a background job's output, or zsh's notice that a
+job ended before zsh draws the prompt again, is not checked; the colors come
+back when the next command that runs a program, typed at a drawn prompt, ends. A
+connection started in the background after the colors came back is colored once
+it identifies itself. PrismTTY cannot tell which program wrote a line: a program
+that is no longer the shell's job (it left the shell's session, or the process
+that started it has ended) and keeps writing to the terminal is drawn in the
+laptop's colors once the prompt is back, even while it is still connected. In
+normal foreground use `ssh`, `telnet`, `screen` and the serial clients stay in
+the job you start; `ssh -f` and `screen -dm` leave it on purpose. Only colors
+change, with the same `--show-profile` exception.
 
 Interactive mode is designed to preserve shell line editing and typed command
 echo, including zsh prompts that use decorative Unicode prompt markers such as

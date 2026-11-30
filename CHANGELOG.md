@@ -62,6 +62,13 @@ All notable changes to PrismTTY are documented here.
   So while the shell has any job in the background or stopped, the colors
   stay as earlier releases leave them.
 
+  A line whose first key comes when other output has followed the prompt, such
+  as a background job's output or zsh's notice that a job ended when your key
+  comes before zsh draws the prompt again, is not checked: the colors stay as
+  earlier releases leave them, also through builtins you type after it, and
+  come back when the next command that runs a job of its own, typed at a prompt
+  the shell has drawn, ends.
+
   A connection started in the background after the colors came back is
   colored once it identifies itself, for example with its banner; until then
   its lines are drawn in the laptop's colors, also after `fg`.
