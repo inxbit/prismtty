@@ -214,18 +214,18 @@ fn program_args(_pid: libc::pid_t) -> Option<Vec<u8>> {
     None
 }
 
-/// Whether `shell` has a job it could bring forward: a living child (in
-/// the background, stopped, disowned, under nohup, any process of a
-/// pipeline), or another process in its own group (a program run with job
-/// control off, or one left there). A zombie can no longer write and does
-/// not count; nor does a process whose parent has exited, in a group of its
-/// own, as a prompt's helper is. `None` when the listing cannot be
-/// complete.
+/// Whether `shell` has a job it could bring forward: a living child in its
+/// session (in the background, stopped, disowned, under nohup, any process
+/// of a pipeline), or another process in its own group (a program run with
+/// job control off, or one left there). A zombie can no longer write and
+/// does not count; nor does a child in a session of its own (a zpty
+/// worker), or a process whose parent has exited, in a group of its own,
+/// as a prompt's helper is. `None` when the listing cannot be complete.
 #[cfg(target_os = "macos")]
 fn shell_has_jobs(shell: libc::pid_t) -> Option<bool> {
-    // SAFETY: getpgid has no memory-safety preconditions.
-    let own_group = unsafe { libc::getpgid(shell) };
-    if own_group <= 0 {
+    // SAFETY: getsid and getpgid have no memory-safety preconditions.
+    let (session, own_group) = unsafe { (libc::getsid(shell), libc::getpgid(shell)) };
+    if session <= 0 || own_group <= 0 {
         return None;
     }
     let children = listed_pids(Listing::Children(shell))?;
@@ -235,7 +235,7 @@ fn shell_has_jobs(shell: libc::pid_t) -> Option<bool> {
         return None;
     }
     let shell = u32::try_from(shell).ok()?;
-    let own_group = u32::try_from(own_group).ok()?;
+    let group = u32::try_from(own_group).ok()?;
     for pid in children
         .into_iter()
         .chain(members)
@@ -262,10 +262,22 @@ fn shell_has_jobs(shell: libc::pid_t) -> Option<bool> {
             }
             return None;
         }
+        if info.pbi_status == libc::SZOMB {
+            continue;
+        }
         // Asked again: the pid may name another process since the listing.
-        let related = info.pbi_ppid == shell || info.pbi_pgid == own_group;
-        if related && info.pbi_status != libc::SZOMB {
+        if info.pbi_pgid == group {
             return Some(true);
+        }
+        if info.pbi_ppid == shell {
+            // SAFETY: getsid has no memory-safety preconditions.
+            let child_session = unsafe { libc::getsid(pid) };
+            if child_session == session {
+                return Some(true);
+            }
+            if child_session < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+                return None;
+            }
         }
     }
     Some(false)
@@ -303,9 +315,9 @@ fn listed_pids(listing: Listing) -> Option<Vec<libc::pid_t>> {
 
 #[cfg(target_os = "linux")]
 fn shell_has_jobs(shell: libc::pid_t) -> Option<bool> {
-    // SAFETY: getpgid has no memory-safety preconditions.
-    let own_group = unsafe { libc::getpgid(shell) };
-    if own_group <= 0 {
+    // SAFETY: getsid and getpgid have no memory-safety preconditions.
+    let (session, own_group) = unsafe { (libc::getsid(shell), libc::getpgid(shell)) };
+    if session <= 0 || own_group <= 0 {
         return None;
     }
     let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
@@ -324,12 +336,12 @@ fn shell_has_jobs(shell: libc::pid_t) -> Option<bool> {
             continue;
         };
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-        let Some((parent, group)) = proc_parent_and_group(stat)? else {
+        let Some((parent, group, sid)) = proc_relations(stat)? else {
             continue;
         };
         if pid == shell {
             shell_listed = true;
-        } else if parent == shell || group == own_group {
+        } else if group == own_group || (parent == shell && sid == session) {
             return Some(true);
         }
     }
@@ -347,23 +359,16 @@ fn shell_has_jobs(_shell: libc::pid_t) -> Option<bool> {
 /// can no longer write; `None` if it cannot be read.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn proc_relations(
-    _stat: std::io::Result<String>,
-) -> Option<Option<(libc::pid_t, libc::pid_t, libc::pid_t)>> {
-    None
-}
-
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn proc_parent_and_group(
     stat: std::io::Result<String>,
-) -> Option<Option<(libc::pid_t, libc::pid_t)>> {
+) -> Option<Option<(libc::pid_t, libc::pid_t, libc::pid_t)>> {
     match stat {
-        // pid (comm) state ppid pgrp ...
+        // pid (comm) state ppid pgrp session ...
         Ok(stat) => {
             let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
             let state = fields.next()?;
-            let parent = fields.next()?.parse::<libc::pid_t>().ok()?;
-            let group = fields.next()?.parse::<libc::pid_t>().ok()?;
-            Some((!matches!(state, "Z" | "X")).then_some((parent, group)))
+            let mut number = || fields.next()?.parse::<libc::pid_t>().ok();
+            let (parent, group, session) = (number()?, number()?, number()?);
+            Some((!matches!(state, "Z" | "X")).then_some((parent, group, session)))
         }
         // Gone since the listing.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
