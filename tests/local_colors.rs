@@ -265,6 +265,16 @@ impl Session {
         String::from_utf8_lossy(&self.output.lock().expect("output")).into_owned()
     }
 
+    /// The last lines of the output, for a failure's message.
+    fn tail(&self) -> String {
+        let plain = self.plain_text();
+        let start = plain.len().saturating_sub(1500);
+        let start = (start..plain.len())
+            .find(|at| plain.is_char_boundary(*at))
+            .unwrap_or(0);
+        plain[start..].to_string()
+    }
+
     /// The output without escape sequences, as the lines read.
     fn plain_text(&self) -> String {
         let text = self.text();
@@ -442,7 +452,6 @@ impl Session {
     /// waits for a key, so that line is read while its job owns the
     /// terminal. Returns once the shell's prompt is back.
     fn run_seen(&mut self, word: &str) {
-        let prompts = self.prompts();
         self.type_keys(format!("sh -c 'echo {word}; read x'\r").as_bytes());
         let needle = format!("\n{word}\r\n");
         let deadline = Instant::now() + WAIT_LIMIT;
@@ -456,7 +465,23 @@ impl Session {
             thread::sleep(Duration::from_millis(20));
         }
         self.type_keys(b"\r");
-        self.wait_for(self.prompt(), prompts + 1);
+        // The first prompt after its line is the shell's own. A count of
+        // prompts could be met early by the shell's redraw after a job
+        // notice, which zsh prints whenever a job ends.
+        loop {
+            let text = self.plain_text();
+            let at = text.find(&needle).expect("the line was seen");
+            if text[at..].contains(self.prompt()) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for the prompt after {word:?}: {:?}",
+                self.name(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Ends the job that wrote `job.pid`: it is this test's own process.
@@ -854,8 +879,9 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
             assert_eq!(
                 session.profile_before("NEXT42"),
                 "generic",
-                "{name}: once the job is gone: {:?}",
-                session.reports()
+                "{name}: once the job is gone: {:?}; output: {:?}",
+                session.reports(),
+                session.tail()
             );
         }
     }
