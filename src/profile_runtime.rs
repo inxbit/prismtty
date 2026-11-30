@@ -405,9 +405,12 @@ pub(crate) struct ProfileRuntime {
     /// The time the exit rule reads; `None` is the system clock. Tests set
     /// it so the 3 second bound is checked exactly.
     clock: Option<std::time::Instant>,
-    /// A parent prompt candidate whose typed line failed its echo: the line
-    /// was typed in the child, so it is not that line's parent prompt.
-    untrusted_prompt: Option<String>,
+    /// A parent prompt candidate whose typed line failed its echo, with the
+    /// stack generation it was shown in: the line was typed in the child,
+    /// so it is not that line's parent prompt. The distrust ends with that
+    /// line (at its Enter, or once Ctrl-C or Ctrl-D ended it and the output
+    /// goes on to a new line) and with any change of the stack.
+    untrusted_prompt: Option<(u64, String)>,
     /// The read loop's sample for the last read, and the one for the read
     /// before it: keys drained with a read were typed after that one.
     foreground: Foreground,
@@ -479,7 +482,6 @@ impl ProfileRuntime {
         self.clock = Some(now);
     }
 
-    #[cfg(test)]
     pub(crate) fn active_profiles(&self) -> Vec<String> {
         self.active_profiles.clone()
     }
@@ -616,7 +618,7 @@ impl ProfileRuntime {
                             .line_start_prompt
                             .clone()
                             .flatten()
-                            .filter(|prompt| self.untrusted_prompt.as_ref() != Some(prompt));
+                            .filter(|prompt| !self.prompt_untrusted(prompt));
                         self.arm_remote_attempt(attempt.clone());
                         self.pending_parent_prompt = parent_prompt.map(|prompt| (attempt, prompt));
                     } else {
@@ -1068,7 +1070,7 @@ impl ProfileRuntime {
                 });
         self.foreground_at_last_output = self.foreground;
         if transition.is_some() {
-            self.transition_rollback = Some(rollback);
+            self.transition_rollback.get_or_insert(rollback);
         }
         transition
     }
@@ -1085,6 +1087,11 @@ impl ProfileRuntime {
 
         match text.rfind(is_line_terminator) {
             Some(end) => {
+                if self.line_start_prompt.is_none() {
+                    // No line is typed now: the one a failed candidate was
+                    // distrusted for has ended, and the output went on.
+                    self.untrusted_prompt = None;
+                }
                 self.last_output_line.clear();
                 self.last_output_line.push_str(&text[end + 1..]);
             }
@@ -1103,11 +1110,14 @@ impl ProfileRuntime {
             {
                 // What follows the line end that confirmed the return is the
                 // parent's output, read like any other: a banner there opens
-                // the next device.
+                // the next device. Rejecting that switch leaves the return.
+                let returned = self.transition_state();
                 let rest_text = String::from_utf8_lossy(rest).into_owned();
-                return self
-                    .observe_output_after_exits(rest, &rest_text, store)
-                    .or(decision.transition);
+                let next = self.observe_output_after_exits(rest, &rest_text, store);
+                if next.is_some() {
+                    self.transition_rollback = Some(returned);
+                }
+                return next.or(decision.transition);
             }
             if decision.rest_from.is_none() {
                 self.output_window.push_str(&text);
@@ -1404,6 +1414,9 @@ impl ProfileRuntime {
             // with the previous active profiles so this connection's close is
             // accounted for independently of its parent and later children.
             self.push_frame_with_detection_state(rejected_remote, true);
+            // The frame it replaces saw the prompt in this read; so has this
+            // one, or the exit rule could never be armed in it.
+            self.note_child_prompt();
         }
         // Do not repeatedly reconsider the same hostile banner or failed
         // command after its profile set was rejected by the compiler.
@@ -1453,7 +1466,7 @@ impl ProfileRuntime {
                     .clone()
                     .flatten()
                     .or_else(|| self.waiting_prompt_before(&typed))
-                    .filter(|prompt| self.untrusted_prompt.as_ref() != Some(prompt));
+                    .filter(|prompt| !self.prompt_untrusted(prompt));
                 self.arm_remote_attempt(attempt.clone());
                 self.pending_parent_prompt = parent_prompt.map(|prompt| (attempt, prompt));
             }
@@ -1683,8 +1696,16 @@ impl ProfileRuntime {
                 self.pending_parent_prompt = None;
             }
         } else {
-            self.untrusted_prompt = Some(parent_prompt);
+            self.untrusted_prompt = Some((self.stack_generation, parent_prompt));
         }
+    }
+
+    fn prompt_untrusted(&self, prompt: &str) -> bool {
+        self.untrusted_prompt
+            .as_ref()
+            .is_some_and(|(generation, untrusted)| {
+                *generation == self.stack_generation && untrusted == prompt
+            })
     }
 
     /// A key typed while an exit intent is set. At the parent's waiting
@@ -5320,6 +5341,201 @@ mod leave_tests {
             Some(names(JUNIPER))
         );
         assert_eq!(runtime.stack_len(), 2);
+    }
+
+    // C-2b, a switch rejected in the confirming read (review 87, must-fix 1).
+
+    /// Feeds one read the way the stream does when Arista's rules cannot be
+    /// built: that switch is rejected, any other one accepted.
+    fn observe_rejecting_arista(runtime: &mut ProfileRuntime, store: &ProfileStore, chunk: &[u8]) {
+        match runtime.observe_output(chunk, store) {
+            Some(profiles) if profiles == names(ARISTA) => runtime.reject_transition(),
+            Some(_) => runtime.accept_transition(),
+            None => {}
+        }
+    }
+
+    #[test]
+    fn c2b_a_rejected_switch_after_the_return_keeps_the_return() {
+        // `ssh sw3` typed first at the parent prompt; its echo, the banner
+        // and the prompt come in one read or split anywhere, and Arista's
+        // rules cannot be built. Rolling back that switch keeps the return:
+        // each split ends as the same output does after a plain `ssh sw3`
+        // typed at sw1, with sw3 open and unresolved on sw1.
+        let store = ProfileStore::builtin();
+        let output = b"ssh sw3\r\nArista Networks EOS version 4.31\r\nleaf3#";
+        let enter = output.iter().position(|byte| *byte == b'\r').expect("cr");
+        for split in 0..output.len() {
+            let chunks = reads(output, split);
+            let mut plain = local(&store);
+            step(&mut plain, &store, "ssh sw1", &["Cisco IOS Software\nsw1#"]);
+            plain.observe_input(b"ssh sw3\r");
+            for chunk in &chunks {
+                observe_rejecting_arista(&mut plain, &store, chunk);
+            }
+            assert_eq!(plain.active_profiles(), names(CISCO), "split at {split}");
+            for keys_first in [true, false] {
+                let mut runtime = cisco_then_juniper(&store);
+                exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+                if keys_first {
+                    runtime.observe_input(b"ssh sw3\r");
+                } else {
+                    runtime.observe_input(&output[..enter]);
+                }
+                let mut fed = 0;
+                for chunk in &chunks {
+                    if !keys_first && fed <= enter && fed + chunk.len() > enter {
+                        runtime.observe_input(b"\r");
+                    }
+                    fed += chunk.len();
+                    observe_rejecting_arista(&mut runtime, &store, chunk);
+                }
+                let case = format!("keys first {keys_first}, split at {split}");
+                assert_eq!(runtime.active_profiles(), names(CISCO), "{case}");
+                assert_eq!(runtime.stack_len(), plain.stack_len(), "{case}");
+            }
+        }
+        // sw2 is gone and sw3 is open on sw1 in sw1's colors, as after a
+        // plain `ssh sw3` at sw1. Every later read goes through the same
+        // rejection, as in the stream. Leaving sw3 either way returns to
+        // sw1, at once or after a command, with the banner and the prompt
+        // in one read or two; leaving sw1 then returns to the laptop.
+        let prompt = output.len() - b"leaf3#".len();
+        for case in 0..16 {
+            let [from_return, prompt_apart, command_first, bracket] =
+                [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let case = format!(
+                "from the return {from_return}, prompt apart {prompt_apart}, \
+                 command first {command_first}, bracket {bracket}"
+            );
+            let mut runtime = if from_return {
+                let mut runtime = cisco_then_juniper(&store);
+                exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+                runtime
+            } else {
+                let mut runtime = local(&store);
+                step(
+                    &mut runtime,
+                    &store,
+                    "ssh sw1",
+                    &["Cisco IOS Software\nsw1#"],
+                );
+                runtime
+            };
+            let mut exchange = |input: &[u8], output: &[u8]| {
+                runtime.observe_input(input);
+                observe_rejecting_arista(&mut runtime, &store, output);
+                (runtime.active_profiles(), runtime.stack_len())
+            };
+            let opened = if prompt_apart {
+                exchange(b"ssh sw3\r", &output[..prompt]);
+                exchange(b"", &output[prompt..])
+            } else {
+                exchange(b"ssh sw3\r", output)
+            };
+            assert_eq!(opened, (names(CISCO), 2), "{case}");
+            if command_first {
+                exchange(b"show clock\r", b"show clock\r\n12:00\r\nleaf3#");
+            }
+            exchange(b"exit", b"exit");
+            let left = if bracket {
+                exchange(
+                    b"\r",
+                    b"\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
+                );
+                exchange(b"s", b"s");
+                exchange(b"\r", b"\r\n")
+            } else {
+                exchange(b"\r", b"\r\nConnection to sw3 closed.\r\nsw1#")
+            };
+            assert_eq!(left, (names(CISCO), 1), "{case}");
+            assert_eq!(
+                exchange(
+                    b"exit\r",
+                    b"exit\r\nConnection to sw1 closed.\r\nuser@laptop:~$ "
+                ),
+                (names(LOCAL), 0),
+                "{case}"
+            );
+        }
+    }
+
+    // C-2b, how long a failed candidate is distrusted (review 87, must-fix 2).
+
+    /// After the genuine reply, `prefix` (input and output in turn), then
+    /// `ssh sw3` opens Arista and is left with the bracket and `sw1#`.
+    /// Returns the profiles and the stack length at the end.
+    fn open_and_leave_sw3(prefix: &[(&[u8], &[u8])]) -> (Vec<String>, usize) {
+        let store = ProfileStore::builtin();
+        let mut runtime = cisco_then_juniper(&store);
+        exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+        at_parent_prompt(&mut runtime, &store, prefix);
+        step(
+            &mut runtime,
+            &store,
+            "ssh sw3",
+            &["Arista Networks EOS version 4.31\nleaf3#"],
+        );
+        assert_eq!(runtime.active_profiles(), names(ARISTA));
+        exit_with(
+            &mut runtime,
+            &store,
+            "\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
+            &[],
+        );
+        key(&mut runtime, &store);
+        (runtime.active_profiles(), runtime.stack_len())
+    }
+
+    #[test]
+    fn c2b_a_failed_candidate_is_distrusted_until_its_line_or_its_connection_ends() {
+        // Review 87's sequence: `s` echoed at the waiting prompt, Ctrl-C and
+        // the parent's new prompt, then an ordinary close of sw2. sw3 is
+        // opened from sw1, and its bracket return is read.
+        let close = &b"\r\nConnection to sw2 closed.\r\nsw1#"[..];
+        assert_eq!(
+            open_and_leave_sw3(&[(b"s", b"s"), (b"\x03", b"^C\r\nsw1#"), (b"", close)]),
+            (names(CISCO), 1)
+        );
+        // Each way a line can fail and end ends as the same keys and output
+        // without the failed line do.
+        type Exchange<'a> = &'a [(&'a [u8], &'a [u8])];
+        let cases: [(&str, Exchange, Exchange); 3] = [
+            (
+                "Ctrl-C and a new prompt",
+                &[(b"s", b"s"), (b"\x03", b"^C\r\nsw1#")],
+                &[(b"\x03", b"^C\r\nsw1#")],
+            ),
+            (
+                "Backspace, then Ctrl-D and a new prompt",
+                &[
+                    (b"s", b"s"),
+                    (b"\x7f", b"\x08 \x08"),
+                    (b"\x04", b"\r\nsw1#"),
+                ],
+                &[(b"\x04", b"\r\nsw1#")],
+            ),
+            (
+                "Ctrl-U, then an ordinary close of sw2",
+                &[(b"s", b"s"), (b"\x15", b"\x08 \x08"), (b"", close)],
+                &[(b"", close)],
+            ),
+        ];
+        for (name, failed, without) in cases {
+            assert_eq!(
+                open_and_leave_sw3(failed),
+                open_and_leave_sw3(without),
+                "{name}"
+            );
+        }
+        // Still connected: a key not echoed, Ctrl-C, and nothing shown
+        // before `ssh sw3` is typed. That line starts at the same failed
+        // candidate, so sw3, opened from sw2, gets no parent prompt, and
+        // the bracket and `sw1#` from it do not end it.
+        assert_eq!(
+            open_and_leave_sw3(&[(b"s", b""), (b"\x03", b"")]),
+            (names(ARISTA), 3)
+        );
     }
 
     // C-2b, input sequences that are not keys (review 81, must-fix 2).
