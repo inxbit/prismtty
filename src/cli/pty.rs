@@ -3095,10 +3095,11 @@ impl SessionSignalWatcher {
         }
         // See `PendingEnd` for the handoff. With an End recorded (taken or
         // not, published or not) the process is on its way out: its signals
-        // stay caught, with nothing left to act on them, so a second SIGTERM
-        // or a late SIGUSR1 cannot kill it by signal before it has removed
-        // its pid file and returned its status. With none, the signals are
-        // given back first, as in 1.4.1.
+        // stay caught, and SIGUSR1 and SIGUSR2 ignored once the End is taken,
+        // with nothing left to act on them, so a second SIGTERM or a late
+        // SIGUSR1 cannot kill it by signal before it has removed its pid file
+        // and returned its status. With none, the signals are given back
+        // first, as in 1.4.1.
         let handlers = mem::take(&mut self.previous_signal_handlers);
         let mut given_back = false;
         if PENDING_END.get().is_none() {
@@ -3148,10 +3149,15 @@ impl Drop for SessionSignalWatcher {
 /// Puts prismtty's handler back on the signals in `handlers`, once an End
 /// was recorded after they were given back. The self-pipe is disarmed by
 /// then, so the handler only records, and the End is already recorded.
+/// SIGUSR1 and SIGUSR2 are set to ignored instead, as taking the End sets
+/// them: the watcher may have taken it already.
 fn catch_signals_again(handlers: &[(libc::c_int, libc::sigaction)]) {
     for (signal, _) in handlers {
-        let _ = install_signal_handler(*signal, restore_raw_mode_for_signal, libc::SA_RESTART);
+        if !is_message_signal(*signal) {
+            let _ = install_signal_handler(*signal, restore_raw_mode_for_signal, libc::SA_RESTART);
+        }
     }
+    ignore_messages_from_now_on();
 }
 
 /// Owns signal supervision and raw mode as one ordered lifecycle. The signal
@@ -5333,9 +5339,10 @@ mod tests {
     }
 
     // While an End is in progress (taken, not yet published), stopping the
-    // session keeps the signals caught: a SIGUSR1 with a default action
-    // could otherwise kill PrismTTY before its pid file is removed and its
-    // status returned. The End then ends the process with 128 plus SIGTERM.
+    // session keeps the signals from their earlier actions: a SIGUSR1 with a
+    // default action could otherwise kill PrismTTY before its pid file is
+    // removed and its status returned. The End then ends the process with
+    // 128 plus SIGTERM.
     #[test]
     fn signals_stay_caught_while_an_end_is_in_progress() {
         use std::os::unix::process::ExitStatusExt;
