@@ -19,22 +19,24 @@ All notable changes to PrismTTY are documented here.
   UTF-8), not checked. On a terminal that reads 8-bit bytes behind a UTF-8
   locale this lets C1 controls, an OSC 52 opened by a raw `9D` included,
   through both flags; see SECURITY.md. Other locales are unchanged.
-- In a UTF-8 locale a highlight no longer widens over an invalid byte, and
-  when a filter processes the bytes it drops a `C2` that begins no
-  character. `profiles test` with `--sanitize` or `--strip-ansi`, which
-  filters its whole fixture at once, therefore drops a `C2` that ends the
-  fixture, where 1.5.1 kept it; the stream still writes it.
+- In a UTF-8 locale a highlight no longer widens over an invalid byte, one
+  from A0 to BF included: for `up A0 next` with `up` highlighted the
+  highlight now ends before `A0`, where 1.5.2 ended it after. When a filter
+  processes the bytes there, it drops a `C2` that begins no character.
+  `profiles test` with `--sanitize` or `--strip-ansi`, which filters its
+  whole fixture at once, therefore drops a `C2` that ends the fixture, where
+  1.5.2 kept it; the stream still writes it.
 - In a UTF-8 locale the color restored after a highlight is not taken from
   the UTF-8 form `C2 9B`, so on a terminal that runs that form a style it
   set is not restored after a highlight and one it ended can come back
   there: for `ESC[7m failed C2 9B 3 LF 1m next` with `failed` highlighted,
-  PrismTTY ends the highlight with `ESC[39m` where 1.5.1 wrote `ESC[31m`.
+  PrismTTY ends the highlight with `ESC[39m` where 1.5.2 wrote `ESC[31m`.
   Its cursor save and restore and its alternate-screen switches are not
   followed either, so on such a terminal the color restored after them can
   be the wrong saved one: for `ESC[34m C2 9B ?1049h ESC[31m C2 9B ?1049l`
-  and then a highlighted word, PrismTTY restores red where 1.5.1 restored
+  and then a highlighted word, PrismTTY restores red where 1.5.2 restored
   blue. The prompt-echo handling and the choice to close a highlight
-  before a line end still read that form, as 1.5.1 does.
+  before a line end still read that form, as 1.5.2 does.
 
 ### Known limits
 

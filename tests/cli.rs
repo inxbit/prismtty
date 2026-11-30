@@ -2042,7 +2042,8 @@ fn prismtty_in_locale(
 // both filters drop an ESC in front of the byte, so `ESC 9D ]52` is no OSC
 // 52, and a raw `9C` no longer ends a 7-bit string. When a filter processes
 // the bytes it drops a `C2` that begins no character, so a removal cannot
-// put `C2 9D` together. No rendition is learned from `C2 9B`. Outside a
+// put `C2 9D` together. No color restored after a highlight is taken from
+// `C2 9B`. Outside a
 // UTF-8 locale every case keeps its 1.4.1 bytes.
 #[test]
 fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {

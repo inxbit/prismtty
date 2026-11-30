@@ -97,8 +97,12 @@ examples that preserve only the token shape needed to reproduce the issue.
   cursor restore, can come back there; its cursor save and restore
   (`C2 9B s`, `C2 9B u`) and its alternate-screen switches
   (`C2 9B ?1049h`, `C2 9B ?1049l`) are not followed either, so the color
-  restored after them can be the wrong saved one. One that prints it gets
-  no new live control from a restore. The prompt-echo handling and the
+  restored after them can be the wrong saved one. No rendition learned only
+  from such a sequence is restored after a highlight, but a restore still
+  writes live controls for the ordinary SGR state: for
+  `ESC[34m C2 9B 39m failed plain` with `failed` highlighted, PrismTTY
+  writes `ESC[34m` after the highlight where 1.5.2 wrote `ESC[39m`. The
+  prompt-echo handling and the
   choice to close a highlight before a line end do read that form, so a
   style it may have set is ended after a prompt like any other. On a
   terminal that printed it, the off for a style that only such a sequence
@@ -142,12 +146,12 @@ examples that preserve only the token shape needed to reproduce the issue.
   is `9D`, the start of an OSC string there. A character cut off at the end
   of the output (`F0 9D`) is passed as it is too. So on a terminal that reads
   8-bit bytes, whatever the locale, these flags do not keep every string
-  control from reaching it. When a filter processes the bytes it drops a `C2`
-  that begins no character, so a removal cannot join a `C2` and a raw byte
-  into a C1 control. In the stream a `C2` cut off by the end of the output
-  is written as it is, and the next byte another program writes can
-  complete it; `profiles test`, which filters its whole fixture at once,
-  drops it.
+  control from reaching it. In a UTF-8 locale, when a filter processes the
+  bytes it drops a `C2` that begins no character, so a removal cannot join a
+  `C2` and a raw byte into a C1 control. There a `C2` cut off by the end of
+  the output is written by the stream as it is, and the next byte another
+  program writes can complete it; `profiles test`, which filters its whole
+  fixture at once, drops it.
 - The filters work on the bytes of one PrismTTY process and promise nothing
   about what another process writes to the same terminal before or after it.
   On a terminal, `--sanitize` does not neutralize every incomplete control

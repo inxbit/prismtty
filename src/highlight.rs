@@ -3773,13 +3773,15 @@ struct NativeSgrState {
     reads_encoded_csi: bool,
     /// In a UTF-8 locale, this state as a terminal that also runs the UTF-8
     /// form `C2 9B` holds it; `None` while the two agree. No restore after a
-    /// highlight is written from it, so a terminal that prints `C2 9B` gets
-    /// no new live control from one. Only the prompt-echo offs and the
-    /// choice to close a highlight before a line end read it: a style such
-    /// an SGR may have set is ended like any other. On a terminal that
-    /// printed the SGR, the off for a style only it opened ends a style that
-    /// is not there, which changes nothing; an off can also end a style an
-    /// ordinary SGR set, as the removed reset would have.
+    /// highlight is written from it, so no rendition learned only from
+    /// `C2 9B` is restored; a restore still writes live controls for what
+    /// the main view holds from ordinary SGRs. Only the prompt-echo offs
+    /// and the choice to close a highlight before a line end read it: a
+    /// style such an SGR may have set is ended like any other. On a
+    /// terminal that printed the SGR, the off for a style only it opened
+    /// ends a style that is not there, which changes nothing; an off can
+    /// also end a style an ordinary SGR set, as the removed reset would
+    /// have.
     encoded_csi: Option<Box<NativeSgrState>>,
 }
 
