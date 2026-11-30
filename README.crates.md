@@ -165,7 +165,7 @@ to NAME closed by foreign host]`, where NAME is the host you typed in the `ssh`,
 prompt you were at when you opened that connection, ending within the first 512
 bytes after the echo of your exit line (bytes as received, escape sequences not
 counted), with both lines within 3 seconds. A complete prompt line confirms at
-once. A waiting prompt confirms when the next line you type there, with at least
+once, unless it follows an Enter alone. A waiting prompt confirms when the next line you type there, with at least
 one character before its Enter, is followed by exactly the bytes you typed, with
 nothing else shown in between and your Enter matched by a carriage return or a
 line feed. The colors change at that line end: the prompt line and the part of
@@ -173,7 +173,8 @@ the command shown before it are drawn in the colors of the device you left,
 unless the echo comes in the same read as the line end, as in a paste;
 everything after the line end is read in the parent's colors like any output, so
 a banner there switches to the next device. An Enter alone does not confirm; the
-next line typed at the prompt shown again for it does. At a waiting prompt,
+next line typed at the prompt shown again for it does, if that prompt still ends
+within the 512 bytes after the echo of your exit line. At a waiting prompt,
 Backspace, Ctrl-U, Tab, Ctrl-C, other output, and a parent that does not echo
 keep the child's colors, as do keys typed before the prompt appeared. After
 Ctrl-] and `quit` (or `q`, `qu`, `qui`) in telnet, PrismTTY needs telnet's own

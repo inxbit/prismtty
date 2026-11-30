@@ -24,29 +24,35 @@ All notable changes to PrismTTY are documented here.
     line and the prompt must come within 3 seconds of PrismTTY handling the
     Enter or the Ctrl-D.
 
-    A prompt shown as a complete line confirms at once. A prompt waiting for
-    input confirms only when the next line you type there, with at least one
-    character before its Enter, is followed by exactly those bytes: from your
-    first key to your Enter, every byte the terminal shows (escape sequences
-    not counted) is the next byte you typed, and the Enter is matched by a
-    carriage return or a line feed. The colors change at that line end. The
-    prompt line and the part of that first command shown before its line end
-    are drawn in the colors of the device you left; an echo that arrives in
-    the same read as its line end, as in a paste, is drawn in the parent's
-    colors. Everything after that line end, in the same read or later, is read
-    in the parent's colors like any other output, so a banner there switches
-    to the next device. Pasted text counts as typed; arrow keys, focus reports
-    and paste markers are not keys and are ignored. Once the prompt waits, the
-    line may be typed later than 3 seconds if no other output comes first. A
-    line of 512 bytes or more before its Enter keeps the colors.
+    A prompt shown as a complete line confirms at once, unless it follows an
+    Enter alone (see below). A prompt waiting for input confirms only when the
+    next line you type there, with at least one character before its Enter, is
+    followed by exactly those bytes: from your first key to your Enter, every
+    byte the terminal shows (escape sequences not counted) is the next byte you
+    typed, and the Enter is matched by a carriage return or a line feed. The
+    colors change at that line end. The prompt line and the part of that first
+    command shown before its line end are drawn in the colors of the device you
+    left; an echo that arrives in the same read as its line end, as in a paste,
+    is drawn in the parent's colors. Everything after that line end, in the
+    same read or later, is read in the parent's colors like any other output,
+    so a banner there switches to the next device; if that device's rules
+    cannot be built, the return still stands and the parent's colors are drawn.
+    Pasted text counts as typed; arrow keys, focus reports and paste markers
+    are not keys and are ignored. Once the prompt waits, the line may be typed
+    later than 3 seconds if no other output comes first. A line of 512 bytes or
+    more before its Enter keeps the colors.
 
     An Enter alone at the waiting prompt does not confirm. The parent prompt
     shown again for it, as a complete line or as the next waiting prompt, does
     not confirm either; the next line you type at that waiting prompt confirms
     it as above. After an empty line, the output is bounded by the 512 bytes,
-    not by the 3 seconds. A line that is not followed by its echo was typed at
-    the device you are still on: a connection it opens is not judged against
-    that prompt later.
+    still counted from the end of the echo of your exit line (the bracket and
+    everything shown since count), not by the 3 seconds. PrismTTY treats a line
+    that is not followed by its echo as typed at the device you are still on: a
+    connection that line opens is not judged against that prompt later. So is
+    the next line typed at that prompt after Ctrl-C or Ctrl-D ended the line,
+    unless the device showed a new line first; this ends when a connection
+    opens or closes.
 
   - After Ctrl-] and `quit` (or `q`, `qu`, `qui`) in telnet, the output shows
     telnet's own `telnet> quit` line (or `telnet> q`, `telnet> qu`, `telnet>
