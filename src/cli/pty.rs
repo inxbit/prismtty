@@ -1462,7 +1462,8 @@ fn end_abruptly(outcome: &EndOutcome, sigint_left_default: bool) -> ! {
 /// the End while it waited for the reap lock that thread held. Ignored, they
 /// still cannot kill prismtty. The handler that records an End calls this
 /// first, so whichever thread then takes the End; it is async-signal-safe.
-/// Fails only when sigaction does, with the signals' earlier actions kept.
+/// Fails only when sigaction does; a signal whose sigaction failed keeps its
+/// earlier action, and the other one is still set to ignored.
 fn ignore_messages_from_now_on() -> io::Result<()> {
     let mut result = Ok(());
     for signal in [libc::SIGUSR1, libc::SIGUSR2] {
@@ -3031,6 +3032,9 @@ impl Drop for RawModeGuard {
 }
 
 extern "C" fn restore_raw_mode_for_signal(signal: libc::c_int) {
+    // Put back on return: the code this signal interrupted may read errno
+    // next, and the sigaction and write calls below can set it.
+    let errno = nix::errno::Errno::last_raw();
     #[cfg(test)]
     slow_message_handler_for_test(signal);
     if is_end_signal(signal) {
@@ -3045,6 +3049,7 @@ extern "C" fn restore_raw_mode_for_signal(signal: libc::c_int) {
         let _ = ignore_messages_from_now_on();
     }
     RAW_MODE_SIGNAL_PIPE.notify(signal as u8);
+    nix::errno::Errno::set_raw(errno);
 }
 
 fn terminate_raw_mode_from_signal_state(state: &Mutex<RawModeLifecycle>) -> io::Result<()> {
