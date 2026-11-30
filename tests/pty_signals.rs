@@ -4928,13 +4928,13 @@ fn an_unhandled_usr1_ends_the_command_and_the_session_as_any_command_death() {
 }
 
 /// The command handles SIGUSR1 and SIGUSR2 by writing a line each, and
-/// SIGTERM by writing `term` and exiting 7. Its EXIT trap writes `exit`: a
-/// shell runs it when it exits by itself and never when a signal kills it,
-/// though bash 3.2 on macOS sometimes skips it under a flood of signals.
+/// SIGTERM by writing `term`, then `exiting` as the last thing before its
+/// `exit 7`. (Not an EXIT trap: bash 3.2, macOS's /bin/sh, skips that after
+/// `exit` in a trap while signals flood it, and still exits 7.)
 fn message_counting_script() -> String {
     format!(
         "trap 'echo x >> \"$SCRATCH/got\"' USR1; trap 'echo y >> \"$SCRATCH/got\"' USR2; \
-         trap 'echo term > \"$SCRATCH/term\"; exit 7' TERM; trap 'echo exit > \"$SCRATCH/exit\"' EXIT; \
+         trap 'echo term > \"$SCRATCH/term\"; echo exiting > \"$SCRATCH/exiting\"; exit 7' TERM; \
          echo READY; {IDLE}"
     )
 }
@@ -5055,7 +5055,7 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
         if trap_ran.is_none() && scratch.path("term").exists() {
             trap_ran = Some(at);
         }
-        if command_exited.is_none() && scratch.path("exit").exists() {
+        if command_exited.is_none() && scratch.path("exiting").exists() {
             command_exited = Some(at);
         }
     };
@@ -5073,13 +5073,13 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
     let sent = flood.stop();
     let status = run.wait(Duration::from_secs(5));
     // Which end it was: no SIGTERM trap (the command never handled it), the
-    // trap and no EXIT trap (the command was killed in or after its trap),
-    // or both (it exited by itself, and any code but 7 is the wrapper's).
+    // trap but not `exiting` (the command was killed or crashed in its
+    // trap), or both (it exited 7, and any other code is the wrapper's).
     // A shell under a flood of signals can also crash: bash 3.2 on macOS
     // did, three times in three, with the messages sent to it directly.
     let seen = format!(
         "after {sent} messages ({} handled), the command's SIGTERM trap ran {trap_ran:?}, \
-         its EXIT trap ran {command_exited:?}, and the wrapper ended {ended:?} after SIGTERM \
+         it was about to exit 7 {command_exited:?}, and the wrapper ended {ended:?} after SIGTERM \
          with {status:?}: {:?}",
         lines_in(&scratch, "got"),
         run.output()
@@ -5098,9 +5098,17 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
         "the command ran its SIGTERM trap too close to the wrapper's two-second grace \
          to owe its code: {seen}"
     );
-    assert_eq!(
-        (status.signal(), status.code()),
-        (None, Some(7)),
+    let returned_7 = (status.signal(), status.code()) == (None, Some(7));
+    // A command that did not reach its own exit was killed, or crashed under
+    // the flood: the wrapper then returns 128 plus the signal, as for any
+    // command that dies during an end, and the run says nothing about it.
+    assert!(
+        returned_7 || command_exited.is_some(),
+        "the command did not reach its own `exit 7` (it was killed or crashed in its trap), \
+         so this is not the wrapper's failure: {seen}"
+    );
+    assert!(
+        returned_7,
         "the command exited 7 by itself within {HANDLED_BY:?} of SIGTERM, and the wrapper \
          did not return that 7: {seen}"
     );
