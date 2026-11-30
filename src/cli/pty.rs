@@ -430,6 +430,14 @@ impl MessageGate {
 
 static MESSAGE_GATE: MessageGate = MessageGate::new();
 
+/// Whether this session caught SIGUSR1 (first) and SIGUSR2 (second) with
+/// prismtty's handler. The handler of a late End puts the handler back on
+/// those alone (`catch_the_messages_again`), never on one the caller had set
+/// to SIG_IGN, which the session left alone. Set by
+/// `SessionSignalWatcher::start` as it installs the handler, before any End
+/// of the session can be recorded; cleared only there, before that.
+static MESSAGES_CAUGHT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
+
 #[cfg(test)]
 fn pause_at_end_entry_for_test() {
     if END_ENTRY_PAUSE.armed.swap(false, Ordering::SeqCst) {
@@ -3160,13 +3168,21 @@ extern "C" fn restore_raw_mode_for_signal(
 }
 
 /// Puts prismtty's handler back on SIGUSR1 and SIGUSR2, from the handler of
-/// an End that came just after they were given back. A handler, never
-/// SIG_IGN or SIG_DFL: a delivery the kernel chose before this write takes
-/// either the earlier action or this handler, never address 1 (see
-/// `block_messages_on_return`). Async-signal-safe: one sigaction each, with
-/// the struct built on the stack.
+/// an End that came just after they were given back: on those the session
+/// caught (`MESSAGES_CAUGHT`), never on one the caller had set to SIG_IGN. A
+/// handler, never SIG_IGN or SIG_DFL: a delivery the kernel chose before this
+/// write takes either the earlier action or this handler, never address 1
+/// (see `block_messages_on_return`). A write that fails leaves that message
+/// its earlier action. Async-signal-safe: atomic loads, and one sigaction
+/// each with the struct built on the stack.
 fn catch_the_messages_again() {
-    for signal in [libc::SIGUSR1, libc::SIGUSR2] {
+    for (signal, caught) in [libc::SIGUSR1, libc::SIGUSR2]
+        .into_iter()
+        .zip(&MESSAGES_CAUGHT)
+    {
+        if !caught.load(Ordering::SeqCst) {
+            continue;
+        }
         let _ = install_session_handler(signal);
         #[cfg(test)]
         LATE_CATCHES_FOR_TEST.fetch_add(1, Ordering::SeqCst);
@@ -3317,6 +3333,9 @@ impl SessionSignalWatcher {
         ensure_child_is_reapable()?;
         PENDING_END.clear();
         MESSAGE_GATE.reset();
+        for caught in &MESSAGES_CAUGHT {
+            caught.store(false, Ordering::SeqCst);
+        }
         let (read_fd, write_fd) = pipe_fds()?;
         if let Err(error) = set_fd_nonblocking(write_fd) {
             close_fd(read_fd);
@@ -3336,7 +3355,13 @@ impl SessionSignalWatcher {
                 continue;
             }
             match install_session_handler(signal) {
-                Ok(previous) => previous_signal_handlers.push((signal, previous)),
+                Ok(previous) => {
+                    if is_message_signal(signal) {
+                        MESSAGES_CAUGHT[usize::from(signal == libc::SIGUSR2)]
+                            .store(true, Ordering::SeqCst);
+                    }
+                    previous_signal_handlers.push((signal, previous));
+                }
                 Err(error) => {
                     give_back_signal_handlers(&previous_signal_handlers);
                     close_fd(read_fd);
