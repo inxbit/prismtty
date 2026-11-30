@@ -1509,6 +1509,7 @@ fn assert_job_control_stop_resume(signal: libc::c_int) {
     let Some(first) = job_control_round(signal) else {
         return;
     };
+    eprintln!("job-control round for signal {signal} runs again: {first}");
     if let Some(second) = job_control_round(signal) {
         panic!(
             "wrapped child kept running while ptty was stopped by signal {signal}, in two \
