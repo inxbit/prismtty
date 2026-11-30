@@ -74,6 +74,10 @@ done
 const GATEJOB: &str =
     "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\nIFS= read -r _ < \"$JOB_GATE_FILE\"\n";
 
+/// A job that prints a line once the test opens its gate.
+const BGLINE: &str =
+    "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\nIFS= read -r _ < \"$JOB_GATE_FILE\"\necho BGLINE\n";
+
 /// A job that ends at once.
 const QUICKJOB: &str = "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\n";
 
@@ -213,6 +217,7 @@ impl Session {
             ("ciscohost", CISCOHOST),
             ("gatejob", GATEJOB),
             ("quickjob", QUICKJOB),
+            ("bgline", BGLINE),
             ("detached-client", DETACHED_CLIENT),
             ("helper", HELPER),
             ("orphantalker", ORPHANTALKER),
@@ -510,6 +515,34 @@ impl Session {
             assert!(
                 Instant::now() < deadline,
                 "{}: timed out waiting for {marker:?} and the prompt: {text:?}",
+                self.name()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// zsh tells of a job's end at once and then draws its prompt again.
+    /// Waits, after `from` bytes of the output without escapes, for the
+    /// notice holding `notice` and the prompt drawn after it, so the next
+    /// line is typed at that prompt and not while zsh draws it (that race
+    /// has a pin of its own). bash tells only before its next prompt.
+    fn wait_redrawn_after(&self, from: usize, notice: &str) {
+        if self.kind != Kind::Zsh {
+            return;
+        }
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            let text = self.plain_text();
+            let after = text.get(from..).unwrap_or("");
+            if after
+                .find(notice)
+                .is_some_and(|at| after[at..].contains(self.prompt()))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for the notice {notice:?} and the prompt: {after:?}",
                 self.name()
             );
             thread::sleep(Duration::from_millis(20));
@@ -1031,12 +1064,17 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
                 "{name}: while the job exists: {:?}",
                 session.reports()
             );
+            let ending = session.plain_text().len();
             if form == "stopped" {
                 session.kill_job();
             } else {
                 session.open_gate("job.gate");
             }
             session.wait_job_gone();
+            if form != "disown" {
+                // A disowned job is no longer the shell's to tell of.
+                session.wait_redrawn_after(ending, "gatejob");
+            }
             session.run_seen("TWO");
             session.type_keys(b"echo NEXT$((40+2))\r");
             session.wait_for("NEXT42", 1);
@@ -1114,8 +1152,10 @@ fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
         let mut session = Session::start_traced(kind, &shell);
         // Started in the background, as a prompt starts its helper: never
         // in the foreground.
+        let starting = session.plain_text().len();
         session.run_until("helper & echo HELPED", "HELPED");
         session.wait_pid("helper.pid");
+        session.wait_redrawn_after(starting, "done");
         session.run_until("cat long.log; echo LOGGED", "LOGGED");
         session.type_keys(b"echo NEXT$((40+2))\r");
         session.wait_for("NEXT42", 1);
@@ -1434,6 +1474,67 @@ fn known_limit_a_child_that_leaves_the_session_is_colored_as_local_output() {
             "{}: {:?}",
             session.name(),
             session.reports()
+        );
+    }
+}
+
+/// Known limit, design review 95: a line whose first key comes when other
+/// output has followed the prompt (a background job's line here; zsh's
+/// notice that a job ended does the same when the key comes before zsh
+/// draws the prompt again) is not checked. The colors stay as before this
+/// change, also through a builtin typed at a drawn prompt after it, and
+/// come back when the next command with a job of its own, typed at a drawn
+/// prompt, ends.
+#[test]
+fn a_line_typed_after_output_that_followed_the_prompt_is_not_checked() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start(kind, &shell, "single");
+        if kind == Kind::Zsh {
+            // As bash does by default: a job's end is told at the next
+            // prompt, so no redraw puts the prompt back under the line.
+            session.run_until("setopt no_notify; echo QUIET", "QUIET");
+        }
+        let prompts = session.prompts();
+        session.type_keys(b"cat long.log; bgline &\r");
+        session.wait_pid("job.pid");
+        session.wait_for(session.prompt(), prompts + 1);
+        // The background job's line lands after the prompt, then the job
+        // ends; the shell draws nothing more.
+        session.open_gate("job.gate");
+        session.wait_for("BGLINE", 1);
+        session.wait_job_gone();
+        session.type_keys(b"sh -c 'echo AHEAD'\r");
+        session.wait_for("AHEAD\r\n", 1);
+        session.type_keys(b"echo STILL$((40+2))\r");
+        session.wait_for("STILL42", 1);
+        assert_eq!(
+            session.profile_before("STILL42"),
+            "generic, cisco",
+            "{}: the line typed after the job's output: {:?}; output: {:?}",
+            session.name(),
+            session.reports(),
+            session.tail()
+        );
+        // A builtin at a drawn prompt changes nothing.
+        session.type_keys(b"echo NEXT$((40+2))\r");
+        session.wait_for("NEXT42", 1);
+        session.run_seen("TWO");
+        assert_eq!(
+            session.profile_before("TWO"),
+            "generic, cisco",
+            "{}: through the builtin: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.type_keys(b"echo LAST$((40+2))\r");
+        session.wait_for("LAST42", 1);
+        assert_eq!(
+            session.profile_before("LAST42"),
+            "generic",
+            "{}: once a command with a job typed at a drawn prompt ends: {:?}; output: {:?}",
+            session.name(),
+            session.reports(),
+            session.tail()
         );
     }
 }
