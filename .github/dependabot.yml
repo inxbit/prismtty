@@ -1,12 +1,23 @@
 version: 2
 
+# Each ecosystem opens one grouped pull request on its own day: with strict
+# required checks, merging one Dependabot PR leaves any other open one behind
+# main, and auto-merge does not update a branch. Major updates stay out of the
+# groups so one breaking bump does not hold back the rest.
 updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
-      day: monday
+      day: thursday
     open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: "/"
@@ -14,3 +25,10 @@ updates:
       interval: weekly
       day: monday
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
