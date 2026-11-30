@@ -1333,23 +1333,41 @@ fn end_abruptly(outcome: &EndOutcome, sigint_left_default: bool) -> ! {
     unsafe { libc::_exit(128 + outcome.signal) }
 }
 
-/// Once an End is taken, SIGUSR1 and SIGUSR2 are no longer passed on, so
+/// Once an End is recorded, SIGUSR1 and SIGUSR2 are no longer passed on, so
 /// from then on they are ignored rather than caught: the kernel drops them,
 /// and pending ones, at once. Caught, a flood of them that outran the
 /// handler kept the thread it landed on (the main thread, which finishes the
 /// session) running the handler, so the normal end never went on and the
-/// limit ended it with 128 plus the signal. Ignored, they still cannot kill
-/// prismtty.
-fn ignore_messages_from_now_on() {
+/// limit ended it with 128 plus the signal; and the watcher could not take
+/// the End while it waited for the reap lock that thread held. Ignored, they
+/// still cannot kill prismtty. The handler that records an End calls this
+/// first, so whichever thread then takes the End; it is async-signal-safe.
+/// Fails only when sigaction does, with the signals' earlier actions kept.
+fn ignore_messages_from_now_on() -> io::Result<()> {
+    let mut result = Ok(());
     for signal in [libc::SIGUSR1, libc::SIGUSR2] {
         // SAFETY: sigaction is a plain C struct; SIG_IGN needs no handler or mask.
         let mut action = unsafe { mem::zeroed::<libc::sigaction>() };
         action.sa_sigaction = libc::SIG_IGN;
         // SAFETY: `action` is valid for the call and a null old-action pointer is permitted.
-        unsafe {
+        let set = unsafe {
             libc::sigemptyset(&mut action.sa_mask);
-            libc::sigaction(signal, &action, std::ptr::null_mut());
+            libc::sigaction(signal, &action, std::ptr::null_mut())
+        };
+        if set != 0 {
+            result = Err(io::Error::last_os_error());
         }
+    }
+    result
+}
+
+/// `ignore_messages_from_now_on` outside a signal handler, where a failure
+/// can be told.
+fn ignore_messages_for_the_end() {
+    if let Err(error) = ignore_messages_from_now_on() {
+        warn(format_args!(
+            "prismtty: could not ignore SIGUSR1 and SIGUSR2 for the end: {error}"
+        ));
     }
 }
 
@@ -1362,7 +1380,7 @@ fn end_session_after_signal(
     raw_mode_state: &Mutex<RawModeLifecycle>,
     sigint_left_default: bool,
 ) {
-    ignore_messages_from_now_on();
+    ignore_messages_for_the_end();
     #[cfg(test)]
     pause_at_end_entry_for_test();
     let deadline = Instant::now() + END_LIMIT;
@@ -2897,6 +2915,9 @@ extern "C" fn restore_raw_mode_for_signal(signal: libc::c_int) {
     slow_message_handler_for_test(signal);
     if is_end_signal(signal) {
         PENDING_END.record(signal);
+        // In the handler itself, so that the messages stop at once whichever
+        // thread takes the End, and whatever that thread waits for first.
+        let _ = ignore_messages_from_now_on();
     }
     RAW_MODE_SIGNAL_PIPE.notify(signal as u8);
 }
@@ -3157,7 +3178,7 @@ fn catch_signals_again(handlers: &[(libc::c_int, libc::sigaction)]) {
             let _ = install_signal_handler(*signal, restore_raw_mode_for_signal, libc::SA_RESTART);
         }
     }
-    ignore_messages_from_now_on();
+    ignore_messages_for_the_end();
 }
 
 /// Owns signal supervision and raw mode as one ordered lifecycle. The signal
