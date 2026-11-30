@@ -195,20 +195,24 @@ terminal output with it, waits until stderr drains.
 
 After a command you run at the local shell switches the colors, such as `cat` of
 a saved device log or a console wrapper script, the laptop's colors come back at
-the shell's next prompt once that command's own job has ended and nothing else
-is left in the shell's session. PrismTTY checks this 250 ms after the prompt or
-at your next key; anything it cannot find out counts as no, and the changelog
-lists each check. The colors stay as before while the shell has any job in the
-background or stopped (also disowned or under `nohup`), for commands that run no
-job of their own (job control off, builtins, sourced scripts that run no other
-program), after a line that starts with `exec`, and for sessions opened by
-typing `ssh`, `mosh`, `telnet`, `screen`, `cu`, `minicom` or `picocom`.
-PrismTTY cannot tell which program wrote a line: a program that leaves the
-shell's session and keeps writing to the terminal is drawn in the laptop's
-colors once the prompt is back, even while it is still connected. In normal
-foreground use `ssh`, `telnet`, `screen` and the serial clients stay in the job
-you start; `ssh -f` and `screen -dm` leave it on purpose. Only colors change,
-with the same `--show-profile` exception.
+the shell's next prompt once that command's own job has ended and the shell has
+no other job left. PrismTTY checks this 250 ms after the prompt or at your next
+key; anything it cannot find out counts as no, and the changelog lists each
+check. A prompt's helpers, such as powerlevel10k's gitstatusd, are not the
+shell's jobs and do not hold the colors back. The colors stay as before while
+the shell has any job in the background or stopped (also disowned or under
+`nohup`), for commands that run no job of their own (job control off, builtins,
+sourced scripts that run no other program), after a line that starts with
+`exec`, and for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`,
+`cu`, `minicom` or `picocom`. A connection started in the background after the
+colors came back is colored once it identifies itself. PrismTTY cannot tell
+which program wrote a line: a program that is no longer the shell's job (it left
+the shell's session, or the process that started it has ended) and keeps writing
+to the terminal is drawn in the laptop's colors once the prompt is back, even
+while it is still connected. In normal foreground use `ssh`, `telnet`, `screen`
+and the serial clients stay in the job you start; `ssh -f` and `screen -dm`
+leave it on purpose. Only colors change, with the same `--show-profile`
+exception.
 
 Use stdin mode for noninteractive output from files or pipes:
 

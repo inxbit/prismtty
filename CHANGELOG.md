@@ -27,9 +27,12 @@ All notable changes to PrismTTY are documented here.
   - the shell's process runs the same executable, with the same arguments,
     as at its first output (an `exec` of the same program with the same
     arguments is not seen);
-  - no other process is in the shell's session: no job in the background or
-    stopped, also none disowned or under `nohup`, no program in the shell's
-    own process group, and nothing a job started that stayed in the session.
+  - the shell has no living child process and no other process is in its
+    own process group: no job in the background or stopped, also none
+    disowned or under `nohup`, no process of a pipeline still running, and no
+    program run with job control off. A process whose parent has ended, such
+    as a prompt's helper (powerlevel10k's gitstatusd), is not the shell's job
+    and does not count, and neither does a child that has ended.
 
   Anything PrismTTY cannot find out counts as no. It asks the terminal only
   while a command you typed at the local shell is watched.
@@ -41,30 +44,39 @@ All notable changes to PrismTTY are documented here.
   the terminal; a line you type that starts with `exec` and, once the shell's
   process runs another executable or the same one with other arguments,
   everything after it while PrismTTY runs (also a startup file that prints
-  something and then runs `exec zsh`); while the shell's session has any other
-  process, and then until one more command is seen running as a job of its own
-  and ends (a builtin such as `kill %1` is not one); output of a background
-  job; a session you open by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`,
-  `minicom` or `picocom`, which the close messages and the rules above for
-  leaving a device handle; a prompt that changes between the command and the
-  next prompt (a clock, a history number, a job count, an exit status, a
-  continuation prompt); more than 8 such jobs; and, on Linux, a `/proc` entry
-  that cannot be read or a `/proc` mounted with `hidepid`. Other systems than
-  macOS and Linux never restore.
+  something and then runs `exec zsh`); while the shell has any job in the
+  background or stopped (if it ends while the prompt waits, the first key you
+  type at that prompt checks again; once you have entered another line, one
+  more command must be seen running as a job of its own and end, and a builtin
+  such as `kill %1` is not one); output of a background job; a session you open
+  by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`, `minicom` or `picocom`,
+  which the close messages and the rules above for leaving a device handle; a
+  prompt that changes between the command and the next prompt (a clock, a
+  history number, a job count, an exit status, a continuation prompt); more
+  than 8 such jobs; and, on Linux, a `/proc` entry that cannot be read or a
+  `/proc` mounted with `hidepid`. Other systems than macOS and Linux never
+  restore.
 
   So while the shell has any job in the background or stopped, the colors
   stay as earlier releases leave them.
 
-  PrismTTY cannot tell which program wrote a line. A program that leaves the
-  shell's session (it forks and starts a new session) and goes on writing
-  device output to the terminal is drawn in the laptop's colors once the
-  shell's prompt is back, even while it is still connected; it can also still
-  read keys from the terminal. In normal foreground use `ssh`, `telnet`,
+  A connection started in the background after the colors came back is
+  colored once it identifies itself, for example with its banner; until then
+  its lines are drawn in the laptop's colors, also after `fg`.
+
+  PrismTTY cannot tell which program wrote a line. A program that is no longer
+  the shell's job, because it left the shell's session (it forks and starts a
+  new session) or because the process that started it has ended
+  (`(ssh host &)`, a client that puts itself in the background), and goes on
+  writing device output to the terminal is drawn in the laptop's colors once
+  the shell's prompt is back, even while it is still connected; the shell
+  cannot bring it to the foreground, and one that left the session can also
+  still read keys from the terminal. In normal foreground use `ssh`, `telnet`,
   `screen` and the serial clients stay in the job you start and in the shell's
-  session; options such as `ssh -f` or `screen -dm` put them in the
-  background or detach them on purpose. No promise is made that a connected
-  device always keeps its colors. Only colors change, with the same
-  `--show-profile` exception as above.
+  session; options such as `ssh -f` or `screen -dm` put them in the background
+  or detach them on purpose. No promise is made that a connected device always
+  keeps its colors. Only colors change, with the same `--show-profile`
+  exception as above.
 
 ## 1.5.2 - 2026-11-30
 
