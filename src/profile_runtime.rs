@@ -808,7 +808,7 @@ impl ProfileRuntime {
             return None;
         }
 
-        self.output_window.push_str(&text);
+        self.output_window.push_str(text);
         self.output_window_lower
             .push_str(&text.to_ascii_lowercase());
         trim_to_recent_chars(&mut self.output_window, OUTPUT_WINDOW_LIMIT);
@@ -906,7 +906,7 @@ impl ProfileRuntime {
             return None;
         }
 
-        if !self.should_detect_profiles(&text) {
+        if !self.should_detect_profiles(text) {
             return None;
         }
         self.output_bytes_since_detection = 0;
