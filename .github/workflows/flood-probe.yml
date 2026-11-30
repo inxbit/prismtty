@@ -1,0 +1,86 @@
+# Throwaway probe for one CI failure of
+# sigterm_ends_the_session_during_a_flood_of_messages (143 about 0.3 s after
+# SIGTERM). It lives only on the branch probe/flood-ci, which is never
+# merged: pushing that branch runs it. Delete the branch when done.
+name: Flood probe
+
+on:
+  push:
+    branches:
+      - probe/flood-ci
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Flood probe ${{ matrix.shard }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable toolchain
+        with:
+          toolchain: stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install PCRE2 and strace
+        timeout-minutes: 10
+        run: |
+          apt_get() {
+            sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 \
+              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"
+          }
+          for attempt in 1 2 3; do
+            if timeout 120 bash -c "$(declare -f apt_get); apt_get update" \
+              && timeout 120 bash -c "$(declare -f apt_get); apt_get install -y --no-install-recommends libpcre2-dev pkg-config strace"; then
+              exit 0
+            fi
+            if [[ "${attempt}" == "1" ]]; then
+              sudo sed -i 's|http://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
+                /etc/apt/apt-mirrors.txt /etc/apt/sources.list 2>/dev/null || true
+              sudo sed -i 's|http://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
+                /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true
+            fi
+            sleep 5
+          done
+          exit 1
+      - name: Build the tests and the wrapper
+        run: |
+          cargo test --locked --test pty_signals --no-run --message-format=json > "$RUNNER_TEMP/build.json"
+          python3 -I - "$RUNNER_TEMP/build.json" > "$RUNNER_TEMP/test-bin" <<'EOF'
+          import json, sys
+          for line in open(sys.argv[1]):
+              message = json.loads(line)
+              target = message.get("target", {})
+              if message.get("reason") == "compiler-artifact" and target.get("name") == "pty_signals" and message.get("executable"):
+                  print(message["executable"])
+          EOF
+          test -x "$(cat "$RUNNER_TEMP/test-bin")"
+          test -x target/debug/ptty
+      - name: Loop
+        timeout-minutes: 50
+        env:
+          PTY2_TEST_TAG: flood-probe
+        run: |
+          python3 -I .github/probe/flood_loop.py "$(cat "$RUNNER_TEMP/test-bin")" \
+            "$PWD/target/debug/ptty" "$RUNNER_TEMP/flood-out" 20 150 150
+      - name: Core dumps logged by systemd
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/flood-out"
+          sudo coredumpctl list --no-pager > "$RUNNER_TEMP/flood-out/coredumps-sudo.txt" 2>&1 || true
+          sudo journalctl --no-pager -t systemd-coredump > "$RUNNER_TEMP/flood-out/journal-coredump.txt" 2>&1 || true
+          cat "$RUNNER_TEMP/flood-out/coredumps-sudo.txt"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: flood-probe-${{ matrix.shard }}
+          path: ${{ runner.temp }}/flood-out
+          retention-days: 7
