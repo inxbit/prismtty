@@ -20,16 +20,18 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 const REPORT: &str = "prismtty: profiles selected: ";
 
-/// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set), then a
-/// prompt (`match` gives the laptop's own prompt). `pause` stops the client
-/// itself.
+/// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set, none with
+/// `FAKE_SSH_QUIET` set), then a prompt (`match` gives the laptop's own
+/// prompt). `pause` stops the client itself.
 const FAKE_SSH: &str = r#"#!/bin/sh
 case "$1" in
   match) if [ "$SHELL_KIND" = zsh ]; then prompt='laptop% '; else prompt='laptop$ '; fi ;;
   *) prompt='lab@sw1> ' ;;
 esac
 echo $$ > "$CLIENT_PID_FILE"
-if [ -n "$FAKE_SSH_CISCO" ]; then
+if [ -n "$FAKE_SSH_QUIET" ]; then
+  :
+elif [ -n "$FAKE_SSH_CISCO" ]; then
   printf '%s\n' 'Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE11'
 else
   printf '%s\n' '--- JUNOS 22.4R3 Kernel 64-bit'
@@ -73,6 +75,19 @@ const GATEJOB: &str =
 
 /// A job that ends at once.
 const QUICKJOB: &str = "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\n";
+
+/// Like powerlevel10k's helpers: a process whose parent has exited, in a
+/// group of its own, holding the terminal open, never in the foreground.
+const HELPER: &str =
+    "#!/bin/sh\necho $$ > \"$HELPER_PID_FILE\"\n( exec 3</dev/tty; exec sleep 3600 ) &\n";
+
+/// Leaves a process whose parent has exited, as `(ssh host &)` or a client
+/// that puts itself in the background does: it prints a device line once
+/// the test opens `job.gate`.
+const ORPHANTALKER: &str = r#"#!/bin/sh
+echo $$ > "$JOB_PID_FILE"
+( exec sh -c 'echo $$ > "$ORPHAN_PID_FILE"; IFS= read -r _ < "$JOB_GATE_FILE"; printf "%s\n" "Gi0/1 is up, line protocol is up (left behind)"' ) &
+"#;
 
 /// Design review 85's client: it leaves its job (fork and setsid, or a
 /// double fork that execs), keeps the terminal, prints the laptop's prompt
@@ -162,6 +177,8 @@ impl Session {
             ("gatejob", GATEJOB),
             ("quickjob", QUICKJOB),
             ("detached-client", DETACHED_CLIENT),
+            ("helper", HELPER),
+            ("orphantalker", ORPHANTALKER),
         ] {
             let path = bin.join(name);
             std::fs::write(&path, body).expect("fake writes");
@@ -202,6 +219,8 @@ impl Session {
         builder.env("JOB_GATE_FILE", fifo(dir.path(), "job.gate"));
         builder.env("JOB_PID_FILE", dir.path().join("job.pid"));
         builder.env("CLIENT_PID_FILE", dir.path().join("client.pid"));
+        builder.env("HELPER_PID_FILE", dir.path().join("helper.pid"));
+        builder.env("ORPHAN_PID_FILE", dir.path().join("orphan.pid"));
         for (name, value) in env {
             builder.env(name, value);
         }
@@ -540,6 +559,17 @@ impl Drop for Session {
                 // SAFETY: kill only signals; the pid was written by this
                 // test's own client.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
+        }
+        // The helper's group and the orphan outlive the shell; both are
+        // this test's own.
+        for (file, target) in [("helper.pid", -1), ("orphan.pid", 1)] {
+            if let Ok(pid) = std::fs::read_to_string(self.dir.path().join(file)) {
+                if let Ok(pid) = pid.trim().parse::<libc::pid_t>() {
+                    // SAFETY: kill only signals; the pid was written by
+                    // this test's own fake.
+                    unsafe { libc::kill(target * pid, libc::SIGKILL) };
+                }
             }
         }
         let _ = self.child.kill();
@@ -940,5 +970,254 @@ fn a_client_put_in_the_background_after_the_restore_gets_its_colors() {
             session.reports()
         );
         session.type_keys(b"exit\r");
+    }
+}
+
+/// Design review 95, rule 7: a prompt's helper is not a child of the shell
+/// (powerlevel10k's helpers have parent 1), so it does not keep the colors.
+#[test]
+fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start(kind, &shell, "single");
+        // Started in the background, as a prompt starts its helper: never
+        // in the foreground.
+        session.run_until("helper & echo HELPED", "HELPED");
+        session.wait_pid("helper.pid");
+        session.run_until("cat long.log; echo LOGGED", "LOGGED");
+        session.type_keys(b"echo NEXT$((40+2))\r");
+        session.wait_for("NEXT42", 1);
+        assert_eq!(
+            session.profile_before("NEXT42"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+    }
+}
+
+/// Design review 95: a pipeline put in the background whose first process,
+/// the group's leader, has exited is still the shell's job: the client in
+/// it keeps the colors, and `fg` answers in them.
+#[test]
+fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
+        // `sh -c` gives the client the terminal as its input; zsh would
+        // otherwise join the pipe and the terminal (MULTIOS).
+        let line = if kind == Kind::Zsh {
+            "cat long.log; { gatejob | sh -c 'exec ssh match </dev/tty' &; }"
+        } else {
+            "cat long.log; gatejob | sh -c 'exec ssh match </dev/tty' &"
+        };
+        session.type_keys(format!("{line}\r").as_bytes());
+        session.wait_for("Cisco IOS Software, C2960", 1);
+        session.wait_stopped("client.pid");
+        // The stop on terminal input stopped the whole group: the leader is
+        // killed, as it cannot end on its own.
+        session.kill_job();
+        session.wait_job_gone();
+        session.run_seen("ONE");
+        session.type_keys(b"echo STILL$((40+2))\r");
+        session.wait_for("STILL42", 1);
+        assert_eq!(
+            session.profile_before("STILL42"),
+            "generic, cisco",
+            "{}: with the client left behind: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.type_keys(b"fg\r");
+        session.wait_foreground("client.pid");
+        session.type_keys(b"show version\r");
+        session.wait_for("Hostname: sw1", 1);
+        assert_eq!(
+            session.profile_before("Hostname: sw1"),
+            "generic, cisco",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        let prompts = session.prompts();
+        session.type_keys(b"exit\r");
+        session.wait_for("closed.", 1);
+        session.wait_for(session.prompt(), prompts + 1);
+        session.type_keys(b"echo NEXT$((40+2))\r");
+        session.wait_for("NEXT42", 1);
+        assert_eq!(
+            session.profile_before("NEXT42"),
+            "generic",
+            "{}: once the client is gone: {:?}",
+            session.name(),
+            session.reports()
+        );
+    }
+}
+
+/// Known limit, design review 95: a process whose parent has exited, as
+/// `(ssh host &)` or a client that puts itself in the background leaves,
+/// is not the shell's job. The shell cannot bring it forward, it does not
+/// keep the colors, and what it prints once they are back is drawn in the
+/// laptop's colors.
+#[test]
+fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start(kind, &shell, "single");
+        let prompts = session.prompts();
+        session.type_keys(b"cat long.log; orphantalker &\r");
+        session.wait_pid("orphan.pid");
+        session.wait_job_gone();
+        session.wait_for(session.prompt(), prompts + 1);
+        session.type_keys(b"echo STILL$((40+2))\r");
+        session.wait_for("STILL42", 1);
+        assert_eq!(
+            session.profile_before("STILL42"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.open_gate("job.gate");
+        session.wait_for("(left behind)", 1);
+        assert_eq!(
+            session.profile_before("(left behind)"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+    }
+}
+
+/// Design review 95: a job of the shell still runs when the prompt has
+/// been quiet for the holdback, so that check declines; it ends before the
+/// next line is typed, and the first key of that line checks again.
+#[test]
+fn a_job_that_ends_after_the_quiet_check_lets_the_first_key_restore() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start(kind, &shell, "single");
+        if kind == Kind::Zsh {
+            // As bash does: the job's end is told at the next prompt, not
+            // with a redraw of this one.
+            session.run_until("setopt no_notify; echo QUIET", "QUIET");
+        }
+        let prompts = session.prompts();
+        session.type_keys(b"cat long.log; gatejob &\r");
+        session.wait_pid("job.pid");
+        session.wait_for(session.prompt(), prompts + 1);
+        // The quiet check runs once the prompt has waited 250 ms; nothing
+        // shows it ran, so this waits well past it.
+        thread::sleep(Duration::from_millis(1500));
+        session.open_gate("job.gate");
+        session.wait_job_gone();
+        session.type_keys(b"echo NEXT$((40+2))\r");
+        session.wait_for("NEXT42", 1);
+        assert_eq!(
+            session.profile_before("NEXT42"),
+            "generic",
+            "{}: {:?}; output: {:?}",
+            session.name(),
+            session.reports(),
+            session.tail()
+        );
+    }
+}
+
+/// Design review 95, item 1: a client that shows nothing it can be known
+/// by, started in the background after the laptop's colors came back and
+/// brought forward with `fg`, answers in the laptop's colors. 1.5.2 drew it
+/// in Cisco only because the log's colors were never ended.
+#[test]
+fn a_quiet_client_started_in_the_background_after_the_restore_answers_in_the_laptop_s_colors() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start_with(kind, &shell, "single", &[("FAKE_SSH_QUIET", "1")]);
+        session.run_until("cat long.log; echo LOGGED", "LOGGED");
+        session.type_keys(b"echo BACK$((40+2))\r");
+        session.wait_for("BACK42", 1);
+        assert_eq!(
+            session.profile_before("BACK42"),
+            "generic",
+            "{}",
+            session.name()
+        );
+        session.type_keys(b"ssh match &\r");
+        session.wait_stopped("client.pid");
+        session.type_keys(b"fg\r");
+        session.wait_foreground("client.pid");
+        session.type_keys(b"show version\r");
+        session.wait_for("Hostname: sw1", 1);
+        assert_eq!(
+            session.profile_before("Hostname: sw1"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.type_keys(b"exit\r");
+    }
+}
+
+/// Design review 95: however the shell brings a background client forward
+/// (`fg %N`, `fg %ssh`, `%N`, or `bg` and then `fg`), the client kept the
+/// colors while it waited and answers in them.
+#[test]
+fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
+    for form in ["fg %N", "fg %ssh", "%N", "bg"] {
+        for (kind, shell) in shells() {
+            let mut session =
+                Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
+            let name = format!("{} {form}", session.name());
+            let line = if kind == Kind::Zsh {
+                "cat long.log; { ssh match &; }"
+            } else {
+                "cat long.log; ssh match &"
+            };
+            session.type_keys(format!("{line}\r").as_bytes());
+            session.wait_for("Cisco IOS Software, C2960", 1);
+            session.wait_stopped("client.pid");
+            session.run_seen("ONE");
+            session.type_keys(b"echo STILL$((40+2))\r");
+            session.wait_for("STILL42", 1);
+            assert_eq!(
+                session.profile_before("STILL42"),
+                "generic, cisco",
+                "{name}: while the client waits: {:?}",
+                session.reports()
+            );
+            // The job's number as the shell told it: `[N] pid`.
+            let pid = session.wait_pid("client.pid");
+            let text = session.plain_text();
+            let job = text
+                .find(&format!("] {pid}"))
+                .and_then(|end| text[..end].rfind('[').map(|start| &text[start + 1..end]))
+                .expect("the shell's job notice")
+                .to_string();
+            if form == "bg" {
+                // Resumed in the background, it stops again on terminal
+                // input; `fg` then brings it forward.
+                let told = if kind == Kind::Zsh {
+                    "continued"
+                } else {
+                    "ssh match &"
+                };
+                let before = session.text().matches(told).count();
+                session.type_keys(b"bg\r");
+                session.wait_for(told, before + 1);
+                session.wait_stopped("client.pid");
+                session.type_keys(b"fg\r");
+            } else {
+                session.type_keys(format!("{}\r", form.replace('N', &job)).as_bytes());
+            }
+            session.wait_foreground("client.pid");
+            session.type_keys(b"show version\r");
+            session.wait_for("Hostname: sw1", 1);
+            assert_eq!(
+                session.profile_before("Hostname: sw1"),
+                "generic, cisco",
+                "{name}: the client's answer: {:?}",
+                session.reports()
+            );
+            session.type_keys(b"exit\r");
+        }
     }
 }

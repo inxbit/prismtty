@@ -291,6 +291,16 @@ fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
     shell_listed.then_some(false)
 }
 
+/// One `/proc/<pid>/stat` read: the parent and the group of a living
+/// process; `Some(None)` if it has ended or is a zombie, which can no
+/// longer write; `None` if it cannot be read.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_parent_and_group(
+    _stat: std::io::Result<String>,
+) -> Option<Option<(libc::pid_t, libc::pid_t)>> {
+    None
+}
+
 /// One `/proc/<pid>/stat` read: whether that process is in `session`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn proc_entry_in_session(stat: std::io::Result<String>, session: libc::pid_t) -> Option<bool> {
@@ -377,7 +387,7 @@ impl TerminalProbe for PtyProbe {
         }
     }
 
-    fn shell_session_alone(&self) -> bool {
+    fn shell_alone(&self) -> bool {
         session_has_other_members(self.shell_pid) == Some(false)
     }
 
@@ -405,7 +415,7 @@ impl TerminalProbe for NoTerminal {
         false
     }
 
-    fn shell_session_alone(&self) -> bool {
+    fn shell_alone(&self) -> bool {
         false
     }
 }
@@ -5546,7 +5556,7 @@ mod watch_stream_tests {
             true
         }
 
-        fn shell_session_alone(&self) -> bool {
+        fn shell_alone(&self) -> bool {
             true
         }
     }
@@ -5990,10 +6000,7 @@ mod watch_stream_tests {
         let probe = super::PtyProbe::new(-1, pid);
         probe.note_output();
         assert!(probe.program_unchanged());
-        assert!(
-            !probe.shell_session_alone(),
-            "sleep runs in the shell's group"
-        );
+        assert!(!probe.shell_alone(), "sleep runs in the shell's group");
         writeln!(to_shell, "go").expect("go");
         said.clear();
         from_shell.read_line(&mut said).expect("read");
@@ -6005,7 +6012,7 @@ mod watch_stream_tests {
             .expect("spawn sleep");
         let alone_pid = libc::pid_t::try_from(alone.id()).expect("pid");
         started.0.push(alone_pid);
-        assert!(super::PtyProbe::new(-1, alone_pid).shell_session_alone());
+        assert!(super::PtyProbe::new(-1, alone_pid).shell_alone());
 
         drop(started);
         for child in [&mut shell, &mut alone] {
@@ -6042,70 +6049,110 @@ mod watch_stream_tests {
         }
     }
 
-    /// Design review 88: a job of the shell's session in another group, as
-    /// a background job is, keeps the shell from being alone; one that left
-    /// the session, or ended, does not.
+    /// Design review 95, rule 7: the jobs a shell can bring forward are its
+    /// children. A stopped child, a child in a group of its own and a
+    /// process left in the shell's own group keep it from being alone; a
+    /// zombie child, and a process whose parent has exited, in a group of
+    /// its own as a prompt's helper is, do not.
     #[test]
-    fn the_probe_sees_a_job_of_the_shell_s_session_in_another_group() {
+    fn the_probe_counts_the_shell_s_living_children() {
         use std::io::{BufRead, Write};
         use std::process::Stdio;
 
-        const GROUPED: &str = "import os, time; os.setpgid(0, 0); \
-            print('grouped', os.getpid(), flush=True); time.sleep(60)";
-        const LEAVING: &str = "import os, time; os.setsid(); \
-            print('left', os.getpid(), flush=True); time.sleep(60)";
-        let mut shell = in_a_session_of_its_own(std::process::Command::new("/bin/sh").args([
-            "-c",
-            "python3 -c \"$1\" & read x; python3 -c \"$2\" & read y",
-            "sh",
-            GROUPED,
-            LEAVING,
-        ]))
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .expect("spawn sh");
-        let pid = libc::pid_t::try_from(shell.id()).expect("pid");
-        let mut started = KillGroups(vec![pid]);
-        let mut to_shell = shell.stdin.take().expect("stdin");
-        let mut from_shell = std::io::BufReader::new(shell.stdout.take().expect("stdout"));
-        let mut said = String::new();
-        let mut child = |word: &str| -> libc::pid_t {
-            said.clear();
-            from_shell.read_line(&mut said).expect("read");
-            let (heard, child) = said.trim().split_once(' ').expect("word and pid");
-            assert_eq!(heard, word);
-            child.parse().expect("pid")
-        };
-        let grouped = child("grouped");
-        started.0.push(grouped);
-        // A shell that cannot be found is never alone.
-        assert!(!super::PtyProbe::new(-1, libc::pid_t::MAX).shell_session_alone());
-        let probe = super::PtyProbe::new(-1, pid);
-        assert!(
-            !probe.shell_session_alone(),
-            "a job in another group of the shell's session"
-        );
-        writeln!(to_shell, "go").expect("go");
-        let left = child("left");
-        started.0.push(left);
-        assert!(
-            !probe.shell_session_alone(),
-            "the grouped job is still there"
-        );
-        // SAFETY: the group is one this test's shell started.
-        unsafe { libc::kill(-grouped, libc::SIGKILL) };
-        // Dead, and only the child that left the session is still running.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !probe.shell_session_alone() {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "timed out waiting for the killed job to count as gone"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(20));
+        const SHELL: &str = r#"
+import os, signal, sys, time
+mode = sys.argv[1]
+other = 0
+if mode == "stopped":
+    other = os.fork()
+    if other == 0:
+        os.kill(os.getpid(), signal.SIGSTOP)
+        os._exit(0)
+    os.waitpid(other, os.WUNTRACED)
+elif mode == "grouped":
+    other = os.fork()
+    if other == 0:
+        os.setpgid(0, 0)
+        time.sleep(60)
+        os._exit(0)
+    os.setpgid(other, other)
+elif mode == "zombie":
+    other = os.fork()
+    if other == 0:
+        os._exit(0)
+elif mode in ("helper", "own_group"):
+    r, w = os.pipe()
+    middle = os.fork()
+    if middle == 0:
+        if os.fork() == 0:
+            if mode == "helper":
+                os.setpgid(0, 0)
+            os.write(w, str(os.getpid()).encode() + b"\n")
+            time.sleep(60)
+            os._exit(0)
+        os._exit(0)
+    other = int(os.fdopen(r).readline())
+    os.waitpid(middle, 0)
+print("ready", other, flush=True)
+sys.stdin.readline()
+"#;
+        for (mode, alone) in [
+            ("none", true),
+            ("stopped", false),
+            ("grouped", false),
+            ("zombie", true),
+            ("helper", true),
+            ("own_group", false),
+        ] {
+            let mut shell = in_a_session_of_its_own(
+                std::process::Command::new("python3").args(["-c", SHELL, mode]),
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("spawn python3");
+            let pid = libc::pid_t::try_from(shell.id()).expect("pid");
+            let mut started = KillGroups(vec![pid]);
+            let mut said = String::new();
+            std::io::BufReader::new(shell.stdout.take().expect("stdout"))
+                .read_line(&mut said)
+                .expect("read");
+            let other: libc::pid_t = said
+                .trim()
+                .strip_prefix("ready ")
+                .and_then(|other| other.parse().ok())
+                .expect("ready and a pid");
+            if other > 0 && mode != "own_group" {
+                started.0.push(other);
+            }
+            if mode == "zombie" {
+                // Counted once it is a zombie, not while it exits.
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+                loop {
+                    let stat = std::process::Command::new("ps")
+                        .args(["-o", "stat=", "-p", &other.to_string()])
+                        .output()
+                        .expect("ps");
+                    if String::from_utf8_lossy(&stat.stdout)
+                        .trim()
+                        .starts_with('Z')
+                    {
+                        break;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "timed out waiting for the child to be a zombie"
+                    );
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            }
+            assert_eq!(super::PtyProbe::new(-1, pid).shell_alone(), alone, "{mode}");
+            let _ = writeln!(shell.stdin.take().expect("stdin"));
+            drop(started);
+            shell.wait().expect("reap");
         }
-        drop(started);
-        shell.wait().expect("reap");
+        // A shell that cannot be found is never alone.
+        assert!(!super::PtyProbe::new(-1, libc::pid_t::MAX).shell_alone());
     }
 
     /// Design review 85: the Linux listing for rule 7 must not answer
@@ -6113,26 +6160,46 @@ mod watch_stream_tests {
     #[test]
     fn a_proc_entry_that_cannot_be_read_is_unknown() {
         let shell = "4242 (sh) S 4000 4242 4242 34816 4242 4194560".to_string();
-        // A background job: a group of its own in the shell's session.
+        // A background job: the shell's child, a group of its own.
         let job = "4300 (sleep) S 4242 4300 4242 34816 4242 4194560".to_string();
-        let left = "4400 (python3) S 1 4400 4400 0 -1 4194560".to_string();
+        // A prompt's helper: its parent has exited.
+        let helper = "4400 (zsh) S 1 4400 4242 34816 4242 4194560".to_string();
         let zombie = "4500 (sh) Z 4242 4500 4242 34816 4242 4194572".to_string();
-        assert_eq!(super::proc_entry_in_session(Ok(shell), 4242), Some(true));
-        assert_eq!(super::proc_entry_in_session(Ok(job), 4242), Some(true));
-        assert_eq!(super::proc_entry_in_session(Ok(left), 4242), Some(false));
-        assert_eq!(super::proc_entry_in_session(Ok(zombie), 4242), Some(false));
-        // Gone since the listing: not in the session.
+        // A command name may hold spaces and parentheses.
+        let named = "4600 (a) b (c) S 4242 4600 4242 34816 4242 4194560".to_string();
         assert_eq!(
-            super::proc_entry_in_session(Err(std::io::ErrorKind::NotFound.into()), 4242),
-            Some(false)
+            super::proc_parent_and_group(Ok(shell)),
+            Some(Some((4000, 4242)))
+        );
+        assert_eq!(
+            super::proc_parent_and_group(Ok(job)),
+            Some(Some((4242, 4300)))
+        );
+        assert_eq!(
+            super::proc_parent_and_group(Ok(helper)),
+            Some(Some((1, 4400)))
+        );
+        assert_eq!(super::proc_parent_and_group(Ok(zombie)), Some(None));
+        assert_eq!(
+            super::proc_parent_and_group(Ok(named)),
+            Some(Some((4242, 4600)))
+        );
+        // Gone since the listing: not a process any more.
+        assert_eq!(
+            super::proc_parent_and_group(Err(std::io::ErrorKind::NotFound.into())),
+            Some(None)
         );
         // Unreadable, or not a stat line: unknown.
         assert_eq!(
-            super::proc_entry_in_session(Err(std::io::ErrorKind::PermissionDenied.into()), 4242),
+            super::proc_parent_and_group(Err(std::io::ErrorKind::PermissionDenied.into())),
             None
         );
         assert_eq!(
-            super::proc_entry_in_session(Ok("garbage".to_string()), 4242),
+            super::proc_parent_and_group(Ok("garbage".to_string())),
+            None
+        );
+        assert_eq!(
+            super::proc_parent_and_group(Ok("4700 (sh) S x 4700".to_string())),
             None
         );
     }

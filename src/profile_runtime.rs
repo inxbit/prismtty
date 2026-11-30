@@ -302,11 +302,12 @@ pub(crate) trait TerminalProbe {
     /// output, with the same arguments: an `exec` has not made it something
     /// else. Unknown is false.
     fn program_unchanged(&self) -> bool;
-    /// No process other than the wrapped command is in its session: no job
-    /// in the background or stopped, nothing in its own group (where a
-    /// program runs with job control off), and nothing a job started that
-    /// stayed in the session. Unknown is false.
-    fn shell_session_alone(&self) -> bool;
+    /// The wrapped command has no living child process and nothing else is
+    /// in its own process group: no job it could bring forward (in the
+    /// background, stopped, disowned, under nohup, each process of a
+    /// pipeline), and no program run with job control off. A zombie does
+    /// not count. Unknown is false.
+    fn shell_alone(&self) -> bool;
     /// Called with each read while dynamic profiling is on.
     fn note_output(&self) {}
 }
@@ -1020,7 +1021,7 @@ impl ProfileRuntime {
             self.end_command_watch();
             return None;
         }
-        if !probe.shell_session_alone() {
+        if !probe.shell_alone() {
             // A job of the shell's session may have printed the prompt or be
             // brought forward later: one in the background or stopped, or a
             // program in the shell's own group. The shell's next prompt after
@@ -6649,7 +6650,9 @@ mod command_watch_tests {
         group: Cell<GroupState>,
         live: Cell<Option<i32>>,
         program_unchanged: Cell<bool>,
-        shell_session_alone: Cell<bool>,
+        shell_alone: Cell<bool>,
+        /// How many times the check asked for the child listing.
+        alone_asked: Cell<usize>,
     }
 
     impl Probe {
@@ -6659,7 +6662,8 @@ mod command_watch_tests {
                 group: Cell::new(GroupState::Gone),
                 live: Cell::new(None),
                 program_unchanged: Cell::new(true),
-                shell_session_alone: Cell::new(true),
+                shell_alone: Cell::new(true),
+                alone_asked: Cell::new(0),
             }
         }
     }
@@ -6681,8 +6685,9 @@ mod command_watch_tests {
             self.program_unchanged.get()
         }
 
-        fn shell_session_alone(&self) -> bool {
-            self.shell_session_alone.get()
+        fn shell_alone(&self) -> bool {
+            self.alone_asked.set(self.alone_asked.get() + 1);
+            self.shell_alone.get()
         }
     }
 
@@ -6743,6 +6748,66 @@ mod command_watch_tests {
     }
 
     #[test]
+    fn the_child_listing_runs_only_once_the_other_rules_hold() {
+        // The listing reads every process: it runs at a check only after
+        // the cheap rules, once per check.
+        let store = ProfileStore::builtin();
+        let probe = Probe::new();
+        // A live group seen for the command declines first.
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        probe.live.set(Some(JOB));
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(probe.alone_asked.get(), 0, "a live group needs no listing");
+        // Nothing to restore needs none either.
+        let mut runtime = at_prompt(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"ls\r", b"ls\r\n");
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Group(JOB),
+            b"",
+            b"a b\r\n",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(probe.alone_asked.get(), 0, "nothing to restore");
+        // Every other rule holds: one listing decides.
+        probe.live.set(None);
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+        assert_eq!(probe.alone_asked.get(), 1);
+    }
+
+    #[test]
+    fn a_child_alive_at_the_check_declines_and_the_first_key_checks_again() {
+        // A job of the shell still runs when the prompt has been quiet for
+        // the holdback, then ends before the next key: that key checks
+        // again, as it would have without the quiet check.
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        let probe = Probe::new();
+        probe.shell_alone.set(false);
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        probe.shell_alone.set(true);
+        assert_eq!(
+            read(&mut runtime, &store, Foreground::Shell, b"e", b"e"),
+            None
+        );
+        assert!(runtime.completion_due(), "the first key checks again");
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+        // A live group, not a child, is not checked again at the key.
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        probe.live.set(Some(JOB));
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        read(&mut runtime, &store, Foreground::Shell, b"e", b"e");
+        assert!(!runtime.completion_due());
+    }
+
+    #[test]
     fn a_group_seen_with_a_command_s_own_enter_is_that_command_s() {
         // A busy terminal hands over a line's Enter, its echo and the first
         // output of the job it starts in one read. The group sampled for
@@ -6751,7 +6816,7 @@ mod command_watch_tests {
         let mut runtime = cat_long_log(&store);
         read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
         let probe = Probe::new();
-        probe.shell_session_alone.set(false);
+        probe.shell_alone.set(false);
         assert_eq!(runtime.confirm_completion(&probe), None);
         assert_eq!(
             read(
@@ -6771,7 +6836,7 @@ mod command_watch_tests {
             b"\r",
             b"\r\nlaptop% ",
         );
-        probe.shell_session_alone.set(true);
+        probe.shell_alone.set(true);
         assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
     }
 
@@ -7404,7 +7469,7 @@ mod command_watch_tests {
             None
         );
         let probe = Probe::new();
-        probe.shell_session_alone.set(false);
+        probe.shell_alone.set(false);
         assert_eq!(runtime.confirm_completion(&probe), None);
         read(
             &mut runtime,
@@ -7417,7 +7482,7 @@ mod command_watch_tests {
         assert_eq!(runtime.active_profiles(), names(CISCO));
         // The client ends. Lines typed to it looked like the shell's, so
         // the next command with a group of its own ends the colors.
-        probe.shell_session_alone.set(true);
+        probe.shell_alone.set(true);
         read(
             &mut runtime,
             &store,
