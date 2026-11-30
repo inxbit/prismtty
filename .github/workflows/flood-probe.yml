@@ -74,29 +74,44 @@ jobs:
         run: |
           python3 -I .github/probe/flood_loop.py "$(cat "$RUNNER_TEMP/test-bin")" \
             "$PWD/target/debug/ptty" "$RUNNER_TEMP/flood-out" 20 150 100 20
-      - name: Linux unit tests and clippy, and the red leg without the fix
+      - name: Linux unit tests and clippy, and the red legs without the fixes
         if: always()
         timeout-minutes: 20
         run: |
           set +e
           out="$RUNNER_TEMP/flood-out"
           mkdir -p "$out"
+          status=0
           cargo clippy --all-targets --locked -- -D warnings > "$out/clippy.txt" 2>&1
-          echo "clippy: exit $?" | tee -a "$out/summary.txt"
+          rc=$?; echo "clippy: exit $rc" | tee -a "$out/summary.txt"; [ "$rc" = 0 ] || status=1
           cargo test --locked --lib > "$out/lib-with-fix.txt" 2>&1
-          echo "lib unit tests with the fix: exit $?" | tee -a "$out/summary.txt"
+          rc=$?; echo "lib unit tests with the fixes: exit $rc" | tee -a "$out/summary.txt"; [ "$rc" = 0 ] || status=1
           grep -E '^test result|FAILED' "$out/lib-with-fix.txt" | tee -a "$out/summary.txt"
-          # The red leg: the fix's three calls taken out (in the handler that
-          # records an End, at taking it, and at catching the signals again),
-          # then the two flood unit tests, which must fail there.
+          # red_leg NAME WANT TESTS...: with WANT lines of src/cli/pty.rs
+          # marked "taken out for the red leg" by the sed before it, the
+          # tests must fail; a different count fails the step at once.
+          red_leg() {
+            name=$1; want=$2; shift 2
+            got=$(grep -c 'taken out for the red leg' src/cli/pty.rs)
+            echo "red leg $name: $got of $want lines taken out" | tee -a "$out/summary.txt"
+            if [ "$got" != "$want" ]; then status=1; git checkout -- src/cli/pty.rs; return; fi
+            cargo test --locked --lib -- "$@" > "$out/red-leg-$name.txt" 2>&1
+            rc=$?; echo "red leg $name, tests without the fix: exit $rc" | tee -a "$out/summary.txt"
+            [ "$rc" != 0 ] || status=1
+            grep -E '^test cli|left:|right:|test result|recorded end=|flood: |given back after' "$out/red-leg-$name.txt" | tee -a "$out/summary.txt"
+            git checkout -- src/cli/pty.rs
+          }
+          # Flood: the three ignore calls (in the handler that records an
+          # End, at taking it, and at catching the signals again).
           sed -i -e 's/^        let _ = ignore_messages_from_now_on();$/        \/\/ fix taken out for the red leg/' \
             -e 's/^    ignore_messages_for_the_end();$/    \/\/ fix taken out for the red leg/' src/cli/pty.rs
-          echo "red leg: $(grep -c 'fix taken out for the red leg' src/cli/pty.rs) calls taken out" | tee -a "$out/summary.txt"
-          cargo test --locked --lib -- a_flood_of_messages_cannot_hold_up_the_normal_end \
-            an_end_recorded_while_the_watcher_waits_for_the_reap_lock_ignores_the_messages > "$out/red-leg.txt" 2>&1
-          echo "red leg, flood unit tests without the fix: exit $?" | tee -a "$out/summary.txt"
-          grep -E '^test cli|left:|right:|test result|recorded end=|flood: ' "$out/red-leg.txt" | tee -a "$out/summary.txt"
-          git checkout -- src/cli/pty.rs
+          red_leg flood 3 a_flood_of_messages_cannot_hold_up_the_normal_end \
+            an_end_recorded_while_the_watcher_waits_for_the_reap_lock_ignores_the_messages
+          # Give-back: the stopping thread gives the messages back even when
+          # an End passed the gate first.
+          sed -i -e 's/^        if gate.is_err() {$/        if false { \/\/ gate taken out for the red leg/' src/cli/pty.rs
+          red_leg give-back 1 the_messages_are_not_given_back_once_an_end_is_recorded
+          exit $status
       - name: Core dumps logged by systemd
         if: always()
         run: |
