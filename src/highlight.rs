@@ -3799,13 +3799,17 @@ const fn followed(form: Form, reason: &'static str) -> TableEntry {
 /// later read on the bypass for the rest of the session, RIS after it
 /// included: a private mode, an ANSI mode, an escape, a CSI final, a
 /// private marker or an intermediate that is not here, every DCS, SOS, PM
-/// and APC string but one, every C1 form, a string holding a control, and a
-/// mode restored by XTRESTORE. Among them are VT52 mode (`CSI ? 2 l`, which
-/// hands the terminal's parser to VT52, where `ESC [` starts nothing),
-/// Tektronix mode (`CSI ? 38 h`), column mode (`CSI ? 3 h` and `l`), rows of
-/// double width or height (`ESC # 3`, `4` and `6`), window resizes, status
-/// lines, newline mode (`CSI 20 h`), soft reset (DECSTR), character sets
-/// other than ASCII as G0, and shift out. The references are to xterm's
+/// and APC string but one, every C1 control (its UTF-8 form `C2 80` to
+/// `C2 9F`, and a raw byte from 80 to 9F outside a UTF-8 locale), a string
+/// holding a control, and a mode restored by XTRESTORE. Among them are VT52
+/// mode (`CSI ? 2 l`, which hands the terminal's parser to VT52, where
+/// `ESC [` starts nothing), Tektronix mode (`CSI ? 38 h`), column mode
+/// (`CSI ? 3 h` and `l`), rows of double width or height (`ESC # 3`, `4` and
+/// `6`), window resizes, status lines, newline mode (`CSI 20 h`), soft reset
+/// (DECSTR), character sets other than ASCII as G0, and shift out. In a
+/// UTF-8 locale a raw byte from 80 to 9F outside a character is no control
+/// but text that is not valid UTF-8, which [`text_is_inert`] refuses, so it
+/// keeps later reads on the bypass too. The references are to xterm's
 /// source unless named.
 const CONTROL_TABLE: &[TableEntry] = &[
     // The text's own controls.
