@@ -29,8 +29,11 @@ printf '%s' "$prompt"
 while IFS= read -r line; do
   case "$line" in
     exit)
-      # With SAME_READ_CLOSE set, the close line and a prompt in one write.
-      if [ -n "$SAME_READ_CLOSE" ]; then printf 'Connection to sw1 closed.\n%s' "$prompt"
+      # With SAME_READ_CLOSE set, the close line and the laptop's prompt in
+      # one write, as one read may bring both.
+      if [ -n "$SAME_READ_CLOSE" ]; then
+        if [ "$SHELL_KIND" = zsh ]; then here='laptop% '; else here='laptop$ '; fi
+        printf 'Connection to sw1 closed.\n%s' "$here"
       else printf 'Connection to sw1 closed.\n'; fi
       exit 0 ;;
     pause) printf '%s\n' 'Device client suspended'; kill -STOP $$; printf '%s' "$prompt" ;;
