@@ -237,6 +237,27 @@ exact parent prompt and then exactly the bytes you type. Only colors change,
 except that with `--show-profile` and an unread stderr, the confirming read, and
 terminal output with it, waits until stderr drains.
 
+After a command you run at the local shell switches the colors, such as `cat` of
+a saved device log or a console wrapper script, the laptop's colors come back at
+the shell's next prompt once that command's own job is gone. PrismTTY checks,
+250 ms after the prompt or at your next key, that the shell owns the terminal
+again, that the command ran as a job of its own and every such job since the
+laptop's colors were last active has ended (not stopped or in the background),
+that every switch to undo was made while such a job owned the terminal, that the
+shell still runs the same program with the same arguments, and that nothing else
+is in the shell's process group; anything it cannot find out counts as no. The
+colors stay as before for commands that run no job of their own (job control
+off, builtins, sourced scripts), output that arrives with the next prompt in one
+read, `exec`, stopped or background jobs, sessions opened by typing `ssh`,
+`mosh`, `telnet`, `screen`, `cu`, `minicom` or `picocom`, prompts that change
+between commands, and, on Linux, an unreadable `/proc` entry or a `/proc`
+mounted with `hidepid`. PrismTTY cannot tell which program wrote a line: a
+program that leaves its job and keeps writing to the terminal is drawn in the
+laptop's colors once the prompt is back, even while it is still connected.
+`ssh`, `telnet`, `screen` and the serial clients stay in the job you start. No
+promise is made that a connected device always keeps its colors; only colors
+change.
+
 Interactive mode is designed to preserve shell line editing and typed command
 echo, including zsh prompts that use decorative Unicode prompt markers such as
 `╰─○`, `❯`, or `➜`. Output that stops on a byte that could begin a UTF-8
