@@ -17,14 +17,20 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 const WAIT_LIMIT: Duration = Duration::from_secs(15);
 const REPORT: &str = "prismtty: profiles selected: ";
 
-/// A fake ssh: a Junos banner, then a prompt (`match` gives the laptop's
-/// own prompt). `pause` stops the client itself.
+/// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set), then a
+/// prompt (`match` gives the laptop's own prompt). `pause` stops the client
+/// itself.
 const FAKE_SSH: &str = r#"#!/bin/sh
 case "$1" in
   match) if [ "$SHELL_KIND" = zsh ]; then prompt='laptop% '; else prompt='laptop$ '; fi ;;
   *) prompt='lab@sw1> ' ;;
 esac
-printf '%s\n' '--- JUNOS 22.4R3 Kernel 64-bit'
+echo $$ > "$CLIENT_PID_FILE"
+if [ -n "$FAKE_SSH_CISCO" ]; then
+  printf '%s\n' 'Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE11'
+else
+  printf '%s\n' '--- JUNOS 22.4R3 Kernel 64-bit'
+fi
 printf '%s' "$prompt"
 while IFS= read -r line; do
   case "$line" in
@@ -43,6 +49,27 @@ while IFS= read -r line; do
   esac
 done
 "#;
+
+/// Design review 88's client: a Cisco banner and the laptop's prompt.
+const CISCOHOST: &str = r#"#!/bin/sh
+if [ "$SHELL_KIND" = zsh ]; then prompt='laptop% '; else prompt='laptop$ '; fi
+echo $$ > "$CLIENT_PID_FILE"
+printf '%s\n' 'Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE11'
+printf '%s' "$prompt"
+while IFS= read -r line; do
+  case "$line" in
+    exit) printf 'Connection to ciscohost closed.\n'; exit 0 ;;
+    *) printf '%s\n' 'Hostname: sw1'; printf '%s' "$prompt" ;;
+  esac
+done
+"#;
+
+/// A job that prints nothing and ends once the test opens its gate.
+const GATEJOB: &str =
+    "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\nIFS= read -r _ < \"$JOB_GATE_FILE\"\n";
+
+/// A job that ends at once.
+const QUICKJOB: &str = "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\n";
 
 /// Design review 85's client: it leaves its job (fork and setsid, or a
 /// double fork that execs), keeps the terminal, prints the laptop's prompt
@@ -126,7 +153,13 @@ impl Session {
         let dir = tempfile::tempdir().expect("scratch");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
-        for (name, body) in [("ssh", FAKE_SSH), ("detached-client", DETACHED_CLIENT)] {
+        for (name, body) in [
+            ("ssh", FAKE_SSH),
+            ("ciscohost", CISCOHOST),
+            ("gatejob", GATEJOB),
+            ("quickjob", QUICKJOB),
+            ("detached-client", DETACHED_CLIENT),
+        ] {
             let path = bin.join(name);
             std::fs::write(&path, body).expect("fake writes");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -162,7 +195,10 @@ impl Session {
         builder.env("DETACHED_COMMAND_FILE", dir.path().join("detached.fifo"));
         builder.env("DETACHED_PID_FILE", dir.path().join("detached.pid"));
         builder.env("DETACHED_MODE", detached_mode);
-        builder.env("CLOSE_GATE_FILE", close_gate(dir.path()));
+        builder.env("CLOSE_GATE_FILE", fifo(dir.path(), "close.gate"));
+        builder.env("JOB_GATE_FILE", fifo(dir.path(), "job.gate"));
+        builder.env("JOB_PID_FILE", dir.path().join("job.pid"));
+        builder.env("CLIENT_PID_FILE", dir.path().join("client.pid"));
         for (name, value) in env {
             builder.env(name, value);
         }
@@ -227,6 +263,24 @@ impl Session {
         String::from_utf8_lossy(&self.output.lock().expect("output")).into_owned()
     }
 
+    /// The output without escape sequences, as the lines read.
+    fn plain_text(&self) -> String {
+        let text = self.text();
+        let mut plain = String::with_capacity(text.len());
+        let mut chars = text.chars().peekable();
+        while let Some(ch) = chars.next() {
+            if ch != '\u{1b}' {
+                plain.push(ch);
+            } else if chars.next_if_eq(&'[').is_some() {
+                // A control sequence ends at its final byte.
+                while chars.next().is_some_and(|ch| !('@'..='~').contains(&ch)) {}
+            } else {
+                chars.next();
+            }
+        }
+        plain
+    }
+
     /// Waits until `needle` has appeared `count` times in the output.
     fn wait_for(&self, needle: &str, count: usize) {
         let deadline = Instant::now() + WAIT_LIMIT;
@@ -265,7 +319,7 @@ impl Session {
 
     /// The profile reported last before `marker` first appears.
     fn profile_before(&self, marker: &str) -> String {
-        let text = self.text();
+        let text = self.plain_text();
         let end = text.find(marker).expect("marker in output");
         report_list(&text[..end])
             .pop()
@@ -276,11 +330,11 @@ impl Session {
         self.text().matches(self.prompt()).count()
     }
 
-    /// Lets the fake client's `exit` go on: with `CLOSE_GATE` set it waits
-    /// at the FIFO `close.gate` until this opens it, so what the test typed
-    /// before is typed before the close.
-    fn open_close_gate(&self) {
-        let gate = self.dir.path().join("close.gate");
+    /// Lets a fake go on that waits at the FIFO `name`: the client's
+    /// `exit` with `CLOSE_GATE` set (`close.gate`), so what the test typed
+    /// before is typed before the close, or `gatejob` (`job.gate`).
+    fn open_gate(&self, name: &str) {
+        let gate = self.dir.path().join(name);
         let deadline = Instant::now() + WAIT_LIMIT;
         let mut opened = loop {
             match std::fs::OpenOptions::new()
@@ -292,7 +346,7 @@ impl Session {
                 Err(error) => {
                     assert!(
                         Instant::now() < deadline,
-                        "{}: the client never waited at the gate: {error}",
+                        "{}: nothing waited at {name}: {error}",
                         self.name()
                     );
                     thread::sleep(Duration::from_millis(20));
@@ -301,11 +355,109 @@ impl Session {
         };
         opened.write_all(b"go\n").expect("open the gate");
     }
+
+    /// The pid a fake wrote to `file` once it has started.
+    fn wait_pid(&self, file: &str) -> libc::pid_t {
+        let path = self.dir.path().join(file);
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            if let Some(pid) = std::fs::read_to_string(&path)
+                .ok()
+                .and_then(|pid| pid.trim().parse::<libc::pid_t>().ok())
+            {
+                return pid;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for {file}: {:?}",
+                self.name(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until `ps` shows the process that wrote `file` in a state
+    /// `ready` accepts.
+    fn wait_stat(&self, file: &str, what: &str, ready: impl Fn(&str) -> bool) {
+        let pid = self.wait_pid(file);
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            let stat = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+                .expect("ps");
+            let stat = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+            if ready(&stat) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for pid {pid} {what} ({stat:?}): {:?}",
+                self.name(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Stopped in the background on terminal input.
+    fn wait_stopped(&self, file: &str) {
+        self.wait_stat(file, "to stop", |stat| stat.starts_with('T'));
+    }
+
+    /// In the foreground of the shell's terminal and running: keys typed
+    /// now are its keys.
+    fn wait_foreground(&self, file: &str) {
+        self.wait_stat(file, "in the foreground", |stat| {
+            stat.contains('+') && !stat.starts_with('T')
+        });
+    }
+
+    /// Types `line` and Enter, then waits for the shell's prompt after the
+    /// line `marker` that the command prints.
+    fn run_until(&mut self, line: &str, marker: &str) {
+        self.type_keys(line.as_bytes());
+        self.type_keys(b"\r");
+        let needle = format!("\n{marker}\r\n");
+        let deadline = Instant::now() + WAIT_LIMIT;
+        loop {
+            let text = self.plain_text();
+            if text
+                .find(&needle)
+                .is_some_and(|at| text[at..].contains(self.prompt()))
+            {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for {marker:?} and the prompt: {text:?}",
+                self.name()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until the job that wrote `job.pid` is gone and reaped.
+    fn wait_job_gone(&self) {
+        let pid = self.wait_pid("job.pid");
+        let deadline = Instant::now() + WAIT_LIMIT;
+        // SAFETY: signal 0 delivers nothing; the pid is this test's job.
+        while unsafe { libc::kill(pid, 0) } == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for the job to end: {:?}",
+                self.name(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }
 
-/// Makes the FIFO a fake client's close waits at when `CLOSE_GATE` is set.
-fn close_gate(dir: &Path) -> PathBuf {
-    let gate = dir.join("close.gate");
+/// Makes the FIFO `name` in `dir` for a fake to wait at.
+fn fifo(dir: &Path, name: &str) -> PathBuf {
+    let gate = dir.join(name);
     let path = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).expect("path");
     // SAFETY: `path` is a valid NUL-terminated path in the test's scratch.
     assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
@@ -538,9 +690,9 @@ fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
                 // Shown by the terminal as typed while the client reads.
                 session.type_keys(b"echo NEXT$((40+2))\r");
                 session.wait_for("NEXT$((40+2))", 1);
-                session.open_close_gate();
+                session.open_gate("close.gate");
             } else {
-                session.open_close_gate();
+                session.open_gate("close.gate");
                 // The client's copy of the prompt and the shell's own.
                 session.wait_for(session.prompt(), prompts + 3);
                 session.type_keys(b"echo NEXT$((40+2))\r");
@@ -559,5 +711,175 @@ fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
                 .expect("juniper")..];
             assert_eq!(after, ["generic, juniper", "generic"], "{name}");
         }
+    }
+}
+
+/// Design review 88: an ordinary client put in the background behind a
+/// local command, then brought forward with `fg`. Its banner is the log's
+/// own profile, so it switches nothing, and its prompt is the laptop's.
+#[test]
+fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
+    for (form, bash, zsh) in [
+        (
+            "ssh",
+            "cat long.log; ssh match &",
+            "cat long.log; { ssh match &; }",
+        ),
+        (
+            "function",
+            "go() { cat long.log; ssh match & }",
+            "go() { cat long.log; ssh match &; }",
+        ),
+        (
+            "ciscohost",
+            "cat long.log; ciscohost &",
+            "cat long.log; { ciscohost &; }",
+        ),
+    ] {
+        for (kind, shell) in shells() {
+            let mut session =
+                Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
+            let name = format!("{} {form}", session.name());
+            let line = if kind == Kind::Zsh { zsh } else { bash };
+            let mut prompts = session.prompts();
+            if form == "function" {
+                session.run(line, prompts + 1);
+                prompts += 1;
+                session.type_keys(b"go\r");
+            } else {
+                session.type_keys(format!("{line}\r").as_bytes());
+            }
+            // The client's banner and its copy of the prompt, the shell's
+            // own prompt, and the client stopped on terminal input.
+            session.wait_for("Cisco IOS Software, C2960", 1);
+            session.wait_for(session.prompt(), prompts + 2);
+            session.wait_stopped("client.pid");
+            session.type_keys(b"fg\r");
+            session.wait_foreground("client.pid");
+            session.type_keys(b"show version\r");
+            session.wait_for("Hostname: sw1", 1);
+            assert_eq!(
+                session.profile_before("Hostname: sw1"),
+                "generic, cisco",
+                "{name}: the client's answer after fg: {:?}",
+                session.reports()
+            );
+            let prompts = session.prompts();
+            session.type_keys(b"exit\r");
+            session.wait_for("closed.", 1);
+            session.wait_for(session.prompt(), prompts + 1);
+            session.type_keys(b"echo NEXT$((40+2))\r");
+            session.wait_for("NEXT42", 1);
+            assert_eq!(
+                session.profile_before("NEXT42"),
+                "generic",
+                "{name}: once the client is gone: {:?}",
+                session.reports()
+            );
+        }
+    }
+}
+
+/// Design review 88: a job left in the background, stopped, disowned or
+/// under nohup keeps the colors as 1.4.1 leaves them while it exists, and
+/// the next command after it is gone ends them.
+#[test]
+fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
+    for form in ["silent", "disown", "nohup", "stopped"] {
+        for (kind, shell) in shells() {
+            let mut session = Session::start(kind, &shell, "single");
+            let name = format!("{} {form}", session.name());
+            let prompts = session.prompts();
+            match form {
+                "silent" | "disown" => session.type_keys(b"cat long.log; gatejob &\r"),
+                "nohup" => session.type_keys(b"cat long.log; nohup gatejob >/dev/null 2>&1 &\r"),
+                _ => session.type_keys(b"cat long.log; gatejob\r"),
+            }
+            session.wait_pid("job.pid");
+            if form == "stopped" {
+                session.type_keys(b"\x1a");
+            }
+            session.wait_for(session.prompt(), prompts + 1);
+            if form == "disown" {
+                session.run_until("disown; echo DISOWNED", "DISOWNED");
+            }
+            session.run_until("/bin/echo ONE", "ONE");
+            assert_eq!(
+                session.profile_before("\nONE"),
+                "generic, cisco",
+                "{name}: while the job exists: {:?}",
+                session.reports()
+            );
+            if form == "stopped" {
+                session.type_keys(b"kill -9 %1\r");
+            } else {
+                session.open_gate("job.gate");
+            }
+            session.wait_job_gone();
+            session.run_until("/bin/echo TWO", "TWO");
+            session.type_keys(b"echo NEXT$((40+2))\r");
+            session.wait_for("NEXT42", 1);
+            assert_eq!(
+                session.profile_before("NEXT42"),
+                "generic",
+                "{name}: once the job is gone: {:?}",
+                session.reports()
+            );
+        }
+    }
+}
+
+/// Design review 88: a background job that ended before the prompt does not
+/// keep the colors.
+#[test]
+fn a_background_job_that_has_ended_does_not_keep_the_colors() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start(kind, &shell, "single");
+        session.run_until("quickjob & cat long.log; echo LOGGED", "LOGGED");
+        session.wait_job_gone();
+        session.run_until("/bin/echo ONE", "ONE");
+        session.type_keys(b"echo NEXT$((40+2))\r");
+        session.wait_for("NEXT42", 1);
+        assert_eq!(
+            session.profile_before("NEXT42"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+    }
+}
+
+/// Design review 88: after the laptop's colors came back, a client put in
+/// the background and brought forward is detected like any command.
+#[test]
+fn a_client_put_in_the_background_after_the_restore_gets_its_colors() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
+        session.run_until("cat long.log; echo LOGGED", "LOGGED");
+        session.type_keys(b"echo BACK$((40+2))\r");
+        session.wait_for("BACK42", 1);
+        assert_eq!(
+            session.profile_before("BACK42"),
+            "generic",
+            "{}",
+            session.name()
+        );
+        session.run_until("alias sw='ssh match'; echo ALIASED", "ALIASED");
+        session.type_keys(b"sw &\r");
+        session.wait_for("Cisco IOS Software, C2960", 1);
+        session.wait_stopped("client.pid");
+        session.type_keys(b"fg\r");
+        session.wait_foreground("client.pid");
+        session.type_keys(b"show version\r");
+        session.wait_for("Hostname: sw1", 1);
+        assert_eq!(
+            session.profile_before("Hostname: sw1"),
+            "generic, cisco",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.type_keys(b"exit\r");
     }
 }
