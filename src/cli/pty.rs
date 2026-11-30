@@ -1654,6 +1654,7 @@ fn run_session(
                     Arc::new(PtyProbe::new(master_fd, shell_pid))
                         as Arc<dyn crate::profile_runtime::TerminalProbe + Send + Sync>
                 }),
+            holdback: None,
         },
         reload_watcher,
         trace,

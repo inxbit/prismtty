@@ -79,6 +79,20 @@ pub(super) struct InputSource {
     /// The wrapped command's terminal, asked which job owns it and whether
     /// a job is gone, while a typed command is watched.
     pub(super) terminal: Option<Arc<dyn TerminalProbe + Send + Sync>>,
+    /// Answers whether the source stayed quiet for the holdback, in place
+    /// of polling `idle_fd`. `None` in the product; tests set it so the
+    /// holdback ends exactly where they say.
+    pub(super) holdback: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+}
+
+impl InputSource {
+    /// Whether no output arrived for `timeout`.
+    fn quiet_for(&self, timeout: Duration) -> bool {
+        match &self.holdback {
+            Some(quiet) => quiet(),
+            None => wait_idle(self.idle_fd, timeout),
+        }
+    }
 }
 
 /// The PTY master of the wrapped command and that command's pid.
@@ -501,7 +515,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             .is_some_and(ProfileRuntime::waiting_prompt_pending);
         if (echo_held || prompt_held)
             && !session.child_exit_seen()
-            && wait_idle(input.idle_fd, PROGRAM_OUTPUT_HOLDBACK)
+            && input.quiet_for(PROGRAM_OUTPUT_HOLDBACK)
         {
             if let Some(runtime) = profile_runtime.as_mut().filter(|_| prompt_held) {
                 if let Some(next_profile_names) = runtime.confirm_completion(terminal) {
@@ -1998,6 +2012,7 @@ mod tests {
             idle_fd: None,
             recent_input: None,
             terminal: None,
+            holdback: None,
         };
         let reads_made = Rc::new(Cell::new(0));
         let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
@@ -3159,6 +3174,7 @@ mod tests {
             idle_fd,
             recent_input: None,
             terminal: None,
+            holdback: None,
         };
         let trace = super::IoTrace::open(trace_path).expect("trace opens");
         let reader = ChunkedReader(chunks.iter().map(|chunk| chunk.to_vec()).collect());
@@ -5021,6 +5037,7 @@ mod tests {
             idle_fd: None,
             recent_input: Some(recent.clone()),
             terminal: None,
+            holdback: None,
         };
         // Real trace so we can assert the prompt-echo flush fired DURING the read
         // loop (a FLUSH marker), distinguishing it from finish() emitting the
@@ -5105,6 +5122,7 @@ mod tests {
             idle_fd: None,
             recent_input: Some(recent.clone()),
             terminal: None,
+            holdback: None,
         };
         let trace_file = tempfile::NamedTempFile::new().expect("trace temp file");
         let trace_path = trace_file.path().to_path_buf();
@@ -5188,6 +5206,7 @@ mod tests {
             idle_fd: None,
             recent_input: None,
             terminal: None,
+            holdback: None,
         };
         let prepared = super::prepare_session(&options, true).expect("session prepares");
         let trace = super::IoTrace::open(None).expect("no-op trace");
@@ -5325,6 +5344,7 @@ mod tests {
             idle_fd: Some(quiet.master.as_raw_fd()),
             recent_input: None,
             terminal: None,
+            holdback: None,
         };
         let trace_file = tempfile::NamedTempFile::new().expect("trace temp file");
         let trace = super::IoTrace::open(Some(trace_file.path())).expect("trace opens");
@@ -5419,6 +5439,7 @@ mod tests {
                 idle_fd: None,
                 recent_input: None,
                 terminal: None,
+                holdback: None,
             };
             // The built-in store, so a profiles.d detection hint on this host
             // cannot end detection early and change the count.
@@ -5451,10 +5472,9 @@ mod tests {
 /// terminal's jobs.
 #[cfg(test)]
 mod watch_stream_tests {
+    use std::collections::VecDeque;
     use std::io::Read;
-    use std::os::fd::AsRawFd;
     use std::sync::{Arc, Mutex, mpsc};
-    use std::time::Duration;
 
     use crate::profile_runtime::{Foreground, GroupState, TerminalProbe};
 
@@ -5490,25 +5510,77 @@ mod watch_stream_tests {
 
     #[derive(Clone)]
     enum Step {
-        /// Bytes the program writes to its terminal.
+        /// One read: the bytes the program wrote to its terminal.
         Out(&'static [u8]),
-        /// Keys the user types.
+        /// Keys the user types; the read loop takes them with the next read.
         Keys(&'static [u8]),
         /// Who owns the terminal from now on, and whether the job is gone.
         Owner(Foreground, bool),
-        Wait(u64),
+        /// The terminal stays quiet for the holdback: a holdback the read
+        /// loop waits out ends here. Any other step comes before it ends.
+        Quiet,
         /// Records how many times the terminal's owner was asked so far.
         Mark,
     }
 
-    /// The master side of the PTY; a hung-up slave ends the stream.
-    struct Master(std::fs::File);
+    /// The steps not yet taken, applied as the read loop reaches them: in
+    /// its reads and in its holdback waits, on its own thread.
+    struct Script {
+        steps: VecDeque<Step>,
+        probe: Arc<Probe>,
+        keys: mpsc::Sender<Vec<u8>>,
+        marks: Vec<usize>,
+    }
 
-    impl Read for Master {
+    impl Script {
+        /// Takes the steps up to the next read or quiet holdback.
+        fn advance(&mut self) {
+            while let Some(step) = self.steps.front().cloned() {
+                match step {
+                    Step::Out(_) | Step::Quiet => return,
+                    Step::Keys(bytes) => self.keys.send(bytes.to_vec()).expect("keys"),
+                    Step::Owner(foreground, gone) => {
+                        *self.probe.state.lock().expect("probe") = (foreground, gone);
+                    }
+                    Step::Mark => self
+                        .marks
+                        .push(self.probe.calls.load(std::sync::atomic::Ordering::Relaxed)),
+                }
+                self.steps.pop_front();
+            }
+        }
+
+        /// The holdback wait: quiet only where the script says so.
+        fn quiet(&mut self) -> bool {
+            self.advance();
+            let quiet = matches!(self.steps.front(), Some(Step::Quiet));
+            if quiet {
+                self.steps.pop_front();
+            }
+            quiet
+        }
+    }
+
+    /// Each read returns the next `Step::Out`; the end of the script ends
+    /// the stream. A quiet time the loop is not waiting on passes while it
+    /// reads.
+    struct ScriptReader(Arc<Mutex<Script>>);
+
+    impl Read for ScriptReader {
         fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-            match self.0.read(buf) {
-                Err(error) if error.raw_os_error() == Some(libc::EIO) => Ok(0),
-                other => other,
+            let mut script = self.0.lock().expect("script");
+            loop {
+                script.advance();
+                match script.steps.pop_front() {
+                    Some(Step::Out(bytes)) => {
+                        assert!(bytes.len() <= buf.len(), "one step is one read");
+                        buf[..bytes.len()].copy_from_slice(bytes);
+                        return Ok(bytes.len());
+                    }
+                    Some(Step::Quiet) => {}
+                    None => return Ok(0),
+                    Some(_) => unreachable!("advance takes every other step"),
+                }
             }
         }
     }
@@ -5525,18 +5597,19 @@ mod watch_stream_tests {
         (trace, calls)
     }
 
-    /// The same, with the count at each `Step::Mark`.
+    /// The same, with the count at each `Step::Mark`. Every read and every
+    /// holdback is one the steps name, so nothing depends on how fast a
+    /// thread runs.
     fn run_marked(steps: &[Step]) -> (Vec<(String, String)>, usize, Vec<usize>) {
-        let pty = nix::pty::openpty(None, None).expect("openpty");
-        let mut termios = nix::sys::termios::tcgetattr(&pty.slave).expect("termios");
-        nix::sys::termios::cfmakeraw(&mut termios);
-        nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &termios)
-            .expect("raw slave");
-        let master_fd = pty.master.as_raw_fd();
-        let reader = Master(std::fs::File::from(pty.master));
         let probe = Arc::new(Probe::default());
         *probe.state.lock().expect("probe") = (Foreground::Shell, true);
-        let (keys, keys_rx) = mpsc::sync_channel(64);
+        let (keys, keys_rx) = mpsc::channel();
+        let script = Arc::new(Mutex::new(Script {
+            steps: steps.iter().cloned().collect(),
+            probe: Arc::clone(&probe),
+            keys,
+            marks: Vec::new(),
+        }));
 
         let mut config = tempfile::NamedTempFile::new().expect("temp config");
         std::io::Write::write_all(&mut config, b"rules: []\n").expect("write temp config");
@@ -5553,50 +5626,28 @@ mod watch_stream_tests {
         .expect("session builds");
         let trace_file = tempfile::NamedTempFile::new().expect("trace");
         let trace = super::IoTrace::open(Some(trace_file.path())).expect("trace opens");
+        let holdback = Arc::clone(&script);
         let input = super::InputSource {
             interactive: true,
             pty_fd: None,
-            idle_fd: Some(master_fd),
+            idle_fd: None,
             recent_input: None,
             terminal: Some(Arc::clone(&probe) as Arc<dyn TerminalProbe + Send + Sync>),
+            holdback: Some(Arc::new(move || holdback.lock().expect("script").quiet())),
         };
-        let script_steps = steps.to_vec();
-        let slave = pty.slave;
-        let mut marks = Vec::new();
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                let mut slave = std::fs::File::from(slave);
-                for step in script_steps {
-                    match step {
-                        Step::Out(bytes) => {
-                            std::io::Write::write_all(&mut slave, bytes).expect("write");
-                            std::thread::sleep(Duration::from_millis(20));
-                        }
-                        Step::Keys(bytes) => keys.send(bytes.to_vec()).expect("keys"),
-                        Step::Owner(foreground, gone) => {
-                            *probe.state.lock().expect("probe") = (foreground, gone);
-                        }
-                        Step::Wait(ms) => std::thread::sleep(Duration::from_millis(ms)),
-                        Step::Mark => {
-                            marks.push(probe.calls.load(std::sync::atomic::Ordering::Relaxed));
-                        }
-                    }
-                }
-                std::thread::sleep(Duration::from_millis(400));
-            });
-            let mut output = Vec::new();
-            super::highlight_stream(
-                reader,
-                &mut output,
-                super::PreparedSession { session },
-                input,
-                None,
-                trace,
-                Some(keys_rx),
-            )
-            .expect("stream runs");
-        });
+        let mut output = Vec::new();
+        super::highlight_stream(
+            ScriptReader(Arc::clone(&script)),
+            &mut output,
+            super::PreparedSession { session },
+            input,
+            None,
+            trace,
+            Some(keys_rx),
+        )
+        .expect("stream runs");
 
+        let marks = std::mem::take(&mut script.lock().expect("script").marks);
         let calls = probe.calls.load(std::sync::atomic::Ordering::Relaxed);
         let trace = std::fs::read_to_string(trace_file.path())
             .expect("read trace")
@@ -5622,7 +5673,6 @@ mod watch_stream_tests {
     fn command_switching_to_cisco() -> Vec<Step> {
         vec![
             Step::Out(PROMPT),
-            Step::Wait(100),
             Step::Keys(b"cat long.log\r"),
             Step::Out(b"cat long.log\r\n"),
             Step::Owner(Foreground::Group(4242), false),
@@ -5654,7 +5704,7 @@ mod watch_stream_tests {
         steps.extend([
             Step::Owner(Foreground::Shell, true),
             Step::Out(b"\r\nlaptop% "),
-            Step::Wait(400),
+            Step::Quiet,
             Step::Keys(b"p"),
             Step::Out(b"p"),
         ]);
@@ -5681,7 +5731,6 @@ mod watch_stream_tests {
         steps.extend([
             Step::Owner(Foreground::Shell, true),
             Step::Out(b"\r\nlaptop% "),
-            Step::Wait(60),
             Step::Keys(b"p"),
             Step::Out(b"p"),
         ]);
@@ -5709,7 +5758,7 @@ mod watch_stream_tests {
             let mut steps = command_switching_to_cisco();
             steps.push(Step::Owner(Foreground::Shell, true));
             steps.extend(tail.iter().cloned());
-            steps.push(Step::Wait(400));
+            steps.push(Step::Quiet);
             let trace = run(&steps);
             assert_eq!(profiles(&trace), ["generic, cisco", "generic"], "{trace:?}");
         }
@@ -5724,12 +5773,11 @@ mod watch_stream_tests {
             steps.extend([
                 Step::Owner(owner, false),
                 Step::Out(b"\r\nlap"),
-                Step::Wait(100),
                 Step::Out(b"top% "),
-                Step::Wait(400),
+                Step::Quiet,
                 Step::Keys(b"show version\r"),
                 Step::Out(b"show version\r\nVersion 1\r\nlaptop% "),
-                Step::Wait(400),
+                Step::Quiet,
             ]);
             let trace = run(&steps);
             assert_eq!(profiles(&trace), ["generic, cisco"], "{owner:?}: {trace:?}");
@@ -5743,9 +5791,8 @@ mod watch_stream_tests {
         let mut steps = command_switching_to_cisco();
         steps.extend([
             Step::Out(b"\r\nlaptop% "),
-            Step::Wait(30),
             Step::Owner(Foreground::Shell, true),
-            Step::Wait(400),
+            Step::Quiet,
         ]);
         let trace = run(&steps);
         assert_eq!(profiles(&trace), ["generic, cisco"], "{trace:?}");
@@ -5759,16 +5806,13 @@ mod watch_stream_tests {
         // runs.
         let steps = [
             Step::Out(PROMPT),
-            Step::Wait(100),
             Step::Keys(b"ssh sw1\r"),
             Step::Out(b"ssh sw1\r\nCisco IOS Software\r\nsw1#"),
-            Step::Wait(100),
             Step::Keys(b"ssh sw2\r"),
             Step::Out(b"ssh sw2\r\n--- JUNOS 22.4R3 Kernel 64-bit\r\nlab@sw2> "),
-            Step::Wait(100),
             Step::Keys(b"exit\r"),
             Step::Out(b"exit\r\n[Connection to sw2 closed by foreign host]\r\nsw1#"),
-            Step::Wait(400),
+            Step::Quiet,
             Step::Keys(b"show clock\r"),
             Step::Out(b"show clock\r\n12:00\r\nsw1#"),
         ];
@@ -5787,7 +5831,7 @@ mod watch_stream_tests {
         steps.extend([
             Step::Owner(Foreground::Shell, true),
             Step::Out(b"\r\nlaptop% "),
-            Step::Wait(400),
+            Step::Quiet,
             Step::Mark,
             Step::Keys(b"e"),
             Step::Out(b"e"),
@@ -5795,7 +5839,6 @@ mod watch_stream_tests {
             Step::Out(b"c"),
             Step::Keys(b"h"),
             Step::Out(b"h"),
-            Step::Wait(100),
             Step::Mark,
         ]);
         let (trace, calls, marks) = run_marked(&steps);
@@ -5813,17 +5856,15 @@ mod watch_stream_tests {
         // change back once.
         let steps = [
             Step::Out(PROMPT),
-            Step::Wait(100),
             Step::Keys(b"sw\r"),
             Step::Out(b"sw\r\n"),
             Step::Owner(Foreground::Group(5151), false),
             Step::Out(b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlab@sw1> "),
-            Step::Wait(100),
             Step::Keys(b"exit\r"),
             Step::Out(b"exit\r\n"),
             Step::Owner(Foreground::Shell, true),
             Step::Out(b"Connection to sw1 closed.\r\nlaptop% "),
-            Step::Wait(400),
+            Step::Quiet,
             Step::Keys(b"e"),
             Step::Out(b"e"),
         ];
@@ -5844,10 +5885,10 @@ mod watch_stream_tests {
         steps.extend([
             Step::Owner(Foreground::Shell, true),
             Step::Out(b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlaptop% "),
-            Step::Wait(400),
+            Step::Quiet,
             Step::Keys(b"show version\r"),
             Step::Out(b"show version\r\nHostname: sw1\r\nlaptop% "),
-            Step::Wait(400),
+            Step::Quiet,
         ]);
         let trace = run(&steps);
         assert_eq!(
@@ -5859,34 +5900,48 @@ mod watch_stream_tests {
 
     #[test]
     fn the_probe_sees_an_exec_and_another_process_in_the_shell_s_group() {
+        use std::io::{BufRead, Write};
         use std::os::unix::process::CommandExt;
+        use std::process::Stdio;
 
-        // A shell that runs a child in its own group, then becomes the same
-        // shell binary with other arguments.
+        // A shell that starts a child in its own group and says so, then,
+        // told to go on, becomes the same shell binary with other arguments
+        // and says so. Each check waits for the shell's word, not for time.
         let mut shell = std::process::Command::new("/bin/sh")
-            .args(["-c", "sleep 0.4; exec /bin/sh -c 'sleep 1; true'"])
+            .args([
+                "-c",
+                "sleep 30 & echo started; read x; exec /bin/sh -c 'echo replaced; read y'",
+            ])
             .process_group(0)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
             .spawn()
             .expect("spawn sh");
         let pid = libc::pid_t::try_from(shell.id()).expect("pid");
+        let mut to_shell = shell.stdin.take().expect("stdin");
+        let mut from_shell = std::io::BufReader::new(shell.stdout.take().expect("stdout"));
+        let mut said = String::new();
+        from_shell.read_line(&mut said).expect("read");
+        assert_eq!(said, "started\n");
         let probe = super::PtyProbe::new(-1, pid);
-        std::thread::sleep(Duration::from_millis(150));
         probe.note_output();
         assert!(probe.program_unchanged());
         assert!(
             !probe.shell_group_alone(),
             "sleep runs in the shell's group"
         );
-        std::thread::sleep(Duration::from_millis(600));
+        writeln!(to_shell, "go").expect("go");
+        said.clear();
+        from_shell.read_line(&mut said).expect("read");
+        assert_eq!(said, "replaced\n");
         assert!(!probe.program_unchanged(), "the same pid was exec'd");
 
         let mut alone = std::process::Command::new("/bin/sleep")
-            .arg("1")
+            .arg("30")
             .process_group(0)
             .spawn()
             .expect("spawn sleep");
         let alone_pid = libc::pid_t::try_from(alone.id()).expect("pid");
-        std::thread::sleep(Duration::from_millis(100));
         assert!(super::PtyProbe::new(-1, alone_pid).shell_group_alone());
 
         for (child, group) in [(&mut shell, pid), (&mut alone, alone_pid)] {
