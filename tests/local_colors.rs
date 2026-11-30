@@ -438,6 +438,34 @@ impl Session {
         }
     }
 
+    /// Runs a command seen as a job of its own: it prints `word`, then
+    /// waits for a key, so that line is read while its job owns the
+    /// terminal. Returns once the shell's prompt is back.
+    fn run_seen(&mut self, word: &str) {
+        let prompts = self.prompts();
+        self.type_keys(format!("sh -c 'echo {word}; read x'\r").as_bytes());
+        let needle = format!("\n{word}\r\n");
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while !self.plain_text().contains(&needle) {
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for {word:?}: {:?}",
+                self.name(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+        self.type_keys(b"\r");
+        self.wait_for(self.prompt(), prompts + 1);
+    }
+
+    /// Ends the job that wrote `job.pid`: it is this test's own process.
+    fn kill_job(&self) {
+        let pid = self.wait_pid("job.pid");
+        // SAFETY: kill only signals; the pid was written by this test's job.
+        unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
     /// Waits until the job that wrote `job.pid` is gone and reaped.
     fn wait_job_gone(&self) {
         let pid = self.wait_pid("job.pid");
@@ -803,20 +831,24 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
             if form == "disown" {
                 session.run_until("disown; echo DISOWNED", "DISOWNED");
             }
-            session.run_until("/bin/echo ONE", "ONE");
+            // A command seen with a job of its own ends while the job is
+            // still there: only the job keeps the colors.
+            session.run_seen("ONE");
+            session.type_keys(b"echo STILL$((40+2))\r");
+            session.wait_for("STILL42", 1);
             assert_eq!(
-                session.profile_before("\nONE"),
+                session.profile_before("STILL42"),
                 "generic, cisco",
                 "{name}: while the job exists: {:?}",
                 session.reports()
             );
             if form == "stopped" {
-                session.type_keys(b"kill -9 %1\r");
+                session.kill_job();
             } else {
                 session.open_gate("job.gate");
             }
             session.wait_job_gone();
-            session.run_until("/bin/echo TWO", "TWO");
+            session.run_seen("TWO");
             session.type_keys(b"echo NEXT$((40+2))\r");
             session.wait_for("NEXT42", 1);
             assert_eq!(
@@ -837,7 +869,7 @@ fn a_background_job_that_has_ended_does_not_keep_the_colors() {
         let mut session = Session::start(kind, &shell, "single");
         session.run_until("quickjob & cat long.log; echo LOGGED", "LOGGED");
         session.wait_job_gone();
-        session.run_until("/bin/echo ONE", "ONE");
+        session.run_seen("ONE");
         session.type_keys(b"echo NEXT$((40+2))\r");
         session.wait_for("NEXT42", 1);
         assert_eq!(
