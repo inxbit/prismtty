@@ -747,9 +747,11 @@ fn noninteractive_termination_reaps_a_signal_immune_child_group() {
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn noninteractive ptty");
+        .stderr(Stdio::null());
+    // A wrapper that inherited SIGTERM ignored or blocked keeps it so, and
+    // the test's SIGTERM would then reach nothing.
+    start_with_signals(&mut command, Leader::Inherited, &at_default(&TEST_SIGNALS));
+    let ptty = command.spawn().expect("spawn noninteractive ptty");
     let mut ptty = ProcessGuard::new(ptty);
     let (wrapped_pid, descendant_pid) = wait_for_pid_pair(&marker_path, Duration::from_secs(10));
     wrapped_guard.set(wrapped_pid);
