@@ -1454,14 +1454,15 @@ fn end_abruptly(outcome: &EndOutcome, sigint_left_default: bool) -> ! {
 }
 
 /// Once an End is recorded, SIGUSR1 and SIGUSR2 are no longer passed on, so
-/// from then on they are ignored rather than caught: the kernel drops them,
-/// and pending ones, at once. Caught, a flood of them that outran the
+/// they are set to ignored rather than caught, and the kernel then drops
+/// them, and pending ones. Caught, a flood of them that outran the
 /// handler kept the thread it landed on (the main thread, which finishes the
 /// session) running the handler, so the normal end never went on and the
 /// limit ended it with 128 plus the signal; and the watcher could not take
 /// the End while it waited for the reap lock that thread held. Ignored, they
 /// still cannot kill prismtty. The handler that records an End calls this
-/// first, so whichever thread then takes the End; it is async-signal-safe.
+/// right after the record, whichever thread then takes the End; it is
+/// async-signal-safe.
 /// Fails only when sigaction does; a signal whose sigaction failed keeps its
 /// earlier action, and the other one is still set to ignored.
 fn ignore_messages_from_now_on() -> io::Result<()> {
@@ -3044,8 +3045,9 @@ extern "C" fn restore_raw_mode_for_signal(signal: libc::c_int) {
         #[cfg(test)]
         pause_end_handler_for_test(EndHandlerPoint::AfterTheGate);
         PENDING_END.record(signal);
-        // In the handler itself, so that the messages stop at once whichever
-        // thread takes the End, and whatever that thread waits for first.
+        // In the handler itself, right after the record, so that the messages
+        // stop whichever thread takes the End, and whatever that thread waits
+        // for first.
         let _ = ignore_messages_from_now_on();
     }
     RAW_MODE_SIGNAL_PIPE.notify(signal as u8);
@@ -3247,11 +3249,11 @@ impl SessionSignalWatcher {
         }
         // See `PendingEnd` for the handoff. With an End recorded (taken or
         // not, published or not) the process is on its way out: its signals
-        // stay caught, and SIGUSR1 and SIGUSR2 ignored from the record on,
-        // with nothing left to act on them, so a second SIGTERM or a late
-        // SIGUSR1 cannot kill it by signal before it has removed its pid file
-        // and returned its status. With none, the signals are given back
-        // first, as in 1.4.1.
+        // stay caught, and SIGUSR1 and SIGUSR2 set to ignored by the handler
+        // that recorded it, with nothing left to act on them, so a second
+        // SIGTERM or a late SIGUSR1 cannot kill it by signal before it has
+        // removed its pid file and returned its status. With none, the
+        // signals are given back first, as in 1.4.1.
         let handlers = mem::take(&mut self.previous_signal_handlers);
         let mut given_back = false;
         if PENDING_END.get().is_none() {

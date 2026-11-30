@@ -6,16 +6,24 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
-- From the moment PrismTTY records a signal that ends it, such as SIGTERM,
-  it now ignores SIGUSR1 and SIGUSR2, a single one as much as a flood; none
-  sent after that is passed on. Before, it still ran its handler for each
-  one, and a flood faster than that handler (seen on Linux at about a million
-  signals a second) kept PrismTTY's main thread in it: a command that cleaned
-  up and exited by itself then gave 128 plus the signal after about four
-  seconds instead of its own exit code. Versions 1.5.0 to 1.5.3 have the
-  bug. Known limit: when the command ends without such a signal, SIGUSR1
-  and SIGUSR2 stay caught until PrismTTY exits, and a flood of them can
-  delay that end.
+- When PrismTTY records a signal that ends it, such as SIGTERM, the handler
+  that records it now begins setting SIGUSR1 and SIGUSR2 to ignored, and none
+  sent after the record is passed on. Before, PrismTTY still ran its handler
+  for each one, and a flood faster than that handler (seen on Linux at about
+  a million signals a second) kept PrismTTY's main thread in it: a command
+  that cleaned up and exited by itself then gave 128 plus the signal after
+  about four seconds instead of its own exit code. Versions 1.5.0 to 1.5.3
+  have the bug. Known limits: when the command ends without such a signal,
+  SIGUSR1 and SIGUSR2 stay caught only until PrismTTY gives its signals back,
+  when the caller's previous actions resume, and a flood of them can delay
+  the end until then; under a tracer such as strace, PrismTTY still receives
+  ignored signals, and a flood of them can still hold up its end.
+- A signal that ends PrismTTY, arriving while PrismTTY gave its signals back
+  at the end of a session, could put SIGUSR1 or SIGUSR2 back to its earlier
+  action after that signal was recorded; one sent before PrismTTY caught them
+  again then ended PrismTTY by that signal instead of with the command's
+  status. SIGUSR1 and SIGUSR2 are now given back last, and never once such a
+  signal is recorded. Versions 1.5.0 to 1.5.3 have the bug.
 
 ## 1.5.3 - 2026-11-30
 
