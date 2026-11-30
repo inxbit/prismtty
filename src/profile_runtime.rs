@@ -302,10 +302,11 @@ pub(crate) trait TerminalProbe {
     /// output, with the same arguments: an `exec` has not made it something
     /// else. Unknown is false.
     fn program_unchanged(&self) -> bool;
-    /// No other process is in the wrapped command's own process group: with
-    /// job control off, a program the shell started runs there and owns the
-    /// terminal as much as the shell does. Unknown is false.
-    fn shell_group_alone(&self) -> bool;
+    /// No process other than the wrapped command is in its session: no job
+    /// in the background or stopped, nothing in its own group (where a
+    /// program runs with job control off), and nothing a job started that
+    /// stayed in the session. Unknown is false.
+    fn shell_session_alone(&self) -> bool;
     /// Called with each read while dynamic profiling is on.
     fn note_output(&self) {}
 }
@@ -976,9 +977,11 @@ impl ProfileRuntime {
             self.end_command_watch();
             return None;
         }
-        if !probe.shell_group_alone() {
-            // A program in the shell's own group may have printed the prompt;
-            // the shell's next prompt after it ends is checked again.
+        if !probe.shell_session_alone() {
+            // A job of the shell's session may have printed the prompt or be
+            // brought forward later: one in the background or stopped, or a
+            // program in the shell's own group. The shell's next prompt after
+            // it is gone is checked again.
             return None;
         }
         self.shell_owns_terminal();
@@ -6601,7 +6604,7 @@ mod command_watch_tests {
         group: Cell<GroupState>,
         live: Cell<Option<i32>>,
         program_unchanged: Cell<bool>,
-        shell_group_alone: Cell<bool>,
+        shell_session_alone: Cell<bool>,
     }
 
     impl Probe {
@@ -6611,7 +6614,7 @@ mod command_watch_tests {
                 group: Cell::new(GroupState::Gone),
                 live: Cell::new(None),
                 program_unchanged: Cell::new(true),
-                shell_group_alone: Cell::new(true),
+                shell_session_alone: Cell::new(true),
             }
         }
     }
@@ -6633,8 +6636,8 @@ mod command_watch_tests {
             self.program_unchanged.get()
         }
 
-        fn shell_group_alone(&self) -> bool {
-            self.shell_group_alone.get()
+        fn shell_session_alone(&self) -> bool {
+            self.shell_session_alone.get()
         }
     }
 
@@ -7323,7 +7326,7 @@ mod command_watch_tests {
             None
         );
         let probe = Probe::new();
-        probe.shell_group_alone.set(false);
+        probe.shell_session_alone.set(false);
         assert_eq!(runtime.confirm_completion(&probe), None);
         read(
             &mut runtime,
@@ -7336,7 +7339,7 @@ mod command_watch_tests {
         assert_eq!(runtime.active_profiles(), names(CISCO));
         // The client ends. Lines typed to it looked like the shell's, so
         // the next command with a group of its own ends the colors.
-        probe.shell_group_alone.set(true);
+        probe.shell_session_alone.set(true);
         read(
             &mut runtime,
             &store,

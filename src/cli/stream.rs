@@ -214,26 +214,61 @@ fn program_args(_pid: libc::pid_t) -> Option<Vec<u8>> {
     None
 }
 
-/// Whether a process other than `group`'s leader is in that group.
+/// Whether a process other than `shell` is in `shell`'s session: a job in
+/// the background or stopped, a program in the shell's own group, or
+/// anything a job started that stayed in the session. `None` when the
+/// listing cannot be complete.
 #[cfg(target_os = "macos")]
-fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
-    let mut pids = [0 as libc::pid_t; 64];
-    let size = libc::c_int::try_from(std::mem::size_of_val(&pids)).ok()?;
-    // SAFETY: the buffer is writable for the size passed.
-    let listed = unsafe { libc::proc_listpgrppids(group, pids.as_mut_ptr().cast(), size) };
-    if listed < 0 || !pids.contains(&group) {
-        // A listing without the leader itself says nothing.
+fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
+    // SAFETY: getsid has no memory-safety preconditions.
+    let session = unsafe { libc::getsid(shell) };
+    if session <= 0 {
         return None;
     }
-    Some(pids.iter().any(|pid| *pid > 0 && *pid != group))
+    // SAFETY: a null buffer asks only for the number of processes.
+    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
+    let capacity = usize::try_from(count).ok()?.checked_add(64)?;
+    let mut pids = vec![0 as libc::pid_t; capacity];
+    let size = libc::c_int::try_from(capacity * std::mem::size_of::<libc::pid_t>()).ok()?;
+    // SAFETY: the buffer is writable for the size passed.
+    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
+    let listed = usize::try_from(listed).ok()?;
+    if listed == 0 || listed >= capacity {
+        // Nothing listed, or a full buffer that may have been cut short.
+        return None;
+    }
+    pids.truncate(listed);
+    if !pids.contains(&shell) {
+        // A listing without the shell itself says nothing.
+        return None;
+    }
+    for pid in pids.into_iter().filter(|pid| *pid > 0 && *pid != shell) {
+        // SAFETY: as above.
+        let sid = unsafe { libc::getsid(pid) };
+        if sid == session {
+            return Some(true);
+        }
+        // Gone since the listing, or a zombie, which can no longer write:
+        // not in the session. Any other failure is unknown.
+        if sid < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+            return None;
+        }
+    }
+    Some(false)
 }
 
 #[cfg(target_os = "linux")]
-fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
+fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
+    // SAFETY: getsid has no memory-safety preconditions.
+    let session = unsafe { libc::getsid(shell) };
+    if session <= 0 {
+        return None;
+    }
     let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
     if proc_mount_hides_processes(&mounts) {
         return None;
     }
+    let mut shell_listed = false;
     // Any error listing /proc is unknown, not alone.
     for entry in std::fs::read_dir("/proc").ok()? {
         let Some(pid) = entry
@@ -244,27 +279,30 @@ fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
         else {
             continue;
         };
-        if pid == group {
-            continue;
-        }
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-        if proc_entry_in_group(stat, group)? {
+        let in_session = proc_entry_in_session(stat, session)?;
+        if pid == shell {
+            shell_listed = in_session;
+        } else if in_session {
             return Some(true);
         }
     }
-    Some(false)
+    // A listing without the shell itself says nothing.
+    shell_listed.then_some(false)
 }
 
-/// One `/proc/<pid>/stat` read: whether that process is in `group`.
+/// One `/proc/<pid>/stat` read: whether that process is in `session`.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn proc_entry_in_group(stat: std::io::Result<String>, group: libc::pid_t) -> Option<bool> {
+fn proc_entry_in_session(stat: std::io::Result<String>, session: libc::pid_t) -> Option<bool> {
     match stat {
-        // pid (comm) state ppid pgrp ...
-        Ok(stat) => stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().nth(2))
-            .and_then(|field| field.parse::<libc::pid_t>().ok())
-            .map(|pgrp| pgrp == group),
+        // pid (comm) state ppid pgrp session ...
+        Ok(stat) => {
+            let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
+            let state = fields.next()?;
+            let sid = fields.nth(2)?.parse::<libc::pid_t>().ok()?;
+            // A zombie can no longer write: not in the session.
+            Some(!matches!(state, "Z" | "X") && sid == session)
+        }
         // Gone since the listing.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
         // Unreadable: the listing is not complete.
@@ -296,7 +334,7 @@ fn proc_mount_hides_processes(mounts: &str) -> bool {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn group_has_other_members(_group: libc::pid_t) -> Option<bool> {
+fn session_has_other_members(_shell: libc::pid_t) -> Option<bool> {
     None
 }
 
@@ -339,8 +377,8 @@ impl TerminalProbe for PtyProbe {
         }
     }
 
-    fn shell_group_alone(&self) -> bool {
-        group_has_other_members(self.shell_pid) == Some(false)
+    fn shell_session_alone(&self) -> bool {
+        session_has_other_members(self.shell_pid) == Some(false)
     }
 
     /// Records the wrapped pid's program once: its first output means it
@@ -367,7 +405,7 @@ impl TerminalProbe for NoTerminal {
         false
     }
 
-    fn shell_group_alone(&self) -> bool {
+    fn shell_session_alone(&self) -> bool {
         false
     }
 }
@@ -5503,7 +5541,7 @@ mod watch_stream_tests {
             true
         }
 
-        fn shell_group_alone(&self) -> bool {
+        fn shell_session_alone(&self) -> bool {
             true
         }
     }
@@ -5925,7 +5963,7 @@ mod watch_stream_tests {
         probe.note_output();
         assert!(probe.program_unchanged());
         assert!(
-            !probe.shell_group_alone(),
+            !probe.shell_session_alone(),
             "sleep runs in the shell's group"
         );
         writeln!(to_shell, "go").expect("go");
@@ -5939,7 +5977,7 @@ mod watch_stream_tests {
             .expect("spawn sleep");
         let alone_pid = libc::pid_t::try_from(alone.id()).expect("pid");
         started.0.push(alone_pid);
-        assert!(super::PtyProbe::new(-1, alone_pid).shell_group_alone());
+        assert!(super::PtyProbe::new(-1, alone_pid).shell_session_alone());
 
         drop(started);
         for child in [&mut shell, &mut alone] {
@@ -6015,18 +6053,21 @@ mod watch_stream_tests {
         started.0.push(grouped);
         let probe = super::PtyProbe::new(-1, pid);
         assert!(
-            !probe.shell_group_alone(),
+            !probe.shell_session_alone(),
             "a job in another group of the shell's session"
         );
         writeln!(to_shell, "go").expect("go");
         let left = child("left");
         started.0.push(left);
-        assert!(!probe.shell_group_alone(), "the grouped job is still there");
+        assert!(
+            !probe.shell_session_alone(),
+            "the grouped job is still there"
+        );
         // SAFETY: the group is one this test's shell started.
         unsafe { libc::kill(-grouped, libc::SIGKILL) };
         // Dead, and only the child that left the session is still running.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        while !probe.shell_group_alone() {
+        while !probe.shell_session_alone() {
             assert!(
                 std::time::Instant::now() < deadline,
                 "timed out waiting for the killed job to count as gone"
@@ -6041,22 +6082,27 @@ mod watch_stream_tests {
     /// "alone" without a complete listing.
     #[test]
     fn a_proc_entry_that_cannot_be_read_is_unknown() {
-        let in_group = "4242 (sh) S 4000 4242 4242 34816 4242 4194560".to_string();
-        let other = "4300 (sleep) S 4242 4300 4242 34816 4242 4194560".to_string();
-        assert_eq!(super::proc_entry_in_group(Ok(in_group), 4242), Some(true));
-        assert_eq!(super::proc_entry_in_group(Ok(other), 4242), Some(false));
-        // Gone since the listing: not in the group.
+        let shell = "4242 (sh) S 4000 4242 4242 34816 4242 4194560".to_string();
+        // A background job: a group of its own in the shell's session.
+        let job = "4300 (sleep) S 4242 4300 4242 34816 4242 4194560".to_string();
+        let left = "4400 (python3) S 1 4400 4400 0 -1 4194560".to_string();
+        let zombie = "4500 (sh) Z 4242 4500 4242 34816 4242 4194572".to_string();
+        assert_eq!(super::proc_entry_in_session(Ok(shell), 4242), Some(true));
+        assert_eq!(super::proc_entry_in_session(Ok(job), 4242), Some(true));
+        assert_eq!(super::proc_entry_in_session(Ok(left), 4242), Some(false));
+        assert_eq!(super::proc_entry_in_session(Ok(zombie), 4242), Some(false));
+        // Gone since the listing: not in the session.
         assert_eq!(
-            super::proc_entry_in_group(Err(std::io::ErrorKind::NotFound.into()), 4242),
+            super::proc_entry_in_session(Err(std::io::ErrorKind::NotFound.into()), 4242),
             Some(false)
         );
         // Unreadable, or not a stat line: unknown.
         assert_eq!(
-            super::proc_entry_in_group(Err(std::io::ErrorKind::PermissionDenied.into()), 4242),
+            super::proc_entry_in_session(Err(std::io::ErrorKind::PermissionDenied.into()), 4242),
             None
         );
         assert_eq!(
-            super::proc_entry_in_group(Ok("garbage".to_string()), 4242),
+            super::proc_entry_in_session(Ok("garbage".to_string()), 4242),
             None
         );
     }
