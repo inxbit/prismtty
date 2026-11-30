@@ -216,6 +216,10 @@ fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
 
 #[cfg(target_os = "linux")]
 fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
+    let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
+    if proc_mount_hides_processes(&mounts) {
+        return None;
+    }
     // Any error listing /proc is unknown, not alone.
     for entry in std::fs::read_dir("/proc").ok()? {
         let Some(pid) = entry
@@ -229,20 +233,33 @@ fn group_has_other_members(group: libc::pid_t) -> Option<bool> {
         if pid == group {
             continue;
         }
-        // A process that exited since the listing has no stat any more.
-        let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) else {
-            continue;
-        };
-        // pid (comm) state ppid pgrp ...
-        let pgrp = stat
-            .rsplit_once(')')
-            .and_then(|(_, rest)| rest.split_whitespace().nth(2))
-            .and_then(|field| field.parse::<libc::pid_t>().ok())?;
-        if pgrp == group {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
+        if proc_entry_in_group(stat, group)? {
             return Some(true);
         }
     }
     Some(false)
+}
+
+/// One `/proc/<pid>/stat` read: whether that process is in `group`.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_entry_in_group(stat: std::io::Result<String>, group: libc::pid_t) -> Option<bool> {
+    match stat {
+        // pid (comm) state ppid pgrp ...
+        Ok(stat) => stat
+            .rsplit_once(')')
+            .and_then(|(_, rest)| rest.split_whitespace().nth(2))
+            .and_then(|field| field.parse::<libc::pid_t>().ok())
+            .map(|pgrp| pgrp == group),
+        Err(_) => Some(false),
+    }
+}
+
+/// Whether `/proc` is mounted with `hidepid`, which hides other users'
+/// processes from the listing.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn proc_mount_hides_processes(_mounts: &str) -> bool {
+    false
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -5759,6 +5776,61 @@ mod watch_stream_tests {
             // SAFETY: the group is one this test started.
             unsafe { libc::kill(-group, libc::SIGKILL) };
             child.wait().expect("reap");
+        }
+    }
+
+    /// Design review 85: the Linux listing for rule 7 must not answer
+    /// "alone" without a complete listing.
+    #[test]
+    fn a_proc_entry_that_cannot_be_read_is_unknown() {
+        let in_group = "4242 (sh) S 4000 4242 4242 34816 4242 4194560".to_string();
+        let other = "4300 (sleep) S 4242 4300 4242 34816 4242 4194560".to_string();
+        assert_eq!(super::proc_entry_in_group(Ok(in_group), 4242), Some(true));
+        assert_eq!(super::proc_entry_in_group(Ok(other), 4242), Some(false));
+        // Gone since the listing: not in the group.
+        assert_eq!(
+            super::proc_entry_in_group(Err(std::io::ErrorKind::NotFound.into()), 4242),
+            Some(false)
+        );
+        // Unreadable, or not a stat line: unknown.
+        assert_eq!(
+            super::proc_entry_in_group(Err(std::io::ErrorKind::PermissionDenied.into()), 4242),
+            None
+        );
+        assert_eq!(
+            super::proc_entry_in_group(Ok("garbage".to_string()), 4242),
+            None
+        );
+    }
+
+    #[test]
+    fn a_proc_mounted_with_hidepid_hides_the_listing() {
+        for (mounts, hides) in [
+            (
+                "proc /proc proc rw,nosuid,nodev,noexec,relatime 0 0\n",
+                false,
+            ),
+            ("proc /proc proc rw,relatime,hidepid=0 0 0\n", false),
+            ("proc /proc proc rw,relatime,hidepid=off 0 0\n", false),
+            ("proc /proc proc rw,relatime,hidepid=2 0 0\n", true),
+            ("proc /proc proc rw,relatime,hidepid=invisible 0 0\n", true),
+            (
+                "proc /proc proc rw,relatime,hidepid=noaccess,gid=4 0 0\n",
+                true,
+            ),
+            // Another mount's options say nothing about /proc.
+            (
+                "proc /mnt/proc proc rw,hidepid=2 0 0\nproc /proc proc rw 0 0\n",
+                false,
+            ),
+            // No /proc mount listed: unknown, so it hides.
+            ("sysfs /sys sysfs rw 0 0\n", true),
+        ] {
+            assert_eq!(
+                super::proc_mount_hides_processes(mounts),
+                hides,
+                "{mounts:?}"
+            );
         }
     }
 }

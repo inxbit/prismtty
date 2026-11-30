@@ -7106,4 +7106,38 @@ mod command_watch_tests {
         read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
         assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
     }
+
+    #[test]
+    fn a_ctrl_d_ends_the_watched_line_too() {
+        // zsh with IGNORE_EOF answers Ctrl-D at its prompt with a note and
+        // a new prompt; the next command is typed at that new prompt.
+        let store = ProfileStore::builtin();
+        let mut runtime = at_prompt(&store);
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"\x04",
+            b"zsh: use 'exit' to exit.\r\nlaptop2% ",
+        );
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"cat long.log",
+            b"cat long.log",
+        );
+        read(&mut runtime, &store, Foreground::Shell, b"\r", b"\r\n");
+        let mut switched = None;
+        for _ in 0..4 {
+            switched = switched.or(read(&mut runtime, &store, Foreground::Group(JOB), b"", LOG));
+        }
+        assert_eq!(switched, Some(names(CISCO)));
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop2% ");
+        assert!(runtime.waiting_prompt_pending(), "typed at the new prompt");
+        assert_eq!(
+            runtime.confirm_completion(&Probe::new()),
+            Some(names(LOCAL))
+        );
+    }
 }
