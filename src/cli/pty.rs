@@ -361,9 +361,9 @@ fn hold_for_test(pause: &EndHandlerPause, at: u8) {
 /// which then gives them back, or the handler of an End, after which they
 /// are not given back. A handler that comes while they are being given back
 /// waits for that (two `sigaction` calls); it, and one that comes after,
-/// puts prismtty's handler back on them before it records its End. The
-/// thread that gives them back keeps the session signals blocked meanwhile,
-/// so that no handler waits on that thread.
+/// puts prismtty's handler back on those the session caught before it
+/// records its End. The thread that gives them back keeps the session
+/// signals blocked meanwhile, so that no handler waits on that thread.
 struct MessageGate {
     state: AtomicU8,
 }
@@ -3139,8 +3139,9 @@ extern "C" fn restore_raw_mode_for_signal(
             #[cfg(test)]
             pause_end_handler_for_test(EndHandlerPoint::BeforeTheGate);
             if MESSAGE_GATE.pass_before_an_end() {
-                // Given back just before this End: caught again first, so
-                // that from the record on neither has its earlier action.
+                // Given back just before this End: those the session caught
+                // are caught again first, so that from the record on none of
+                // them has its earlier action (unless that sigaction fails).
                 catch_the_messages_again();
             }
             #[cfg(test)]
