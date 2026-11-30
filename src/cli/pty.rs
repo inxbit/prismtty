@@ -3767,15 +3767,31 @@ mod tests {
     // the signal number, so we reap with waitpid and map the raw status).
     #[test]
     fn exit_code_from_wait_maps_signal_deaths_to_128_plus_signal() {
-        use std::os::unix::process::ExitStatusExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
 
         let raw_status = |script: &str| {
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg(script)
-                .status()
-                .expect("run sh")
-                .into_raw()
+            let mut command = std::process::Command::new("sh");
+            command.arg("-c").arg(script);
+            // SAFETY: the closure runs in the forked child before exec and only calls
+            // async-signal-safe functions on a stack-local signal set. A signal the test runner
+            // inherited as ignored or blocked must not keep sh alive.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut set = std::mem::zeroed::<libc::sigset_t>();
+                    libc::sigemptyset(&mut set);
+                    #[cfg(target_os = "linux")]
+                    let signals = [libc::SIGTERM, 64];
+                    #[cfg(not(target_os = "linux"))]
+                    let signals = [libc::SIGTERM];
+                    for signal in signals {
+                        libc::sigaddset(&mut set, signal);
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
+                    libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                    Ok(())
+                });
+            }
+            command.status().expect("run sh").into_raw()
         };
         assert_eq!(super::exit_code_from_wait(raw_status("exit 0")), 0);
         assert_eq!(super::exit_code_from_wait(raw_status("exit 42")), 42);
