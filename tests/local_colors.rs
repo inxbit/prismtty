@@ -289,7 +289,7 @@ impl Session {
         while self.text().matches(needle).count() < count {
             assert!(
                 Instant::now() < deadline,
-                "{}: waiting for {needle:?} x{count}; output: {:?}",
+                "{}: timed out after {WAIT_LIMIT:?} waiting for {needle:?} x{count}; output: {:?}",
                 self.name(),
                 self.text()
             );
@@ -297,13 +297,11 @@ impl Session {
         }
     }
 
-    /// Types `keys` a byte at a time, as a person does.
+    /// Types `keys`. They arrive together or apart as the terminal reads
+    /// them; no step depends on that.
     fn type_keys(&mut self, keys: &[u8]) {
-        for byte in keys {
-            self.writer.write_all(&[*byte]).expect("type");
-            self.writer.flush().expect("flush");
-            thread::sleep(Duration::from_millis(20));
-        }
+        self.writer.write_all(keys).expect("type");
+        self.writer.flush().expect("flush");
     }
 
     /// Types `line` and Enter, then waits for the shell's prompt to be

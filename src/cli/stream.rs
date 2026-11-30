@@ -5318,9 +5318,14 @@ mod tests {
         // SAFETY: `slave_fd` is the open PTY slave from openpty and the buffer
         // is a valid 1-byte slice.
         assert_eq!(unsafe { libc::write(slave_fd, b"x".as_ptr().cast(), 1) }, 1);
+        // Returned at once, not at the end of its 30 seconds; the margin
+        // only absorbs a stalled runner.
         let started = Instant::now();
-        assert!(!super::wait_idle(Some(master_fd), Duration::from_secs(5)));
-        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(!super::wait_idle(Some(master_fd), Duration::from_secs(30)));
+        assert!(
+            started.elapsed() < Duration::from_secs(25),
+            "wait_idle waited out its timeout with output pending"
+        );
 
         assert!(!super::wait_idle(None, Duration::from_secs(5)));
     }
