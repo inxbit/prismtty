@@ -28,7 +28,11 @@ printf '%s\n' '--- JUNOS 22.4R3 Kernel 64-bit'
 printf '%s' "$prompt"
 while IFS= read -r line; do
   case "$line" in
-    exit) printf 'Connection to sw1 closed.\n'; exit 0 ;;
+    exit)
+      # With SAME_READ_CLOSE set, the close line and a prompt in one write.
+      if [ -n "$SAME_READ_CLOSE" ]; then printf 'Connection to sw1 closed.\n%s' "$prompt"
+      else printf 'Connection to sw1 closed.\n'; fi
+      exit 0 ;;
     pause) printf '%s\n' 'Device client suspended'; kill -STOP $$; printf '%s' "$prompt" ;;
     *) printf '%s\n' 'Hostname: sw1'; printf '%s' "$prompt" ;;
   esac
@@ -115,6 +119,10 @@ impl Session {
     /// `ptty --show-profile` wrapping an interactive shell with no startup
     /// files, a scratch home, an empty config, and the fake devices.
     fn start(kind: Kind, shell: &Path, detached_mode: &str) -> Self {
+        Self::start_with(kind, shell, detached_mode, &[])
+    }
+
+    fn start_with(kind: Kind, shell: &Path, detached_mode: &str, env: &[(&str, &str)]) -> Self {
         let dir = tempfile::tempdir().expect("scratch");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
@@ -158,6 +166,9 @@ impl Session {
         builder.env("DETACHED_COMMAND_FILE", dir.path().join("detached.fifo"));
         builder.env("DETACHED_PID_FILE", dir.path().join("detached.pid"));
         builder.env("DETACHED_MODE", detached_mode);
+        for (name, value) in env {
+            builder.env(name, value);
+        }
         builder.args(["--show-profile", "--config"]);
         builder.arg(&config);
         builder.arg("--");
@@ -454,5 +465,45 @@ fn known_limit_a_client_that_detaches_from_its_job_is_colored_as_local_output() 
                 session.name()
             );
         }
+    }
+}
+
+#[test]
+fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
+    // The alias hides `ssh` from PrismTTY, so the watch sees the client's
+    // job; profile-leave's close messages see its close line. The close
+    // line and a prompt come in one write, and the next command is typed
+    // before the shell's prompt is back. The colors change back once.
+    for (kind, shell) in shells() {
+        let mut session = Session::start_with(kind, &shell, "single", &[("SAME_READ_CLOSE", "1")]);
+        let prompts = session.prompts();
+        session.run("alias sw='ssh sw1'", prompts + 1);
+        session.type_keys(b"sw\r");
+        session.wait_for("lab@sw1> ", 1);
+        session.type_keys(b"show version\r");
+        session.wait_for("Hostname: sw1", 1);
+        assert_eq!(
+            session.profile_before("Hostname: sw1"),
+            "generic, juniper",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        session.wait_for("lab@sw1> ", 2);
+        session.type_keys(b"exit\recho NEXT$((40+2))\r");
+        session.wait_for("NEXT42", 1);
+        assert_eq!(
+            session.profile_before("NEXT42"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        let reports = session.reports();
+        let after = &reports[reports
+            .iter()
+            .position(|report| report == "generic, juniper")
+            .expect("juniper")..];
+        assert_eq!(after, ["generic, juniper", "generic"], "{}", session.name());
     }
 }
