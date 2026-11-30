@@ -1,16 +1,41 @@
 version: 2
 
+# Each ecosystem opens one grouped pull request on its own day: with strict
+# required checks, merging one Dependabot PR leaves any other open one behind
+# main, and auto-merge does not update a branch. Major updates stay out of the
+# groups so one breaking bump does not hold back the rest. Minor and patch
+# updates merge without a person, so a new release waits a week before
+# Dependabot proposes it: time for a compromised release to be found and
+# yanked. Security updates are not delayed.
 updates:
   - package-ecosystem: cargo
     directory: "/"
     schedule:
       interval: weekly
-      day: monday
+      day: thursday
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
+    groups:
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
 
   - package-ecosystem: github-actions
     directory: "/"
     schedule:
       interval: weekly
       day: monday
+    cooldown:
+      default-days: 7
     open-pull-requests-limit: 5
+    groups:
+      github-actions:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
