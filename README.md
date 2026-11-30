@@ -314,11 +314,13 @@ recorded by that check, PrismTTY gives the signals back to their previous
 actions. Give-back and any reinstallation of PrismTTY's handlers each use one
 `sigaction` per signal, so a signal during either transition can take its
 previous action or reach PrismTTY's handler, except that SIGUSR1 and SIGUSR2
-are given back last and never once such a signal is recorded. A handler that
-entered earlier but records such a signal only after the final check has no
-taker; that signal does not change the session's otherwise determined result.
-After give-back completes without reinstallation, later signals take their
-previous actions.
+are given back last and never once such a signal is recorded. When such a signal
+is recorded just after they were given back, PrismTTY puts its handler back on
+them before it records the signal; one of them that is being delivered as that
+happens can still take its previous action. A handler that entered earlier but
+records such a signal only after the final check has no taker; that signal does
+not change the session's otherwise determined result. After give-back completes
+without reinstallation, later signals take their previous actions.
 
 SIGUSR1 and SIGUSR2 sent to PrismTTY are passed to the command it started,
 alone, while it runs, unless PrismTTY inherited them ignored or blocked, and do

@@ -22,8 +22,12 @@ All notable changes to PrismTTY are documented here.
   at the end of a session, could put SIGUSR1 or SIGUSR2 back to its earlier
   action after that signal was recorded; one sent before PrismTTY caught them
   again then ended PrismTTY by that signal instead of with the command's
-  status. SIGUSR1 and SIGUSR2 are now given back last, and never once such a
-  signal is recorded. Versions 1.5.0 to 1.5.3 have the bug.
+  status. SIGUSR1 and SIGUSR2 are now given back last and never once such a
+  signal is recorded, and when such a signal comes just after they were given
+  back, PrismTTY catches them again before it records it. Versions 1.5.0 to
+  1.5.3 have the bug. Known limit: a SIGUSR1 or SIGUSR2 that is being
+  delivered while PrismTTY gives them back, or catches them again, can still
+  take its previous action, as in 1.5.3.
 
 ## 1.5.3 - 2026-11-30
 
