@@ -5436,6 +5436,19 @@ mod tests {
         }
     }
 
+    /// Whether SIGUSR1 and SIGUSR2 are both set to ignored.
+    fn messages_ignored() -> bool {
+        [libc::SIGUSR1, libc::SIGUSR2].into_iter().all(|signal| {
+            // SAFETY: sigaction is a plain C struct that the query fills.
+            let mut current = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            // SAFETY: a null new action only queries; `current` is valid for the call.
+            unsafe {
+                libc::sigaction(signal, std::ptr::null(), &mut current);
+            }
+            current.sa_sigaction == libc::SIG_IGN
+        })
+    }
+
     /// The probes' flood: two threads, each blocking the messages itself,
     /// send SIGUSR1 or SIGUSR2 to the calling thread alone as fast as they
     /// can, until `stop` is set or three seconds have passed. Each run of
@@ -5596,6 +5609,86 @@ mod tests {
             "the normal end did not finish under the flood: {printed}"
         );
         assert!(printed.contains("normal end done"), "{printed}");
+    }
+
+    /// Starts the signal watcher and holds the reap lock on this thread, as
+    /// the main thread does while it reaps the command or cleans up after a
+    /// failure, while this thread is flooded (see `flood_this_thread`). The
+    /// watcher, passing a queued message on, waits for that lock. Another
+    /// thread then takes SIGTERM and prints, 300 ms later, whether the End
+    /// was recorded, whether the watcher could take it, and whether SIGUSR1
+    /// and SIGUSR2 were ignored by then. It then stops the flood and lets
+    /// this thread release the lock; with no command registered, the End
+    /// then ends the process with 128 plus SIGTERM.
+    #[test]
+    fn end_recorded_while_the_reap_lock_is_held_probe() {
+        if probe_state("end_recorded_while_the_reap_lock_is_held_probe").is_none() {
+            return;
+        }
+        probe_signals_at_default();
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
+        let release = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let reap_lock = super::forward_child_lock();
+        let sent = flood_this_thread(&stop);
+        {
+            let (sent, stop, release) =
+                (Arc::clone(&sent), Arc::clone(&stop), Arc::clone(&release));
+            std::thread::spawn(move || {
+                block_messages_here();
+                let until = Instant::now() + Duration::from_secs(3);
+                while sent.load(Ordering::Relaxed) < 10_000 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                // The watcher has bytes to pass on by now and waits for the lock.
+                std::thread::sleep(Duration::from_millis(100));
+                // SAFETY: raise has no memory-safety preconditions; SIGTERM is caught by the
+                // watcher's handler.
+                unsafe {
+                    libc::raise(libc::SIGTERM);
+                }
+                std::thread::sleep(Duration::from_millis(300));
+                println!(
+                    "recorded end={:?} taken={} ignored={}",
+                    super::PENDING_END.get(),
+                    super::PENDING_END.taken.load(Ordering::SeqCst),
+                    messages_ignored()
+                );
+                stop.store(true, Ordering::SeqCst);
+                release.store(true, Ordering::SeqCst);
+            });
+        }
+        let until = Instant::now() + Duration::from_secs(5);
+        while !release.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        drop(reap_lock);
+        std::thread::sleep(Duration::from_secs(6));
+        println!("the End did not end the process");
+    }
+
+    // An End recorded while the watcher waits for the reap lock, which the
+    // flooded thread holds, already stops the messages: the handler that
+    // records it sets SIGUSR1 and SIGUSR2 to ignored, so the flood lets go
+    // of that thread before the watcher can take the End.
+    #[test]
+    fn an_end_recorded_while_the_watcher_waits_for_the_reap_lock_ignores_the_messages() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "end_recorded_while_the_reap_lock_is_held_probe",
+            "held",
+            Duration::from_secs(20),
+        );
+        assert!(!timed_out, "the probe did not end within 20 s: {printed}");
+        assert!(
+            printed.contains("recorded end=Some(15) taken=false"),
+            "the watcher took the End while the lock was held, so this run says nothing: \
+             {status:?} {printed}"
+        );
+        assert!(
+            printed.contains("ignored=true"),
+            "the End was recorded and the messages were still caught: {status:?} {printed}"
+        );
     }
 
     /// Catches SIGTERM, SIGUSR1 and SIGUSR2 with prismtty's handler, as a
