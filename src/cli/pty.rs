@@ -234,6 +234,32 @@ static END_ENTRY_PAUSE: EndEntryPause = EndEntryPause {
     released: std::sync::atomic::AtomicBool::new(false),
 };
 
+/// Test hook: while set, every run of the handler for SIGUSR1 or SIGUSR2
+/// lasts about 200 microseconds, so that any flood of them outruns it, as a
+/// fast enough flood does on a 4-CPU Linux runner.
+#[cfg(test)]
+static SLOW_MESSAGE_HANDLER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Async-signal-safe: it reads an atomic and the monotonic clock.
+#[cfg(test)]
+fn slow_message_handler_for_test(signal: libc::c_int) {
+    fn now_ns() -> i128 {
+        // SAFETY: timespec is a plain C struct that clock_gettime fills; clock_gettime is
+        // async-signal-safe.
+        let mut now = unsafe { mem::zeroed::<libc::timespec>() };
+        // SAFETY: `now` is valid for writes for the call.
+        unsafe {
+            libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+        }
+        i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec)
+    }
+    if is_message_signal(signal) && SLOW_MESSAGE_HANDLER.load(Ordering::Relaxed) {
+        let start = now_ns();
+        while now_ns() - start < 200_000 {}
+    }
+}
+
 #[cfg(test)]
 fn pause_at_end_entry_for_test() {
     if END_ENTRY_PAUSE.armed.swap(false, Ordering::SeqCst) {
@@ -2846,6 +2872,8 @@ impl Drop for RawModeGuard {
 }
 
 extern "C" fn restore_raw_mode_for_signal(signal: libc::c_int) {
+    #[cfg(test)]
+    slow_message_handler_for_test(signal);
     if is_end_signal(signal) {
         PENDING_END.record(signal);
     }
@@ -5301,6 +5329,158 @@ mod tests {
             (None, Some(128 + libc::SIGTERM)),
             "{printed}"
         );
+    }
+
+    /// Starts the signal watcher with a command registered that exits 7 on
+    /// SIGTERM, floods this thread alone with SIGUSR1 and SIGUSR2 while each
+    /// run of their handler lasts about 200 microseconds, so the flood outruns
+    /// the handler whatever the machine, and once it runs at full rate has
+    /// another thread take SIGTERM. This thread then does what the main thread
+    /// does at a normal end: it waits for the watcher's outcome, works for a
+    /// while, and claims the exit with the command's 7. A thread the flood
+    /// still holds in the handler cannot, and the limit ends the process with
+    /// 128 plus SIGTERM at four seconds.
+    #[test]
+    fn end_under_flood_probe() {
+        use std::sync::atomic::AtomicU64;
+
+        if probe_state("end_under_flood_probe").is_none() {
+            return;
+        }
+        let messages = |set: &mut libc::sigset_t| {
+            // SAFETY: `set` is a valid, exclusively borrowed sigset_t.
+            unsafe {
+                libc::sigemptyset(set);
+                libc::sigaddset(set, libc::SIGUSR1);
+                libc::sigaddset(set, libc::SIGUSR2);
+            }
+        };
+        // The signals this probe relies on at their default and unblocked,
+        // whatever the runner left, before the watcher catches them.
+        // SAFETY: plain signal calls on a stack-local signal set; only this probe runs in this
+        // process.
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            messages(&mut set);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            for signal in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
+        let ready = tempfile::NamedTempFile::new().expect("ready marker");
+        let ready_path = ready.path().to_path_buf();
+        std::fs::remove_file(&ready_path).expect("remove the marker");
+        // Nothing goes to the command's terminal, which nobody reads: on macOS
+        // the exit of a session leader waits for its unread output (here the
+        // shell's report of its sleep killed by SIGTERM).
+        let script = format!(
+            "exec > /dev/null 2>&1; trap '' USR1 USR2; trap 'exit 7' TERM; echo > '{}'; \
+             while :; do sleep 0.05; done",
+            ready_path.display()
+        );
+        let (child, _pty) = spawn_command("sh", &["-c", &script]);
+        let pid = child.process_id().expect("command pid") as libc::pid_t;
+        super::set_forward_child_pid(pid);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(ready_path.exists(), "the command never set its traps");
+
+        super::SLOW_MESSAGE_HANDLER.store(true, Ordering::SeqCst);
+        // SAFETY: pthread_self has no preconditions.
+        let target = unsafe { libc::pthread_self() } as usize;
+        let sent = Arc::new(AtomicU64::new(0));
+        for kind in [libc::SIGUSR1, libc::SIGUSR2] {
+            let sent = Arc::clone(&sent);
+            std::thread::spawn(move || {
+                // SAFETY: a stack-local signal set; blocking the messages here keeps the
+                // flood on its target.
+                unsafe {
+                    let mut set = std::mem::zeroed::<libc::sigset_t>();
+                    messages(&mut set);
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                }
+                let until = Instant::now() + Duration::from_secs(10);
+                while Instant::now() < until {
+                    // SAFETY: `target` is the probe's thread, which lives until the process
+                    // exits.
+                    unsafe {
+                        libc::pthread_kill(target as libc::pthread_t, kind);
+                    }
+                    sent.fetch_add(1, Ordering::Relaxed);
+                }
+            });
+        }
+        {
+            let sent = Arc::clone(&sent);
+            std::thread::spawn(move || {
+                // SAFETY: as above; this thread takes SIGTERM, not the flood.
+                unsafe {
+                    let mut set = std::mem::zeroed::<libc::sigset_t>();
+                    messages(&mut set);
+                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                }
+                let until = Instant::now() + Duration::from_secs(5);
+                while sent.load(Ordering::Relaxed) < 100_000 && Instant::now() < until {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                println!(
+                    "flood at full rate: {} messages sent before SIGTERM",
+                    sent.load(Ordering::Relaxed)
+                );
+                // SAFETY: raise has no memory-safety preconditions; SIGTERM is caught by the
+                // watcher's handler.
+                unsafe {
+                    libc::raise(libc::SIGTERM);
+                }
+            });
+        }
+        let started = Instant::now();
+        let outcome = loop {
+            if let Some(outcome) = super::published_end_outcome() {
+                break outcome;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        if outcome.owner == super::EndOwner::NormalEnd
+            && super::claim_exit(super::EXIT_AFTER_NORMAL_END)
+        {
+            println!(
+                "normal end done {:?} after the flood began",
+                started.elapsed()
+            );
+            std::process::exit(7);
+        }
+        println!("outcome {outcome:?}");
+        super::wait_for_the_claimed_exit();
+    }
+
+    // An End cannot be held up by a flood of messages that outruns their
+    // handler on the thread that finishes the session: once the End is taken
+    // they are no longer handled, so the normal end goes on and the command's
+    // code is returned, not the limit's 128 plus the signal.
+    #[test]
+    fn a_flood_of_messages_cannot_hold_up_the_normal_end() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (status, printed) = run_ending_probe("end_under_flood_probe", "flood");
+        assert!(
+            printed.contains("flood at full rate"),
+            "the flood never ran at full rate: {status:?} {printed}"
+        );
+        assert_eq!(
+            (status.signal(), status.code()),
+            (None, Some(7)),
+            "the normal end did not finish under the flood: {printed}"
+        );
+        assert!(printed.contains("normal end done"), "{printed}");
     }
 
     // When the limit ends the process, the 1.4.0 SIGINT rule still holds: a
