@@ -6,6 +6,70 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
+- After a command you run at the local shell switches the colors, for example
+  `cat` of a saved device log, a script that prints one, or a console wrapper
+  you start by another name than the console client's, the laptop's colors now
+  come back at the shell's next prompt once that command's own job is gone.
+  PrismTTY used to keep the device's colors for the rest of the session. The
+  colors come back only when all of these hold at one check, made once the
+  terminal has been quiet for 250 ms after the prompt, or with the next key
+  you type:
+
+  - the shell owns the terminal (the terminal's foreground process group is
+    the shell's);
+  - the output that brought the prompt was read while the shell owned the
+    terminal, and its last line ends with the prompt the command was typed at;
+  - the command was seen running as a job of its own, a process group other
+    than the shell's;
+  - every such job seen since the laptop's colors were last active has ended,
+    none stopped or in the background;
+  - every color switch to undo was made while such a job owned the terminal;
+  - the shell's process runs the same executable, with the same arguments,
+    as at its first output (an `exec` of the same program with the same
+    arguments is not seen);
+  - no other process is in the shell's session: no job in the background or
+    stopped, also none disowned or under `nohup`, no program in the shell's
+    own process group, and nothing a job started that stayed in the session.
+
+  Anything PrismTTY cannot find out counts as no. It asks the terminal only
+  while a command you typed at the local shell is watched.
+
+  The colors stay as before for a command that runs no job of its own (with job
+  control off, a builtin, a function or sourced script that runs no other
+  program); a command whose whole output and the next prompt arrive in one
+  read; a switch made while the shell itself, or its own process group, owned
+  the terminal; a line you type that starts with `exec` and, once the shell's
+  process runs another executable or the same one with other arguments,
+  everything after it while PrismTTY runs (also a startup file that prints
+  something and then runs `exec zsh`); while the shell's session has any other
+  process, and then until one more command is seen running as a job of its own
+  and ends (a builtin such as `kill %1` is not one); output of a background
+  job; a session you open by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`,
+  `minicom` or `picocom`, which the close messages and the rules above for
+  leaving a device handle; a prompt that changes between the command and the
+  next prompt (a clock, a history number, a job count, an exit status, a
+  continuation prompt); more than 8 such jobs; and, on Linux, a `/proc` entry
+  that cannot be read or a `/proc` mounted with `hidepid`. Other systems than
+  macOS and Linux never restore.
+
+  So while the shell has any job in the background or stopped, the colors
+  stay as earlier releases leave them.
+
+  PrismTTY cannot tell which program wrote a line. A program that leaves the
+  shell's session (it forks and starts a new session) and goes on writing
+  device output to the terminal is drawn in the laptop's colors once the
+  shell's prompt is back, even while it is still connected; it can also still
+  read keys from the terminal. In normal foreground use `ssh`, `telnet`,
+  `screen` and the serial clients stay in the job you start and in the shell's
+  session; options such as `ssh -f` or `screen -dm` put them in the
+  background or detach them on purpose. No promise is made that a connected
+  device always keeps its colors. Only colors change, with the same
+  `--show-profile` exception as above.
+
+## 1.5.2 - 2026-11-30
+
+### Fixed
+
 - Leaving a device that you reached from another device can now return to the
   first device's colors, where PrismTTY used to keep the colors of the device
   you left. In short: after `exit`, `quit`, `logout` or Ctrl-D on the inner
@@ -98,66 +162,6 @@ All notable changes to PrismTTY are documented here.
   show which program printed it. Only colors change, with one exception: with
   `--show-profile` and a stderr that nobody reads, the read that confirms the
   switch waits until stderr drains, and terminal output waits with it.
-
-- After a command you run at the local shell switches the colors, for example
-  `cat` of a saved device log, a script that prints one, or a console wrapper
-  you start by another name than the console client's, the laptop's colors now
-  come back at the shell's next prompt once that command's own job is gone.
-  PrismTTY used to keep the device's colors for the rest of the session. The
-  colors come back only when all of these hold at one check, made once the
-  terminal has been quiet for 250 ms after the prompt, or with the next key
-  you type:
-
-  - the shell owns the terminal (the terminal's foreground process group is
-    the shell's);
-  - the output that brought the prompt was read while the shell owned the
-    terminal, and its last line ends with the prompt the command was typed at;
-  - the command was seen running as a job of its own, a process group other
-    than the shell's;
-  - every such job seen since the laptop's colors were last active has ended,
-    none stopped or in the background;
-  - every color switch to undo was made while such a job owned the terminal;
-  - the shell's process runs the same executable, with the same arguments,
-    as at its first output (an `exec` of the same program with the same
-    arguments is not seen);
-  - no other process is in the shell's session: no job in the background or
-    stopped, also none disowned or under `nohup`, no program in the shell's
-    own process group, and nothing a job started that stayed in the session.
-
-  Anything PrismTTY cannot find out counts as no. It asks the terminal only
-  while a command you typed at the local shell is watched.
-
-  The colors stay as before for a command that runs no job of its own (with job
-  control off, a builtin, a function or sourced script that runs no other
-  program); a command whose whole output and the next prompt arrive in one
-  read; a switch made while the shell itself, or its own process group, owned
-  the terminal; a line you type that starts with `exec` and, once the shell's
-  process runs another executable or the same one with other arguments,
-  everything after it while PrismTTY runs (also a startup file that prints
-  something and then runs `exec zsh`); while the shell's session has any other
-  process, and then until one more command is seen running as a job of its own
-  and ends (a builtin such as `kill %1` is not one); output of a background
-  job; a session you open by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`,
-  `minicom` or `picocom`, which the close messages and the rules above for
-  leaving a device handle; a prompt that changes between the command and the
-  next prompt (a clock, a history number, a job count, an exit status, a
-  continuation prompt); more than 8 such jobs; and, on Linux, a `/proc` entry
-  that cannot be read or a `/proc` mounted with `hidepid`. Other systems than
-  macOS and Linux never restore.
-
-  So while the shell has any job in the background or stopped, the colors
-  stay as earlier releases leave them.
-
-  PrismTTY cannot tell which program wrote a line. A program that leaves the
-  shell's session (it forks and starts a new session) and goes on writing
-  device output to the terminal is drawn in the laptop's colors once the
-  shell's prompt is back, even while it is still connected; it can also still
-  read keys from the terminal. In normal foreground use `ssh`, `telnet`,
-  `screen` and the serial clients stay in the job you start and in the shell's
-  session; options such as `ssh -f` or `screen -dm` put them in the
-  background or detach them on purpose. No promise is made that a connected
-  device always keeps its colors. Only colors change, with the same
-  `--show-profile` exception as above.
 
 ## 1.5.1 - 2026-11-27
 
