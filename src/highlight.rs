@@ -3776,9 +3776,10 @@ struct NativeSgrState {
     /// highlight is written from it, so a terminal that prints `C2 9B` gets
     /// no new live control from one. Only the prompt-echo offs and the
     /// choice to close a highlight before a line end read it: a style such
-    /// an SGR may have set is ended like any other, and on a terminal that
-    /// printed the SGR the off ends a style that is not there, which changes
-    /// nothing.
+    /// an SGR may have set is ended like any other. On a terminal that
+    /// printed the SGR, the off for a style only it opened ends a style that
+    /// is not there, which changes nothing; an off can also end a style an
+    /// ordinary SGR set, as the removed reset would have.
     encoded_csi: Option<Box<NativeSgrState>>,
 }
 
