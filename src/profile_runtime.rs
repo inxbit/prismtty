@@ -328,6 +328,8 @@ struct PendingCommand {
     /// The line it was typed at.
     prompt: Option<String>,
     groups: Vec<i32>,
+    /// More than `WATCHED_GROUP_LIMIT` groups were seen.
+    overflow: bool,
 }
 
 /// Commands typed at the local shell since the local baseline, while a
@@ -868,6 +870,7 @@ impl ProfileRuntime {
         self.pending_command = Some(PendingCommand {
             prompt: start.and_then(|start| start.prompt),
             groups: Vec::new(),
+            overflow: false,
         });
     }
 
@@ -910,6 +913,7 @@ impl ProfileRuntime {
         for group in pending.groups {
             watch.add_group(group);
         }
+        watch.overflow |= pending.overflow;
     }
 
     /// The read loop samples the foreground job only while a command is
@@ -928,8 +932,7 @@ impl ProfileRuntime {
             return;
         };
         if let Some(pending) = self.pending_command.as_mut() {
-            let mut overflow = false;
-            add_watched_group(&mut pending.groups, &mut overflow, group);
+            add_watched_group(&mut pending.groups, &mut pending.overflow, group);
         } else if let Some(watch) = self.command_watch.as_mut() {
             watch.add_group(group);
         }
