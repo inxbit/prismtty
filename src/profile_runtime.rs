@@ -5034,45 +5034,68 @@ mod leave_tests {
                 assert_eq!(runtime.stack_len(), plain.stack_len(), "{case}");
             }
         }
-        // In one read: sw2 is gone and sw3 is open on sw1, in sw1's colors.
-        // Leaving sw3 either way returns to sw1, and leaving sw1 to the
-        // laptop.
-        for bracket in [false, true] {
-            let mut runtime = cisco_then_juniper(&store);
-            exit_with(&mut runtime, &store, &genuine_reply(), &[]);
-            runtime.observe_input(b"ssh sw3\r");
-            observe_rejecting_arista(&mut runtime, &store, output);
-            assert_eq!(runtime.active_profiles(), names(CISCO));
-            assert_eq!(runtime.stack_len(), 2);
-            if bracket {
-                exit_with(
-                    &mut runtime,
-                    &store,
-                    "\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
-                    &[],
-                );
-                assert_eq!(key(&mut runtime, &store), None, "sw3 had sw1's colors");
+        // sw2 is gone and sw3 is open on sw1 in sw1's colors, as after a
+        // plain `ssh sw3` at sw1. Every later read goes through the same
+        // rejection, as in the stream. Leaving sw3 either way returns to
+        // sw1, at once or after a command, with the banner and the prompt
+        // in one read or two; leaving sw1 then returns to the laptop.
+        let prompt = output.len() - b"leaf3#".len();
+        for case in 0..16 {
+            let [from_return, prompt_apart, command_first, bracket] =
+                [1, 2, 4, 8].map(|bit| case & bit != 0);
+            let case = format!(
+                "from the return {from_return}, prompt apart {prompt_apart}, \
+                 command first {command_first}, bracket {bracket}"
+            );
+            let mut runtime = if from_return {
+                let mut runtime = cisco_then_juniper(&store);
+                exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+                runtime
             } else {
-                exit_with(
-                    &mut runtime,
-                    &store,
-                    "\r\nConnection to sw3 closed.\r\nsw1#",
-                    &[],
-                );
-            }
-            assert_eq!(runtime.active_profiles(), names(CISCO), "bracket {bracket}");
-            assert_eq!(runtime.stack_len(), 1, "bracket {bracket}");
-            assert_eq!(
+                let mut runtime = local(&store);
                 step(
                     &mut runtime,
                     &store,
-                    "exit",
-                    &["Connection to sw1 closed.\nuser@laptop:~$ "]
+                    "ssh sw1",
+                    &["Cisco IOS Software\nsw1#"],
+                );
+                runtime
+            };
+            let mut exchange = |input: &[u8], output: &[u8]| {
+                runtime.observe_input(input);
+                observe_rejecting_arista(&mut runtime, &store, output);
+                (runtime.active_profiles(), runtime.stack_len())
+            };
+            let opened = if prompt_apart {
+                exchange(b"ssh sw3\r", &output[..prompt]);
+                exchange(b"", &output[prompt..])
+            } else {
+                exchange(b"ssh sw3\r", output)
+            };
+            assert_eq!(opened, (names(CISCO), 2), "{case}");
+            if command_first {
+                exchange(b"show clock\r", b"show clock\r\n12:00\r\nleaf3#");
+            }
+            exchange(b"exit", b"exit");
+            let left = if bracket {
+                exchange(
+                    b"\r",
+                    b"\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
+                );
+                exchange(b"s", b"s");
+                exchange(b"\r", b"\r\n")
+            } else {
+                exchange(b"\r", b"\r\nConnection to sw3 closed.\r\nsw1#")
+            };
+            assert_eq!(left, (names(CISCO), 1), "{case}");
+            assert_eq!(
+                exchange(
+                    b"exit\r",
+                    b"exit\r\nConnection to sw1 closed.\r\nuser@laptop:~$ "
                 ),
-                Some(names(LOCAL)),
-                "bracket {bracket}"
+                (names(LOCAL), 0),
+                "{case}"
             );
-            assert_eq!(runtime.stack_len(), 0, "bracket {bracket}");
         }
     }
 
