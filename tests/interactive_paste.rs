@@ -51,25 +51,34 @@ impl PtyChildGuard {
     }
 
     /// Whether the child has exited. It is not reaped here, so its pid stays
-    /// this test's until `terminate_and_wait` reaps it.
-    fn has_exited(&self) -> bool {
+    /// this test's until `terminate_and_wait` reaps it. An interrupted check
+    /// is made again; any other failure is returned, not taken for an exit.
+    fn has_exited(&self) -> std::io::Result<bool> {
         if self.child.is_none() {
-            return true;
+            return Ok(true);
         }
-        // SAFETY: siginfo_t is plain data, for which all zero bytes are valid.
-        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-        // SAFETY: `info` is a valid siginfo_t for waitid to write; WNOWAIT
-        // leaves the child waitable, and the pid is this test's own child.
-        let checked = unsafe {
-            libc::waitid(
-                libc::P_PID,
-                self.pid as libc::id_t,
-                &mut info,
-                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-            )
-        };
-        // SAFETY: waitid filled `info` (or left it zeroed with WNOHANG).
-        checked != 0 || unsafe { info.si_pid() } != 0
+        loop {
+            // SAFETY: siginfo_t is plain data, for which all zero bytes are valid.
+            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+            // SAFETY: `info` is a valid siginfo_t for waitid to write; WNOWAIT
+            // leaves the child waitable, and the pid is this test's own child.
+            let checked = unsafe {
+                libc::waitid(
+                    libc::P_PID,
+                    self.pid as libc::id_t,
+                    &mut info,
+                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+                )
+            };
+            if checked == 0 {
+                // SAFETY: waitid filled `info`, or left it zeroed with WNOHANG.
+                return Ok(unsafe { info.si_pid() } != 0);
+            }
+            let error = std::io::Error::last_os_error();
+            if error.kind() != std::io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
     }
 
     fn terminate_and_wait(&mut self) {
@@ -107,6 +116,8 @@ struct CaptureTask {
     output: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    /// Why the capture is not the whole output, when it is not.
+    stopped_on: Arc<Mutex<Option<String>>>,
     completion: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -132,8 +143,15 @@ impl CaptureTask {
         let thread_stop = Arc::clone(&stop);
         let finished = Arc::new(AtomicBool::new(false));
         let thread_finished = Arc::clone(&finished);
+        let stopped_on = Arc::new(Mutex::new(None));
+        let thread_stopped_on = Arc::clone(&stopped_on);
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
+            let stop_on = |reason: String| {
+                *thread_stopped_on
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+            };
             struct Finished(Arc<AtomicBool>, mpsc::SyncSender<()>);
             impl Drop for Finished {
                 fn drop(&mut self) {
@@ -158,9 +176,11 @@ impl CaptureTask {
                     )
                 };
                 if ready < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
+                    stop_on(format!("poll failed: {error}"));
                     break;
                 }
                 if ready == 0 {
@@ -177,6 +197,9 @@ impl CaptureTask {
                             output.extend_from_slice(&buf[..n.min(remaining)]);
                         }
                         drop(output);
+                        if n > remaining {
+                            stop_on(format!("output passed the {CAPTURE_BYTE_LIMIT} byte limit"));
+                        }
                         if matches!(
                             sender.try_send(()),
                             Err(mpsc::TrySendError::Disconnected(()))
@@ -186,7 +209,11 @@ impl CaptureTask {
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     // PTY masters commonly report EIO after their slave closes.
-                    Err(_) => break,
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                    Err(error) => {
+                        stop_on(format!("read failed: {error}"));
+                        break;
+                    }
                 }
             }
         });
@@ -196,9 +223,18 @@ impl CaptureTask {
             output,
             stop,
             finished,
+            stopped_on,
             completion,
             thread: Some(thread),
         }
+    }
+
+    /// Why the capture is not the whole output, when it is not.
+    fn stopped_on(&self) -> Option<String> {
+        self.stopped_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn wait_until(&self, timeout: Duration, mut predicate: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
@@ -290,23 +326,41 @@ impl PtySession {
 
     /// All the output, once the child has exited and the capture has read
     /// the PTY to its end. A run that takes longer than `COMPLETION_LIMIT`
-    /// fails as a timeout, with what had arrived, and is never compared as
-    /// if it were the whole output.
+    /// fails as a timeout, and one whose exit check or capture failed fails
+    /// with that error, each with what had arrived; none is compared as if it
+    /// were the whole output.
     fn output_at_exit(&mut self, what: &str) -> Vec<u8> {
         let deadline = Instant::now() + COMPLETION_LIMIT;
-        let exited = wait_for_condition(COMPLETION_LIMIT, || self.child.has_exited());
+        let mut exit_check_failed = None;
+        let exited = wait_for_condition(COMPLETION_LIMIT, || match self.child.has_exited() {
+            Ok(exited) => exited,
+            Err(error) => {
+                exit_check_failed = Some(error);
+                true
+            }
+        });
         let finished = self.capture.finished_flag();
         let out = self
             .capture
             .wait_until(deadline.saturating_duration_since(Instant::now()), |_| {
-                finished.load(Ordering::Acquire)
+                exit_check_failed.is_some() || finished.load(Ordering::Acquire)
             });
+        let output_so_far = String::from_utf8_lossy(&out);
+        if let Some(error) = exit_check_failed {
+            panic!(
+                "EXIT CHECK FAILED: {what}: waitid on the child: {error}; output so far: {output_so_far:?}"
+            );
+        }
         assert!(
             exited && finished.load(Ordering::Acquire),
-            "TIMED OUT after {COMPLETION_LIMIT:?}: {what} (child exited: {exited}, PTY read to its end: {}); output so far: {:?}",
+            "TIMED OUT after {COMPLETION_LIMIT:?}: {what} (child exited: {exited}, PTY read to its end: {}); output so far: {output_so_far:?}",
             finished.load(Ordering::Acquire),
-            String::from_utf8_lossy(&out)
         );
+        if let Some(reason) = self.capture.stopped_on() {
+            panic!(
+                "CAPTURE FAILED: {what}: the PTY capture is not the whole output: {reason}; output so far: {output_so_far:?}"
+            );
+        }
         out
     }
 }
@@ -1321,8 +1375,8 @@ fn a_line_end_in_a_raw_9b_sequence_leaves_the_highlight_as_the_locale_reads_it()
             .map(|c| if c == '\u{9b}' { 0x9b } else { c as u8 })
             .collect();
         let expected = expected.as_slice();
-        // The input arrives in one read, so the highlight cannot depend on
-        // how it falls into reads.
+        // Stdout mode gives prismtty the whole input in one read, so the
+        // highlight cannot depend on how it falls into reads.
         let out = printf_on_a_pty_with_rules(
             OnPty::Stdout,
             &[("LC_ALL", locale)],
@@ -1436,8 +1490,9 @@ fn a_raw_9b_sequence_with_the_highlight_closed_before_it_keeps_its_bytes() {
         ("C", true, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b\x0d\x0as\x1b[38;2;255;0;0m\x1b[0m\x1b[7mnext\x1b[0m\x0d\x0a"),
         ("C", true, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aK\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
     ];
-    // Exact bytes are compared where the input arrives in one read: printf
-    // into prismtty's standard input, with the PTY as its standard output.
+    // Exact bytes are compared where the input arrives in one read: in
+    // stdout mode, from a file on prismtty's standard input, with the PTY as
+    // its standard output.
     for (locale, full_reset, rule, format, expected) in RELEASE_RAW_9B_FAMILY {
         let flags: &[&str] = if *full_reset {
             &["--no-minimal-reset"]
@@ -1474,6 +1529,33 @@ fn a_raw_9b_sequence_with_the_highlight_closed_before_it_keeps_its_bytes() {
                 String::from_utf8_lossy(&out)
             );
         }
+    }
+    // Wrapped, with a word highlighted after a raw 9B. The child writes the
+    // 20 bytes in one write with no line end, tab or backspace, where a PTY
+    // splits a write. Should a read still fall inside them, the unfinished
+    // word is held back for 250 ms, far longer than the rest of one write
+    // takes to follow. In an 8-bit locale `9B 3m` turns italics on and the
+    // full reset puts it back after the highlight; in a UTF-8 locale it is
+    // text.
+    for (locale, full_reset, restore) in [
+        ("en_US.UTF-8", false, &b"\x1b[39m"[..]),
+        ("en_US.UTF-8", true, b"\x1b[0m\x1b[7m"),
+        ("C", false, b"\x1b[39m"),
+        ("C", true, b"\x1b[0m\x1b[3;7m"),
+    ] {
+        let out = ptty_printf_output(locale, full_reset, "up", "\\033[7mplain\\2333m up next");
+        let expected = [
+            b"\x1b[7mplain\x9b3m \x1b[38;2;255;0;0mup".as_slice(),
+            restore,
+            b" next",
+        ]
+        .concat();
+        assert!(
+            out == expected,
+            "wrapped {locale} full reset {full_reset}\n  got {:?}\n want {:?}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&expected)
+        );
     }
 }
 
@@ -1512,8 +1594,11 @@ fn prompt_background_ends_where_the_program_ends_it() {
 }
 
 /// How a test puts prismtty on a terminal: `Stdout` makes the PTY its
-/// standard output and a pipe its input (`printf | prismtty`); `Wrapped` runs
-/// the command under `ptty`, which reads it from a PTY of its own.
+/// standard output and a file that holds the output of `printf` its input,
+/// which prismtty gets whole in its first read (8 KiB; a read from a regular
+/// file returns every byte asked for that is there); `Wrapped` runs the
+/// command under `ptty`, which reads it from a PTY of its own, in reads that
+/// can fall anywhere.
 #[derive(Clone, Copy, Debug)]
 enum OnPty {
     Stdout,
@@ -1562,13 +1647,15 @@ fn printf_on_a_pty_with_rules(
         .expect("openpty");
     let mut builder = match how {
         OnPty::Stdout => {
+            let input = home.path().join("input");
             let mut builder = CommandBuilder::new("sh");
             builder.arg("-c");
             builder.arg(format!(
-                "printf '{format}' | '{}' -c '{}' --rgb --no-auto-detect {}",
+                "printf '{format}' > '{input}' && '{}' -c '{}' --rgb --no-auto-detect {} < '{input}'",
                 env!("CARGO_BIN_EXE_prismtty"),
                 config.display(),
-                flags.join(" ")
+                flags.join(" "),
+                input = input.display(),
             ));
             builder
         }
