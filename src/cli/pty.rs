@@ -1559,13 +1559,8 @@ fn resumed_mask(context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
 /// The mask that the thread a handler interrupted resumes with, in the
 /// context passed to an SA_SIGINFO handler.
 #[cfg(all(
-    any(target_os = "linux", target_os = "android"),
-    any(
-        target_arch = "x86_64",
-        target_arch = "aarch64",
-        target_arch = "x86",
-        target_arch = "arm"
-    )
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 fn resumed_mask(context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
     let context = context.cast::<libc::ucontext_t>();
@@ -1573,18 +1568,14 @@ fn resumed_mask(context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
     (!context.is_null()).then(|| unsafe { std::ptr::addr_of_mut!((*context).uc_sigmask) })
 }
 
-/// Elsewhere the layout is not known here: the messages are then still not
-/// passed on after an End, but each one is taken.
+/// Elsewhere (Linux on other architectures, Android, other systems) the
+/// layout has not been run here: the messages are then still not passed on
+/// after an End, but each one is taken.
 #[cfg(not(any(
     target_vendor = "apple",
     all(
-        any(target_os = "linux", target_os = "android"),
-        any(
-            target_arch = "x86_64",
-            target_arch = "aarch64",
-            target_arch = "x86",
-            target_arch = "arm"
-        )
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
     )
 )))]
 fn resumed_mask(_context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
@@ -6277,8 +6268,16 @@ mod tests {
                 "{printed}"
             );
         }
+        // Where `resumed_mask` knows the context's layout.
+        let blocks = cfg!(any(
+            target_vendor = "apple",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ));
         assert!(
-            printed.contains("messages blocked in the context=true"),
+            printed.contains(&format!("messages blocked in the context={blocks}")),
             "{printed}"
         );
     }
