@@ -207,16 +207,16 @@ impl PendingEnd {
 
 static PENDING_END: PendingEnd = PendingEnd::new();
 
-/// Test only: an ending signal to record at the watcher's stop byte, after
-/// its last check, as a handler can while the session stops.
+/// Test only: an ending signal whose handler runs at the watcher's stop
+/// byte, after its last check, as one can arrive while the session stops.
 #[cfg(test)]
 static END_TO_RECORD_AT_STOP: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(test)]
-fn record_end_at_stop_for_test(pending_end: &PendingEnd) {
+fn record_end_at_stop_for_test() {
     let signal = END_TO_RECORD_AT_STOP.swap(0, Ordering::SeqCst);
     if signal != 0 {
-        pending_end.record(signal);
+        restore_raw_mode_for_signal(signal);
     }
 }
 
@@ -3419,7 +3419,7 @@ fn handle_session_signals_with(
         };
         if signal == RAW_SIGNAL_STOP_BYTE {
             #[cfg(test)]
-            record_end_at_stop_for_test(pending_end);
+            record_end_at_stop_for_test();
             break;
         }
         let signal = libc::c_int::from(signal);
@@ -5444,9 +5444,10 @@ mod tests {
 
     /// Starts the signal watcher as a session does, publishes that the main
     /// thread reaped the command (`exit 0`, or `killed` by SIGKILL), and stops
-    /// the watcher while a SIGTERM is recorded at its stop byte: after the
-    /// watcher's last check, as a handler can record one while the session
-    /// stops. Prints the outcome published then.
+    /// the watcher while the handler runs for a SIGTERM at its stop byte:
+    /// after the watcher's last check, as one can arrive while the session
+    /// stops. Prints the outcome published then, and whether SIGUSR1 and
+    /// SIGUSR2 are ignored.
     #[test]
     fn end_at_stop_probe() {
         let Some(state) = probe_state("end_at_stop_probe") else {
@@ -5459,7 +5460,11 @@ mod tests {
         *super::forward_child_lock() = super::ReapState::Reaped(status);
         super::END_TO_RECORD_AT_STOP.store(libc::SIGTERM, Ordering::SeqCst);
         watcher.stop();
-        println!("outcome={:?}", super::published_end_outcome());
+        println!(
+            "outcome={:?} ignored={}",
+            super::published_end_outcome(),
+            messages_ignored()
+        );
     }
 
     // An ending signal that a handler records while the session stops, after
@@ -5475,7 +5480,8 @@ mod tests {
         assert!(
             printed.contains("signal: 15")
                 && printed.contains("leader_status: Some(0)")
-                && printed.contains("NormalEnd"),
+                && printed.contains("NormalEnd")
+                && printed.contains("ignored=true"),
             "{printed}"
         );
         let (status, printed) = run_ending_probe("end_at_stop_probe", "killed");
