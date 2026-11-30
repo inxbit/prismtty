@@ -5746,13 +5746,15 @@ mod tests {
 
     // A waiter that could not report the exit closes the pipe without a
     // byte. The reader then reads to the master's EOF exactly as without it,
-    // and stops polling the dead pipe.
+    // and stops polling the dead pipe. /dev/null stands in for that pipe: it
+    // reads as the end at once, and it has no write end that a child another
+    // test spawns could inherit, as a pipe's can between pipe() and
+    // FD_CLOEXEC and then hold open after the test has closed its own.
     #[test]
     fn child_exit_reader_without_an_exit_byte_reads_to_eof() {
         use std::io::{Read, Write};
 
-        let (exit_read, exit_write) = test_pipe();
-        drop(exit_write);
+        let exit_read = std::fs::File::open("/dev/null").expect("open /dev/null");
         let (master_read, mut master_write) = test_pipe();
         let exit_seen = Arc::new(AtomicBool::new(false));
         let mut reader = exit_reader(master_read, exit_read, &exit_seen);
