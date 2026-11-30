@@ -52,33 +52,33 @@ impl PtyChildGuard {
 
     /// Whether the child has exited. It is not reaped here, so its pid stays
     /// this test's until `terminate_and_wait` reaps it. An interrupted check
-    /// is made again; any other failure is returned, not taken for an exit.
+    /// answers not yet, so the caller asks again until its own deadline; any
+    /// other failure is returned, not taken for an exit.
     fn has_exited(&self) -> std::io::Result<bool> {
         if self.child.is_none() {
             return Ok(true);
         }
-        loop {
-            // SAFETY: siginfo_t is plain data, for which all zero bytes are valid.
-            let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
-            // SAFETY: `info` is a valid siginfo_t for waitid to write; WNOWAIT
-            // leaves the child waitable, and the pid is this test's own child.
-            let checked = unsafe {
-                libc::waitid(
-                    libc::P_PID,
-                    self.pid as libc::id_t,
-                    &mut info,
-                    libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
-                )
-            };
-            if checked == 0 {
-                // SAFETY: waitid filled `info`, or left it zeroed with WNOHANG.
-                return Ok(unsafe { info.si_pid() } != 0);
-            }
-            let error = std::io::Error::last_os_error();
-            if error.kind() != std::io::ErrorKind::Interrupted {
-                return Err(error);
-            }
+        // SAFETY: siginfo_t is plain data, for which all zero bytes are valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid siginfo_t for waitid to write; WNOWAIT
+        // leaves the child waitable, and the pid is this test's own child.
+        let checked = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if checked == 0 {
+            // SAFETY: waitid filled `info`, or left it zeroed with WNOHANG.
+            return Ok(unsafe { info.si_pid() } != 0);
         }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        Err(error)
     }
 
     fn terminate_and_wait(&mut self) {
