@@ -1455,19 +1455,20 @@ fn end_abruptly(outcome: &EndOutcome, sigint_left_default: bool) -> ! {
 
 /// Once an End is recorded, SIGUSR1 and SIGUSR2 are no longer passed on,
 /// and a thread that runs the handler for one of them blocks both for itself
-/// from then on, through the mask it resumes with: each thread takes at most
-/// one of each after the End. Without this, a flood of them that outran the
-/// handler kept the thread it landed on (the main thread, which finishes the
-/// session) running the handler, so the normal end never went on and the
-/// limit ended it with 128 plus the signal; and the watcher could not take
-/// the End while it waited for the reap lock that thread held.
+/// from then on, through the mask it resumes with: it takes no more of them
+/// unless it puts back a mask it saved earlier (`restore_terminal_attrs`,
+/// `SessionSignalMask`), and then one more of each. Without this, a flood of
+/// them that outran the handler kept the thread it landed on (the main
+/// thread, which finishes the session) running the handler, so the normal
+/// end never went on and the limit ended it with 128 plus the signal; and the
+/// watcher could not take the End while it waited for the reap lock that
+/// thread held.
 ///
 /// Their actions are not changed for this: on macOS, an action changed while
 /// one of them is being delivered on another thread can be read by the kernel
 /// after it chose to deliver it, and SIG_IGN read there makes it call address
 /// 1, a crash. Blocked, they stay pending until the process exits; they are
-/// never given back once an End is recorded (see `MessageGate`), and while
-/// they are caught a thread that unblocks them again takes at most one more.
+/// never given back once an End is recorded (see `MessageGate`).
 /// Async-signal-safe: `sigaddset` on the context the kernel gave the handler.
 fn block_messages_on_return(context: *mut libc::c_void) {
     if let Some(mask) = resumed_mask(context) {
