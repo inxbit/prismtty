@@ -605,6 +605,7 @@ impl ProfileRuntime {
                 0x04 if self.input_line_reliable && self.input_line.is_empty() => {
                     self.arm_exit_intent(String::new(), true);
                     self.line_start_prompt = None;
+                    self.command_start = None;
                 }
                 b'\r' | b'\n' => {
                     self.note_command_line();

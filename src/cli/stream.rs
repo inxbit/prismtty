@@ -251,15 +251,34 @@ fn proc_entry_in_group(stat: std::io::Result<String>, group: libc::pid_t) -> Opt
             .and_then(|(_, rest)| rest.split_whitespace().nth(2))
             .and_then(|field| field.parse::<libc::pid_t>().ok())
             .map(|pgrp| pgrp == group),
-        Err(_) => Some(false),
+        // Gone since the listing.
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        // Unreadable: the listing is not complete.
+        Err(_) => None,
     }
 }
 
 /// Whether `/proc` is mounted with `hidepid`, which hides other users'
 /// processes from the listing.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn proc_mount_hides_processes(_mounts: &str) -> bool {
-    false
+fn proc_mount_hides_processes(mounts: &str) -> bool {
+    let Some(options) = mounts.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let (_device, point, kind, options) = (
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+            fields.next()?,
+        );
+        (point == "/proc" && kind == "proc").then_some(options)
+    }) else {
+        // No /proc mount listed: nothing says the listing is complete.
+        return true;
+    };
+    options
+        .split(',')
+        .filter_map(|option| option.strip_prefix("hidepid="))
+        .any(|value| !matches!(value, "0" | "off"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
