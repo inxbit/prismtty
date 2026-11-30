@@ -422,6 +422,9 @@ pub(crate) struct ProfileRuntime {
     /// A command just typed at the local prompt, watched from its next
     /// output if the local baseline is still active.
     pending_command: Option<PendingCommand>,
+    /// A line whose Enter came in the read whose first key asked for the
+    /// check: it becomes the pending command once that check is made.
+    deferred_command: Option<PendingCommand>,
     command_watch: Option<CommandWatch>,
     /// The watched command's prompt is the waiting line and the shell owns
     /// the terminal: the read loop checks after its holdback.
@@ -469,6 +472,7 @@ impl ProfileRuntime {
             foreground_at_last_output: Foreground::Unknown,
             command_start: None,
             pending_command: None,
+            deferred_command: None,
             command_watch: None,
             prompt_candidate: false,
             completion_due: false,
@@ -598,6 +602,7 @@ impl ProfileRuntime {
                     self.line_start_prompt = None;
                     self.command_start = None;
                     self.pending_command = None;
+                    self.deferred_command = None;
                 }
                 0x15 => {
                     self.input_line.clear();
@@ -862,16 +867,24 @@ impl ProfileRuntime {
                 // The shell becomes what it runs: nothing is watched across.
                 self.command_watch = None;
                 self.pending_command = None;
+                self.deferred_command = None;
                 return;
             }
         }
         // An edited line could be anything; it is watched all the same, and
         // only its foreground group can end its colors.
-        self.pending_command = Some(PendingCommand {
+        let pending = PendingCommand {
             prompt: start.and_then(|start| start.prompt),
             groups: Vec::new(),
             overflow: false,
-        });
+        };
+        if self.completion_due {
+            // Typed with the key that asked for the check: the command
+            // before it is checked first.
+            self.deferred_command = Some(pending);
+        } else {
+            self.pending_command = Some(pending);
+        }
     }
 
     /// The first output after a command line: it is the current command now.
@@ -931,7 +944,11 @@ impl ProfileRuntime {
         let Foreground::Group(group) = sample else {
             return;
         };
-        if let Some(pending) = self.pending_command.as_mut() {
+        if let Some(pending) = self
+            .pending_command
+            .as_mut()
+            .or(self.deferred_command.as_mut())
+        {
             add_watched_group(&mut pending.groups, &mut pending.overflow, group);
         } else if let Some(watch) = self.command_watch.as_mut() {
             watch.add_group(group);
@@ -968,6 +985,15 @@ impl ProfileRuntime {
     /// profiles its output, or an earlier command's, switched to end.
     /// Anything unknown declines and keeps the colors.
     pub(crate) fn confirm_completion(&mut self, probe: &dyn TerminalProbe) -> Option<Vec<String>> {
+        let restored = self.check_completion(probe);
+        // A line typed with the key that asked for this check is pending now.
+        if let Some(next) = self.deferred_command.take() {
+            self.pending_command.get_or_insert(next);
+        }
+        restored
+    }
+
+    fn check_completion(&mut self, probe: &dyn TerminalProbe) -> Option<Vec<String>> {
         let due =
             std::mem::take(&mut self.prompt_candidate) | std::mem::take(&mut self.completion_due);
         if !due || probe.foreground() != Foreground::Shell {
@@ -1020,6 +1046,7 @@ impl ProfileRuntime {
     fn end_command_watch(&mut self) {
         self.command_watch = None;
         self.pending_command = None;
+        self.deferred_command = None;
         self.prompt_candidate = false;
         self.completion_due = false;
     }
