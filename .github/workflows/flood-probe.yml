@@ -126,6 +126,10 @@ jobs:
             "$RUNNER_TEMP/sigaction_race" "$mode" 3
             echo "sigaction race, mode $mode: exit $?" | tee -a "$out/summary.txt"
           done
+          # The other way: no action change; the handler adds both to the
+          # mask its thread resumes with once an end is flagged.
+          cc -O2 -Wall -pthread -o "$RUNNER_TEMP/sigaction_selfblock" .github/probe/sigaction_selfblock.c
+          "$RUNNER_TEMP/sigaction_selfblock" 2 | tee -a "$out/summary.txt"
       - name: Core dumps logged by systemd
         if: always()
         run: |
