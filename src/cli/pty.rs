@@ -5387,10 +5387,35 @@ mod tests {
             .env(PROBE, format!("{probe}:{state}"))
             .output()
             .expect("run the probe");
-        (
-            output.status,
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-        )
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        fail_on_a_crash(probe, state, output.status, &printed);
+        (output.status, printed)
+    }
+
+    /// A probe that died by a fault (SIGBUS, SIGSEGV and the like) or dumped
+    /// core crashed: that is never an outcome any test looks for, so it
+    /// fails the test at once, whatever the test then checks.
+    fn fail_on_a_crash(probe: &str, state: &str, status: std::process::ExitStatus, printed: &str) {
+        use std::os::unix::process::ExitStatusExt;
+
+        let faults = [
+            libc::SIGBUS,
+            libc::SIGSEGV,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+            libc::SIGABRT,
+            libc::SIGSYS,
+        ];
+        assert!(
+            !status.core_dumped()
+                && !status
+                    .signal()
+                    .is_some_and(|signal| faults.contains(&signal)),
+            "probe {probe} for {state} crashed (signal {:?}, core dumped {}): {printed}",
+            status.signal(),
+            status.core_dumped()
+        );
     }
 
     /// Publishes the watcher's outcome for a command that SIGINT killed, the
@@ -5627,6 +5652,7 @@ mod tests {
         if let Some(mut err) = child.stderr.take() {
             let _ = err.read_to_string(&mut printed);
         }
+        fail_on_a_crash(probe, state, status, &printed);
         (status, printed, timed_out)
     }
 
@@ -5898,10 +5924,10 @@ mod tests {
     /// passing a queued message on, waits for that lock. Another thread,
     /// started before the flood, then takes SIGTERM (see `send_sigterm_into`)
     /// and prints, 300 ms later, whether the End was recorded, whether the
-    /// watcher could take it, and whether SIGUSR1 and SIGUSR2 were ignored by
-    /// then. It then stops the flood and lets this thread release the lock;
-    /// with no command registered, the End then ends the process with 128
-    /// plus SIGTERM.
+    /// watcher could take it, and whether this thread ran again by then while
+    /// the flood was still on (`freed`). It then stops the flood and lets
+    /// this thread release the lock; with no command registered, the End then
+    /// ends the process with 128 plus SIGTERM.
     #[test]
     fn end_recorded_while_the_reap_lock_is_held_probe() {
         if probe_state("end_recorded_while_the_reap_lock_is_held_probe").is_none() {
@@ -5911,10 +5937,11 @@ mod tests {
         let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
         let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
         let release = Arc::new(AtomicBool::new(false));
+        let freed = Arc::new(AtomicBool::new(false));
         let reap_lock = super::forward_child_lock();
         let flood = Flood::new();
         {
-            let (flood, release) = (flood.clone(), Arc::clone(&release));
+            let (flood, release, freed) = (flood.clone(), Arc::clone(&release), Arc::clone(&freed));
             std::thread::spawn(move || {
                 // The watcher has bytes to pass on 300 ms after 10,000 sends
                 // and waits for the lock. One that has not reached it by then
@@ -5923,28 +5950,32 @@ mod tests {
                 send_sigterm_into(&flood, Duration::from_millis(300));
                 std::thread::sleep(Duration::from_millis(300));
                 println!(
-                    "recorded end={:?} taken={} ignored={}",
+                    "recorded end={:?} taken={} freed={}",
                     super::PENDING_END.get(),
                     super::PENDING_END.taken.load(Ordering::SeqCst),
-                    messages_ignored()
+                    freed.load(Ordering::SeqCst)
                 );
                 flood.stop();
                 release.store(true, Ordering::SeqCst);
             });
         }
         flood.aim_at_this_thread();
-        holds_within(Duration::from_secs(8), || release.load(Ordering::SeqCst));
+        holds_within(Duration::from_secs(8), || {
+            if super::PENDING_END.get().is_some() && !flood.stop.load(Ordering::SeqCst) {
+                freed.store(true, Ordering::SeqCst);
+            }
+            release.load(Ordering::SeqCst)
+        });
         drop(reap_lock);
         std::thread::sleep(Duration::from_secs(6));
         println!("the End did not end the process");
     }
 
     // An End recorded while the watcher waits for the reap lock, which the
-    // flooded thread holds, already stops the messages: the handler that
-    // records it sets SIGUSR1 and SIGUSR2 to ignored, so the flood lets go
-    // of that thread before the watcher can take the End.
+    // flooded thread holds, already lets go of that thread: it runs again
+    // while the flood goes on, before the watcher can take the End.
     #[test]
-    fn an_end_recorded_while_the_watcher_waits_for_the_reap_lock_ignores_the_messages() {
+    fn an_end_recorded_while_the_watcher_waits_for_the_reap_lock_frees_the_flooded_thread() {
         let (status, printed, timed_out) = run_ending_probe_within(
             "end_recorded_while_the_reap_lock_is_held_probe",
             "held",
@@ -5957,8 +5988,8 @@ mod tests {
              {status:?} {printed}"
         );
         assert!(
-            printed.contains("ignored=true"),
-            "the End was recorded and the messages were still caught: {status:?} {printed}"
+            printed.contains("freed=true"),
+            "the End was recorded and the flood still held the thread: {status:?} {printed}"
         );
     }
 
@@ -6251,6 +6282,112 @@ mod tests {
                 "{state}: {printed}"
             );
         }
+    }
+
+    /// The actions of SIGUSR1 and SIGUSR2, as handler addresses.
+    fn message_actions() -> [usize; 2] {
+        [libc::SIGUSR1, libc::SIGUSR2].map(|signal| {
+            // SAFETY: sigaction is a plain C struct that the query fills.
+            let mut current = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            // SAFETY: a null new action only queries; `current` is valid for the call.
+            unsafe {
+                libc::sigaction(signal, std::ptr::null(), &mut current);
+            }
+            current.sa_sigaction
+        })
+    }
+
+    /// Starts the signal watcher as a session does, with the command
+    /// published as reaped (exit 0), so that an End takes the normal end and
+    /// returns. A thread samples the actions of SIGUSR1 and SIGUSR2 without
+    /// a pause while a parked thread takes SIGTERM, the watcher ends the
+    /// session, that thread takes a SIGUSR1 and a SIGUSR2, and the session
+    /// stops. Prints the actions before, the first other action sampled, if
+    /// any, and the actions after.
+    #[test]
+    fn end_keeps_message_actions_probe() {
+        if probe_state("end_keeps_message_actions_probe").is_none() {
+            return;
+        }
+        probe_signals_at_default();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: pthread_self has no preconditions.
+            let _ = sender.send(unsafe { libc::pthread_self() } as usize);
+            loop {
+                std::thread::park();
+            }
+        });
+        TAKER.store(receiver.recv().expect("taker"), Ordering::SeqCst);
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let mut watcher =
+            super::SessionSignalWatcher::start(Arc::clone(&raw_mode), true).expect("watcher");
+        *super::forward_child_lock() = super::ReapState::Reaped(0);
+        let before = message_actions();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                block_messages_here();
+                let until = Instant::now() + Duration::from_secs(10);
+                while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+                    let now = message_actions();
+                    if now != before {
+                        return Some(now);
+                    }
+                }
+                None
+            })
+        };
+        send_to_taker(libc::SIGTERM);
+        if !holds_within(Duration::from_secs(5), || {
+            super::published_end_outcome().is_some()
+        }) {
+            println!("no outcome was published");
+            std::process::exit(3);
+        }
+        send_to_taker(libc::SIGUSR1);
+        send_to_taker(libc::SIGUSR2);
+        std::thread::sleep(Duration::from_millis(100));
+        watcher.stop();
+        stop.store(true, Ordering::SeqCst);
+        let changed = sampler.join().expect("sampler");
+        let fmt = |actions: [usize; 2]| format!("{:#x},{:#x}", actions[0], actions[1]);
+        println!(
+            "actions before={} changed to={} after={}",
+            fmt(before),
+            changed.map_or_else(|| "none".to_owned(), fmt),
+            fmt(message_actions())
+        );
+    }
+
+    // Once an End is recorded, the actions of SIGUSR1 and SIGUSR2 are never
+    // changed: on macOS the kernel can deliver a signal whose action another
+    // thread is changing with the new action read after the old one decided
+    // to deliver it, and with SIG_IGN that calls address 1 and the process
+    // dies by SIGBUS. Messages sent after the End do not end the process.
+    #[test]
+    fn an_end_never_changes_the_message_actions() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "end_keeps_message_actions_probe",
+            "an End during the session",
+            Duration::from_secs(20),
+        );
+        assert!(
+            !timed_out && status.success(),
+            "the probe did not finish: {status:?} {printed}"
+        );
+        let before = printed
+            .lines()
+            .find_map(|line| line.split_once("actions before="))
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .unwrap_or("no actions printed");
+        assert!(
+            printed.contains(&format!(
+                "actions before={before} changed to=none after={before}"
+            )),
+            "the End changed the message actions: {printed}"
+        );
     }
 
     // When the limit ends the process, the 1.4.0 SIGINT rule still holds: a
