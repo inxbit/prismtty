@@ -6,18 +6,18 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
-- When PrismTTY records a signal that ends it, such as SIGTERM, the handler
-  that records it now begins setting SIGUSR1 and SIGUSR2 to ignored, and none
-  sent after the record is passed on. Before, PrismTTY still ran its handler
-  for each one, and a flood faster than that handler (seen on Linux at about
-  a million signals a second) kept PrismTTY's main thread in it: a command
-  that cleaned up and exited by itself then gave 128 plus the signal after
-  about four seconds instead of its own exit code. Versions 1.5.0 to 1.5.3
-  have the bug. Known limits: when the command ends without such a signal,
-  SIGUSR1 and SIGUSR2 stay caught only until PrismTTY gives its signals back,
-  when the caller's previous actions resume, and a flood of them can delay
-  the end until then; under a tracer such as strace, PrismTTY still receives
-  ignored signals, and a flood of them can still hold up its end.
+- When PrismTTY records a signal that ends it, such as SIGTERM, SIGUSR1 and
+  SIGUSR2 sent after the record are no longer passed on, and each of
+  PrismTTY's threads that takes one of them after that now blocks both for
+  itself, so that a thread takes at most one of each. Before, PrismTTY ran
+  its handler for every one, and a flood faster than that handler (seen on
+  Linux at about a million signals a second) kept PrismTTY's main thread in
+  it: a command that cleaned up and exited by itself then gave 128 plus the
+  signal after about four seconds instead of its own exit code. Versions
+  1.5.0 to 1.5.3 have the bug. Known limit: when the command ends without
+  such a signal, SIGUSR1 and SIGUSR2 stay caught only until PrismTTY gives
+  its signals back, when the caller's previous actions resume, and a flood
+  of them can delay the end until then.
 - A signal that ends PrismTTY, arriving while PrismTTY gave its signals back
   at the end of a session, could put SIGUSR1 or SIGUSR2 back to its earlier
   action after that signal was recorded; one sent before PrismTTY caught them

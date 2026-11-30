@@ -272,14 +272,15 @@ previous actions.
 SIGUSR1 and SIGUSR2 sent to PrismTTY are passed to the command it started,
 alone, while it runs, unless PrismTTY inherited them ignored or blocked, and do
 not end PrismTTY themselves; like any signals of one kind they can coalesce.
-When PrismTTY records a signal that ends it, the handler that records it begins
-setting SIGUSR1 and SIGUSR2 to ignored: none sent after the record is passed on,
-and a flood of them does not hold up that end, unless PrismTTY runs under a
-tracer such as strace, which still receives ignored signals. When the command
-ends without such a signal, the two stay caught only until PrismTTY gives its
-signals back, when the caller's previous actions resume: until then a flood of
-them can delay the end, and after that one whose previous action is the default
-ends PrismTTY.
+When PrismTTY records a signal that ends it, SIGUSR1 and SIGUSR2 sent after the
+record are no longer passed on, and each of PrismTTY's threads that takes one of
+them after that blocks both for itself (on macOS, and on Linux on x86-64, ARM64,
+x86 and 32-bit ARM): a thread takes at most one of each after the record, so a
+flood of them does not hold up that end. They stay caught by PrismTTY. When the
+command ends without such a signal, the two stay caught only until PrismTTY
+gives its signals back, when the caller's previous actions resume: until then a
+flood of them can delay the end, and after that one whose previous action is the
+default ends PrismTTY.
 A worker that handles SIGUSR1 while the command PrismTTY started ignores it
 gets nothing, and a shell that leaves SIGUSR1 at its default action dies from
 it and ends the session; to reach a server started through a shell, start it
