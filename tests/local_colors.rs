@@ -195,11 +195,14 @@ impl Session {
         Self::start_inner(kind, shell, detached_mode, env, false)
     }
 
-    /// Like `start`, with `--trace-io` and a recorder of the shell's
-    /// children, groups and sessions. When the test fails, both files are
-    /// copied to `LOCAL_COLORS_KEEP` if that names a directory.
+    /// Like `start`; with `LOCAL_COLORS_KEEP` naming a directory, also
+    /// with `--trace-io` and a recorder of the shell's children, groups and
+    /// sessions, whose files are copied there when the test fails. The
+    /// recorder runs `ps` every 20 ms, so it is off by default: it changes
+    /// the timing it is meant to look at.
     fn start_traced(kind: Kind, shell: &Path) -> Self {
-        Self::start_inner(kind, shell, "single", &[], true)
+        let traced = std::env::var_os("LOCAL_COLORS_KEEP").is_some();
+        Self::start_inner(kind, shell, "single", &[], traced)
     }
 
     fn start_inner(
