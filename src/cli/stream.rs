@@ -5788,6 +5788,29 @@ mod watch_stream_tests {
     }
 
     #[test]
+    fn a_whole_line_typed_at_the_prompt_in_one_read_ends_them_before_its_echo() {
+        // A pasted line, or keys a busy terminal hands over together: its
+        // first key asks for the check, and its Enter must not make it the
+        // current command before the check is made.
+        let mut steps = command_switching_to_cisco();
+        steps.extend([
+            Step::Owner(Foreground::Shell, true),
+            Step::Out(b"\r\nlaptop% "),
+            Step::Keys(b"echo hi\r"),
+            Step::Out(b"echo hi\r\n"),
+            Step::Out(b"hi\r\nlaptop% "),
+        ]);
+        let trace = run(&steps);
+        assert_eq!(profiles(&trace), ["generic, cisco", "generic"], "{trace:?}");
+        let restore = trace
+            .iter()
+            .rposition(|(k, t)| k == "PROFILE" && t == "generic")
+            .unwrap();
+        let echo = position(&trace, "OUT", "echo hi");
+        assert_eq!(restore, echo + 1, "{trace:?}");
+    }
+
+    #[test]
     fn the_handoff_in_one_read_or_split_across_reads_ends_them_alike() {
         for tail in [
             &[Step::Out(b"Version 1\r\nlaptop% ")][..],
