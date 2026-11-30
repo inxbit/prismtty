@@ -37,6 +37,13 @@ All notable changes to PrismTTY are documented here.
   and then a highlighted word, PrismTTY restores red where 1.5.3 restored
   blue. The prompt-echo handling and the choice to close a highlight
   before a line end still read that form, as 1.5.3 does.
+- With `--sanitize` in a UTF-8 locale, after `90 text 9C` earlier in the
+  session the bytes are now kept as text that is not valid UTF-8, and later
+  reads that redraw a prompt are written as they came for the rest of the
+  session, where 1.5.3 removed the string and colored their lines. After
+  `x C2 A y` the lone `C2` is now dropped and such reads are colored, where
+  1.5.3 kept the `C2` and wrote them as they came for the rest of the
+  session.
 
 ### Known limits
 
