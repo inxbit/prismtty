@@ -5472,9 +5472,11 @@ mod tests {
 
     /// The probes' flood: two threads, each blocking the messages itself,
     /// send SIGUSR1 or SIGUSR2 to the calling thread alone as fast as they
-    /// can, until `stop` is set or three seconds have passed. Each run of
-    /// the message handler is made to last about 200 microseconds, so the
-    /// flood outruns it whatever the machine. Returns the count of sends,
+    /// can, until `stop` is set or six seconds have passed: longer than the
+    /// four-second limit, so that a flood that holds the thread is still on
+    /// when the limit ends the process, instead of letting go first. Each
+    /// run of the message handler is made to last about 200 microseconds, so
+    /// the flood outruns it whatever the machine. Returns the count of sends,
     /// which the senders keep up to date.
     fn flood_this_thread(stop: &Arc<AtomicBool>) -> Arc<std::sync::atomic::AtomicU64> {
         super::SLOW_MESSAGE_HANDLER.store(true, Ordering::SeqCst);
@@ -5485,7 +5487,7 @@ mod tests {
             let (sent, stop) = (Arc::clone(&sent), Arc::clone(stop));
             std::thread::spawn(move || {
                 block_messages_here();
-                let until = Instant::now() + Duration::from_secs(3);
+                let until = Instant::now() + Duration::from_secs(6);
                 while !stop.load(Ordering::Relaxed) && Instant::now() < until {
                     // SAFETY: `target` is the probe's thread, which lives until the process
                     // exits.
