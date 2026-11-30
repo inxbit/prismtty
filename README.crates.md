@@ -155,6 +155,44 @@ If a connection attempt fails with a message PrismTTY does not recognize and a
 device prompt follows it, a later close line that names an outer host can leave
 the remote profile active.
 
+Leaving a device that you reached from another device returns to the first
+device's colors when the output shows the end of that connection. After you type
+or paste `exit`, `quit` or `logout`, or press Ctrl-D on an empty line (a line
+edited with the arrow keys, Tab, Ctrl-W or another control key, or recalled from
+history, does not count; Backspace and Ctrl-U do), PrismTTY needs `[Connection
+to NAME closed by foreign host]`, where NAME is the host you typed in the `ssh`,
+`mosh` or `telnet` command, and then, as the first prompt after it, exactly the
+prompt you were at when you opened that connection, ending within the first 512
+bytes after the echo of your exit line (bytes as received, escape sequences not
+counted), with both lines within 3 seconds. A complete prompt line confirms at
+once, unless it follows an Enter alone. A waiting prompt confirms when the next line you type there, with at least
+one character before its Enter, is followed by exactly the bytes you typed, with
+nothing else shown in between and your Enter matched by a carriage return or a
+line feed. The colors change at that line end: the prompt line and the part of
+the command shown before it are drawn in the colors of the device you left,
+unless the echo comes in the same read as the line end, as in a paste;
+everything after the line end is read in the parent's colors like any output, so
+a banner there switches to the next device. An Enter alone does not confirm; the
+next line typed at the prompt shown again for it does, if that prompt still ends
+within the 512 bytes after the echo of your exit line. At a waiting prompt,
+Backspace, Ctrl-U, Tab, Ctrl-C, other output, and a parent that does not echo
+keep the child's colors, as do keys typed before the prompt appeared. After
+Ctrl-] and `quit` (or `q`, `qu`, `qui`) in telnet, PrismTTY needs telnet's own
+`telnet> quit` line (or the shorter word you typed) within 4,096 bytes, ending
+after your Enter, then `Connection closed.` or `Connection closed` as the first
+non-blank line within 256 bytes, with no time limit, and every telnet in the
+chain must have announced its escape character (`Escape character is '^]'.`). A
+telnet that drops with a bare `Connection closed.` keeps its colors. The close
+messages PrismTTY already recognized, such as `Connection to NAME closed.` or
+`Connection closed by foreign host.`, still end a connection as before. These
+lines are trusted, and the bytes after the prompt cannot show which program
+printed them: a device, or a logout script on it, that prints the bracket and
+the exact parent prompt while you are still connected, such as a saved session
+log, switches the colors early, as does one that prints the bracket and the
+exact parent prompt and then exactly the bytes you type. Only colors change,
+except that with `--show-profile` and an unread stderr, the confirming read, and
+terminal output with it, waits until stderr drains.
+
 Use stdin mode for noninteractive output from files or pipes:
 
 ```sh
