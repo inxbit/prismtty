@@ -16,7 +16,8 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
-const WAIT_LIMIT: Duration = Duration::from_secs(15);
+/// Only a hang should reach it; a loaded runner can stall for seconds.
+const WAIT_LIMIT: Duration = Duration::from_secs(60);
 const REPORT: &str = "prismtty: profiles selected: ";
 
 /// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set), then a
