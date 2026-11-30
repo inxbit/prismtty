@@ -1,6 +1,8 @@
 //! End to end: after a foreground local command whose output switched the
-//! colors ends, the laptop's colors come back, while a device reached
-//! through a local client keeps its colors as long as it is connected.
+//! colors ends, and nothing else is left in the shell's session, the
+//! laptop's colors come back; the device clients here keep their colors
+//! while they are in use, and the known limit, a client that leaves the
+//! shell's session, is pinned as such.
 //! Real interactive zsh and bash on a terminal of their own, with fake
 //! devices on PATH. A shell that is not installed is skipped with a note.
 #![cfg(unix)]
