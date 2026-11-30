@@ -425,6 +425,9 @@ pub(crate) struct ProfileRuntime {
     /// A line whose Enter came in the read whose first key asked for the
     /// check: it becomes the pending command once that check is made.
     deferred_command: Option<PendingCommand>,
+    /// The foreground group sampled for the read being handed over, not
+    /// yet credited to a command.
+    sampled_group: Option<i32>,
     command_watch: Option<CommandWatch>,
     /// The watched command's prompt is the waiting line and the shell owns
     /// the terminal: the read loop checks after its holdback.
@@ -473,6 +476,7 @@ impl ProfileRuntime {
             command_start: None,
             pending_command: None,
             deferred_command: None,
+            sampled_group: None,
             command_watch: None,
             prompt_candidate: false,
             completion_due: false,
@@ -938,10 +942,20 @@ impl ProfileRuntime {
     /// The read loop's sample for the read it is about to hand over.
     pub(crate) fn note_foreground(&mut self, sample: Foreground) {
         self.foreground = sample;
+        self.sampled_group = None;
         if sample == Foreground::Shell {
             self.shell_owns_terminal();
         }
-        let Foreground::Group(group) = sample else {
+        if let Foreground::Group(group) = sample {
+            // Credited once this read's keys are in: a command line they
+            // end at the shell is the one that group runs.
+            self.sampled_group = Some(group);
+        }
+    }
+
+    /// The group sampled for this read, credited to the command it runs.
+    fn credit_sampled_group(&mut self) {
+        let Some(group) = self.sampled_group.take() else {
             return;
         };
         if let Some(pending) = self
@@ -1078,6 +1092,7 @@ impl ProfileRuntime {
         visible_output: &[u8],
         store: &ProfileStore,
     ) -> Option<Vec<String>> {
+        self.credit_sampled_group();
         // A caller that did not explicitly reject the previous proposal has
         // accepted it by continuing to feed output. Snapshot only the small
         // profile-state graph (not the 64 KiB detection window) so a failed
