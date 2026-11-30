@@ -111,6 +111,10 @@ jobs:
           # an End passed the gate first.
           sed -i -e 's/^        if gate.is_err() {$/        if false { \/\/ gate taken out for the red leg/' src/cli/pty.rs
           red_leg give-back 1 the_messages_are_not_given_back_once_an_end_is_recorded
+          # Late End: the handler of an End that comes just after the
+          # messages were given back no longer catches them again first.
+          sed -i -e 's/^                catch_the_messages_again();$/                \/\/ fix taken out for the red leg/' src/cli/pty.rs
+          red_leg late-end 1 the_messages_are_not_given_back_once_an_end_is_recorded
           exit $status
       - name: sigaction to SIG_IGN while a flood is delivered
         if: always()
