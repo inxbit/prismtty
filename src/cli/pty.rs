@@ -180,9 +180,13 @@ impl PendingEnd {
 
     /// Async-signal-safe: called from signal handlers.
     fn record(&self, signal: libc::c_int) {
-        let _ = self
+        let _recorded = self
             .signal
             .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        #[cfg(test)]
+        if _recorded.is_ok() {
+            pause_after_the_record_for_test();
+        }
     }
 
     fn get(&self) -> Option<libc::c_int> {
@@ -296,17 +300,35 @@ static END_HANDLER_PAUSE: EndHandlerPause = EndHandlerPause {
 /// Async-signal-safe: atomics and the monotonic clock.
 #[cfg(test)]
 fn pause_end_handler_for_test(point: EndHandlerPoint) {
-    let at = point as u8;
-    if END_HANDLER_PAUSE
+    hold_for_test(&END_HANDLER_PAUSE, point as u8);
+}
+
+/// Test only: when `at` is 1, holds the next record of an End just after
+/// it, until released (for ten seconds at most).
+#[cfg(test)]
+static RECORD_PAUSE: EndHandlerPause = EndHandlerPause {
+    at: AtomicU8::new(0),
+    held: AtomicBool::new(false),
+    released: AtomicBool::new(false),
+    waited: AtomicBool::new(false),
+};
+
+#[cfg(test)]
+fn pause_after_the_record_for_test() {
+    hold_for_test(&RECORD_PAUSE, 1);
+}
+
+/// Async-signal-safe: atomics and the monotonic clock.
+#[cfg(test)]
+fn hold_for_test(pause: &EndHandlerPause, at: u8) {
+    if pause
         .at
         .compare_exchange(at, 0, Ordering::SeqCst, Ordering::SeqCst)
         .is_ok()
     {
-        END_HANDLER_PAUSE.held.store(true, Ordering::SeqCst);
+        pause.held.store(true, Ordering::SeqCst);
         let start = now_ns_for_test();
-        while !END_HANDLER_PAUSE.released.load(Ordering::SeqCst)
-            && now_ns_for_test() - start < 10_000_000_000
-        {
+        while !pause.released.load(Ordering::SeqCst) && now_ns_for_test() - start < 10_000_000_000 {
             std::hint::spin_loop();
         }
     }
@@ -317,7 +339,8 @@ fn pause_end_handler_for_test(point: EndHandlerPoint) {
 /// an End is recorded. The first to pass the gate decides: the give-back,
 /// which then gives them back, or the handler of an End, after which they
 /// are not given back. A handler that comes while they are being given back
-/// waits for that (two `sigaction` calls) before it records its End. The
+/// waits for that (two `sigaction` calls); it, and one that comes after,
+/// puts prismtty's handler back on them before it records its End. The
 /// thread that gives them back keeps the session signals blocked meanwhile,
 /// so that no handler waits on that thread.
 struct MessageGate {
@@ -340,8 +363,9 @@ impl MessageGate {
         self.state.store(Self::CAUGHT, Ordering::SeqCst);
     }
 
-    /// In the handler, before it records an End. Async-signal-safe.
-    fn pass_before_an_end(&self) {
+    /// In the handler, before it records an End. Returns whether the
+    /// messages were given back before this End came. Async-signal-safe.
+    fn pass_before_an_end(&self) -> bool {
         if self
             .state
             .compare_exchange(
@@ -350,13 +374,18 @@ impl MessageGate {
                 Ordering::SeqCst,
                 Ordering::SeqCst,
             )
-            .is_err()
+            .is_ok()
         {
-            while self.state.load(Ordering::SeqCst) == Self::GIVING_BACK {
-                #[cfg(test)]
-                END_HANDLER_PAUSE.waited.store(true, Ordering::SeqCst);
-                std::hint::spin_loop();
+            return false;
+        }
+        loop {
+            let state = self.state.load(Ordering::SeqCst);
+            if state != Self::GIVING_BACK {
+                return state == Self::GIVEN_BACK;
             }
+            #[cfg(test)]
+            END_HANDLER_PAUSE.waited.store(true, Ordering::SeqCst);
+            std::hint::spin_loop();
         }
     }
 
@@ -3089,7 +3118,11 @@ extern "C" fn restore_raw_mode_for_signal(
         if is_end_signal(signal) {
             #[cfg(test)]
             pause_end_handler_for_test(EndHandlerPoint::BeforeTheGate);
-            MESSAGE_GATE.pass_before_an_end();
+            if MESSAGE_GATE.pass_before_an_end() {
+                // Given back just before this End: caught again first, so
+                // that from the record on neither has its earlier action.
+                catch_the_messages_again();
+            }
             #[cfg(test)]
             pause_end_handler_for_test(EndHandlerPoint::AfterTheGate);
             PENDING_END.record(signal);
@@ -3097,6 +3130,18 @@ extern "C" fn restore_raw_mode_for_signal(
         RAW_MODE_SIGNAL_PIPE.notify(signal as u8);
     }
     nix::errno::Errno::set_raw(errno);
+}
+
+/// Puts prismtty's handler back on SIGUSR1 and SIGUSR2, from the handler of
+/// an End that came just after they were given back. A handler, never
+/// SIG_IGN or SIG_DFL: a delivery the kernel chose before this write takes
+/// either the earlier action or this handler, never address 1 (see
+/// `block_messages_on_return`). Async-signal-safe: one sigaction each, with
+/// the struct built on the stack.
+fn catch_the_messages_again() {
+    for signal in [libc::SIGUSR1, libc::SIGUSR2] {
+        let _ = install_session_handler(signal);
+    }
 }
 
 fn terminate_raw_mode_from_signal_state(state: &Mutex<RawModeLifecycle>) -> io::Result<()> {
@@ -6224,7 +6269,7 @@ mod tests {
                 send_to_taker(libc::SIGTERM);
                 holds_within(limit, || pause.held.load(Ordering::SeqCst));
             }
-            super::GiveBackStep::Gated if state == "waiting" => {
+            super::GiveBackStep::Gated if state.starts_with("waiting") => {
                 pause.released.store(true, Ordering::SeqCst);
                 holds_within(limit, || {
                     pause.waited.load(Ordering::SeqCst) || end_recorded()
@@ -6245,6 +6290,16 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(1));
             }
             super::GiveBackStep::Done => {
+                if state == "waiting, held at the record" {
+                    let record = &super::RECORD_PAUSE;
+                    holds_within(limit, || record.held.load(Ordering::SeqCst));
+                    println!(
+                        "held just after the record={} with the messages caught={}",
+                        record.held.load(Ordering::SeqCst),
+                        messages_caught()
+                    );
+                    record.released.store(true, Ordering::SeqCst);
+                }
                 if state != "none" {
                     pause.released.store(true, Ordering::SeqCst);
                     holds_within(limit, end_recorded);
@@ -6265,9 +6320,11 @@ mod tests {
     /// after `stop`'s first check and before the first signal is given back.
     /// Its handler goes on at once in state "before"; in state "waiting" it
     /// is held before the gate and let go once the give-back passed the gate;
-    /// in state "in flight" it is held just past the gate and let go once the
-    /// give-back is done, or, should the give-back pass the gate all the
-    /// same, then. In state "none", no End comes. A message given back after
+    /// state "waiting, held at the record" also holds it just after it
+    /// records the End, prints whether the messages are caught then, and
+    /// lets it go; in state "in flight" it is held just past the gate and let
+    /// go once the give-back is done, or, should the give-back pass the gate
+    /// all the same, then. In state "none", no End comes. A message given back after
     /// an End was recorded is printed, and one is sent, which kills the probe
     /// at its default action; so is one sent right after the record, at the
     /// end of the give-back, before `stop` catches anything again. A thread
@@ -6283,8 +6340,13 @@ mod tests {
             return;
         };
         probe_signals_at_default();
+        if state == "waiting, held at the record" {
+            super::RECORD_PAUSE.at.store(1, Ordering::SeqCst);
+        }
         let point = match state.as_str() {
-            "waiting" => Some(super::EndHandlerPoint::BeforeTheGate),
+            "waiting" | "waiting, held at the record" => {
+                Some(super::EndHandlerPoint::BeforeTheGate)
+            }
             "in flight" => Some(super::EndHandlerPoint::AfterTheGate),
             _ => None,
         };
@@ -6378,6 +6440,7 @@ mod tests {
         for (state, interleaving) in [
             ("before", "held=false waited=false"),
             ("waiting", "held=true waited=true"),
+            ("waiting, held at the record", "held=true waited=true"),
             ("in flight", "held=true waited=false"),
         ] {
             let (status, printed, timed_out) =
@@ -6397,6 +6460,12 @@ mod tests {
                         .contains("after the record, only prismtty's handler on the messages=true")
                     && printed.contains("a SIGUSR1 sent then did not end the process"),
                 "{state}: {status:?} {printed}"
+            );
+            assert!(
+                state != "waiting, held at the record"
+                    || printed
+                        .contains("held just after the record=true with the messages caught=true"),
+                "{state}: an End was recorded while a message kept its earlier action: {printed}"
             );
             assert_eq!(
                 (status.signal(), status.code()),
@@ -6446,6 +6515,7 @@ mod tests {
             super::SessionSignalWatcher::start(Arc::clone(&raw_mode), true).expect("watcher");
         *super::forward_child_lock() = super::ReapState::Reaped(0);
         let before = message_actions();
+        let ours = messages_caught();
         let stop = Arc::new(AtomicBool::new(false));
         let sampler = {
             let stop = Arc::clone(&stop);
@@ -6475,6 +6545,7 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         let changed = sampler.join().expect("sampler");
         let fmt = |actions: [usize; 2]| format!("{:#x},{:#x}", actions[0], actions[1]);
+        println!("prismtty's handler before the End={ours}");
         println!(
             "actions before={} changed to={} after={}",
             fmt(before),
@@ -6509,6 +6580,10 @@ mod tests {
                 "actions before={before} changed to=none after={before}"
             )),
             "the End changed the message actions: {printed}"
+        );
+        assert!(
+            printed.contains("prismtty's handler before the End=true"),
+            "the messages were not caught by prismtty's handler: {printed}"
         );
     }
 
