@@ -1066,6 +1066,9 @@ impl ProfileRuntime {
             // with the previous active profiles so this connection's close is
             // accounted for independently of its parent and later children.
             self.push_frame_with_detection_state(rejected_remote, true);
+            // The frame it replaces saw the prompt in this read; so has this
+            // one, or the exit rule could never be armed in it.
+            self.note_child_prompt();
         }
         // Do not repeatedly reconsider the same hostile banner or failed
         // command after its profile set was rejected by the compiler.
