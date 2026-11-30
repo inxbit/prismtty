@@ -4700,6 +4700,151 @@ mod leave_tests {
         assert_eq!(runtime.stack_len(), 1);
     }
 
+    // C-2b, after the confirming line end (review 86).
+
+    #[test]
+    fn c2b_output_after_the_confirming_line_end_is_read_in_the_parent() {
+        // `ssh sw3` typed first at the parent prompt; the parent writes the
+        // echo, the banner and the new prompt together, in one read or split
+        // anywhere. The banner opens sw3 from sw1 like any banner would.
+        let store = ProfileStore::builtin();
+        let output = b"ssh sw3\r\nArista Networks EOS version 4.31\r\nleaf3#";
+        for keys_first in [true, false] {
+            for split in 0..output.len() {
+                let mut runtime = cisco_then_juniper(&store);
+                exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+                let chunks = reads(output, split);
+                let mut last = None;
+                if keys_first {
+                    runtime.observe_input(b"ssh sw3\r");
+                    for chunk in &chunks {
+                        last = runtime.observe_output(chunk, &store).or(last);
+                    }
+                } else {
+                    // The keys and the Enter are read before the read that
+                    // holds the Enter's line end.
+                    let enter = output.iter().position(|byte| *byte == b'\r').expect("cr");
+                    runtime.observe_input(&output[..enter]);
+                    let mut fed = 0;
+                    for chunk in &chunks {
+                        if fed + chunk.len() > enter && fed <= enter {
+                            runtime.observe_input(b"\r");
+                        }
+                        fed += chunk.len();
+                        last = runtime.observe_output(chunk, &store).or(last);
+                    }
+                }
+                assert_eq!(
+                    runtime.active_profiles(),
+                    names(ARISTA),
+                    "keys first {keys_first}, split at {split}"
+                );
+                assert_eq!(
+                    runtime.stack_len(),
+                    2,
+                    "keys first {keys_first}, split at {split}"
+                );
+                assert_eq!(
+                    last,
+                    Some(names(ARISTA)),
+                    "keys first {keys_first}, split at {split}"
+                );
+            }
+        }
+        // In one read, the switch reported for it is the new device's.
+        let mut runtime = cisco_then_juniper(&store);
+        exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+        runtime.observe_input(b"ssh sw3\r");
+        assert_eq!(runtime.observe_output(output, &store), Some(names(ARISTA)));
+    }
+
+    // C-2b, an empty line at the waiting prompt (review 86).
+
+    #[test]
+    fn c2b_an_empty_line_at_the_waiting_prompt_never_confirms() {
+        // Review 86's witness: still connected, echo off; only Enter is
+        // typed, and the child prints a line end and its own prompt.
+        let store = ProfileStore::builtin();
+        let reply = b"\r\nlab@sw2> ";
+        for split in 0..reply.len() {
+            let mut runtime = cisco_then_juniper_shell(&store);
+            exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+            runtime.observe_input(b"\r");
+            let mut last = None;
+            for chunk in reads(reply, split) {
+                last = runtime.observe_output(chunk, &store).or(last);
+            }
+            assert_eq!(last, None, "split at {split}");
+            assert_child_kept(&mut runtime, &store, JUNIPER);
+            assert_eq!(runtime.stack_len(), 2, "split at {split}");
+        }
+    }
+
+    #[test]
+    fn c2b_after_an_empty_line_the_parent_s_next_prompt_is_the_candidate() {
+        // Enter pressed to see the prompt again: the parent prints a line
+        // end and its prompt. That prompt waits like the first one did; the
+        // next real line confirms it.
+        let store = ProfileStore::builtin();
+        for presses in 1..=3 {
+            let mut runtime = cisco_then_juniper(&store);
+            exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+            for _ in 0..presses {
+                runtime.observe_input(b"\r");
+                assert_eq!(
+                    runtime.observe_output(b"\r\nsw1#", &store),
+                    None,
+                    "{presses}"
+                );
+            }
+            assert_eq!(key(&mut runtime, &store), Some(names(CISCO)), "{presses}");
+            assert_eq!(runtime.stack_len(), 1, "{presses}");
+        }
+        // Keys typed after the empty line but before the next prompt are
+        // typed ahead of it.
+        let mut runtime = cisco_then_juniper(&store);
+        exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+        runtime.observe_input(b"\rshow version\r");
+        runtime.observe_output(b"\r\nsw1#show version\r\nHostname: sw1\r\nsw1#", &store);
+        assert_eq!(runtime.stack_len(), 2);
+    }
+
+    // C-2b, a candidate prompt that fails its echo (review 86).
+
+    #[test]
+    fn c2b_a_line_that_fails_the_echo_leaves_no_parent_prompt_for_what_it_opened() {
+        // Still connected: the child prints the bracket and `sw1#`, then
+        // `ssh sw3` is typed with echo off and the child's output is not its
+        // echo. sw3 is opened from the child; `sw1#` was not its parent's
+        // prompt, so leaving sw3 is not judged against it.
+        let store = ProfileStore::builtin();
+        let mut runtime = cisco_then_juniper(&store);
+        exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+        runtime.observe_input(b"ssh sw3\r");
+        assert_eq!(
+            runtime.observe_output(
+                b"Trying sw3...\r\nArista Networks EOS version 4.31\r\nleaf3#",
+                &store
+            ),
+            Some(names(ARISTA))
+        );
+        assert_eq!(runtime.stack_len(), 3);
+        exit_with(
+            &mut runtime,
+            &store,
+            "\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
+            &[],
+        );
+        assert_eq!(key(&mut runtime, &store), None);
+        assert_eq!(runtime.stack_len(), 3);
+        // The close messages used before still end it.
+        assert_eq!(
+            runtime.observe_output(b"\r\nConnection to sw3 closed.\r\nlab@sw2> ", &store),
+            Some(names(JUNIPER))
+        );
+        assert_eq!(runtime.stack_len(), 2);
+    }
+
     // C-2b, input sequences that are not keys (review 81, must-fix 2).
 
     #[test]
