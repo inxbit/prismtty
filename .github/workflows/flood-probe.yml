@@ -97,7 +97,8 @@ jobs:
             if [ "$got" != "$want" ]; then status=1; git checkout -- src/cli/pty.rs; return; fi
             cargo test --locked --lib -- "$@" > "$out/red-leg-$name.txt" 2>&1
             rc=$?; echo "red leg $name, tests without the fix: exit $rc" | tee -a "$out/summary.txt"
-            [ "$rc" != 0 ] || status=1
+            # Red only when the tests ran and failed, not when the build did.
+            grep -q '^test result: FAILED' "$out/red-leg-$name.txt" || status=1
             grep -E '^test cli|left:|right:|test result|recorded end=|flood: |given back after' "$out/red-leg-$name.txt" | tee -a "$out/summary.txt"
             git checkout -- src/cli/pty.rs
           }
@@ -112,6 +113,19 @@ jobs:
           sed -i -e 's/^        if gate.is_err() {$/        if false { \/\/ gate taken out for the red leg/' src/cli/pty.rs
           red_leg give-back 1 the_messages_are_not_given_back_once_an_end_is_recorded
           exit $status
+      - name: sigaction to SIG_IGN while a flood is delivered
+        if: always()
+        timeout-minutes: 2
+        run: |
+          # On macOS this faults (SIGBUS at the address SIG_IGN) within two
+          # seconds in mode 0; mode 1 swaps between two handlers instead.
+          out="$RUNNER_TEMP/flood-out"
+          mkdir -p "$out"
+          cc -O2 -Wall -pthread -o "$RUNNER_TEMP/sigaction_race" .github/probe/sigaction_race.c
+          for mode in 0 1; do
+            "$RUNNER_TEMP/sigaction_race" "$mode" 3
+            echo "sigaction race, mode $mode: exit $?" | tee -a "$out/summary.txt"
+          done
       - name: Core dumps logged by systemd
         if: always()
         run: |
