@@ -1,7 +1,9 @@
-# Throwaway probe for one CI failure of
-# sigterm_ends_the_session_during_a_flood_of_messages (143 about 0.3 s after
-# SIGTERM). It lives only on the branch probe/flood-ci, which is never
-# merged: pushing that branch runs it. Delete the branch when done.
+# Throwaway probe for the CI failures of
+# sigterm_ends_the_session_during_a_flood_of_messages (143 at the four-second
+# limit). The second run carries the fix of fix/end-under-signal-flood and
+# the test changes of fix/handled-exit-code-test. It lives only on the branch
+# probe/flood-ci, which is never merged: pushing that branch runs it. Delete
+# the branch when done.
 name: Flood probe
 
 on:
@@ -70,7 +72,7 @@ jobs:
           PTY2_TEST_TAG: flood-probe
         run: |
           python3 -I .github/probe/flood_loop.py "$(cat "$RUNNER_TEMP/test-bin")" \
-            "$PWD/target/debug/ptty" "$RUNNER_TEMP/flood-out" 20 150 150
+            "$PWD/target/debug/ptty" "$RUNNER_TEMP/flood-out" 20 150 100 20
       - name: Core dumps logged by systemd
         if: always()
         run: |

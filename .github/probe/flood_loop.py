@@ -5,16 +5,15 @@ merged). Runs, in this order, writing everything under OUT:
 1. the whole pty_signals binary FULL times, as CI runs it;
 2. sigterm_ends_the_session_during_a_flood_of_messages alone ALONE times;
 3. hx_flood2.py against the built ptty, PROBE trials, then the same number
-   with --term-after 0.02, then a quarter of them under strace (--trace);
-4. hx_flood2.py --control (dash under the same flood, no wrapper), PROBE
-   trials;
-then records the runner's core dump settings and every core dump
-systemd-coredump logged during the job (a shell that crashed under the
-flood shows up there), and the end decisions the probe branch's wrapper
-logged.
+   with --term-after 0.02, then 3 under strace (--trace);
+then saves the end decisions the probe branch's wrapper logged and every
+core dump systemd-coredump logged during the job (a shell that crashed
+under the flood shows up there), and last runs
+4. hx_flood2.py --control (dash under the same flood, no wrapper), CONTROL
+   trials.
 
 Each failing run's output is kept. Usage:
-flood_loop.py TEST_BIN PTTY OUT FULL ALONE PROBE
+flood_loop.py TEST_BIN PTTY OUT FULL ALONE PROBE CONTROL
 """
 import json
 import os
@@ -24,7 +23,7 @@ import sys
 import time
 
 TEST_BIN, PTTY, OUT = sys.argv[1], sys.argv[2], sys.argv[3]
-FULL, ALONE, PROBE = (int(value) for value in sys.argv[4:7])
+FULL, ALONE, PROBE, CONTROL = (int(value) for value in sys.argv[4:8])
 FLOOD_TEST = "sigterm_ends_the_session_during_a_flood_of_messages"
 HERE = os.path.dirname(os.path.abspath(__file__))
 os.makedirs(OUT, exist_ok=True)
@@ -87,8 +86,7 @@ tests("full", [TEST_BIN], FULL, timeout=600)
 tests("alone", [TEST_BIN, "--exact", FLOOD_TEST, "--nocapture"], ALONE, timeout=60)
 probe("probe", [], PROBE)
 probe("probe-peak", ["--term-after", "0.02"], PROBE)
-probe("probe-traced", ["--trace", str(max(PROBE // 4, 1))], max(PROBE // 4, 1))
-probe("control", ["--control"], PROBE)
+probe("probe-traced", ["--trace", "3"], 3)
 # The probe branch's wrapper logs each end decision to /tmp/pttydiag/<pid>.log.
 # Every log is kept in one tarball; the ones where the command exited by
 # itself and the end was abrupt anyway, or the session failed after the
@@ -116,3 +114,7 @@ with open(f"{OUT}/coredumps.txt", "w") as handle:
                        f"journalctl --no-pager -t systemd-coredump --since '{job_start}' 2>&1 | tail -n 200"))
 note("core dumps logged during the job: see coredumps.txt; "
      + shell(f"coredumpctl list --no-pager --since '{job_start}' 2>/dev/null | tail -n +2 | wc -l").strip())
+# Last, and short: a directly flooded dash runs its trap only once the flood
+# stops, so each trial takes about 8 s. In run 46361824532 this part ran into
+# the step's timeout, before the diagnostics above were saved.
+probe("control", ["--control"], CONTROL)
