@@ -80,6 +80,53 @@ All notable changes to PrismTTY are documented here.
   device always keeps its colors. Only colors change, with the same
   `--show-profile` exception as above.
 
+## 1.5.3 - 2026-11-30
+
+### Fixed
+
+- In interactive output, complete lines that arrive in the same read as a
+  prompt redrawn with a cursor move can now be colored, as they are when they
+  arrive alone. zsh's right prompt and a device prompt redrawn with `CSI G`
+  are such redraws, and ssh or a slow link often delivers a command's last
+  lines in the same read. Before, any read that held a cursor move was written
+  as it came. PrismTTY colors those lines only when the read ends in text
+  shaped like a prompt, such as `host% ` or `R1# `, on a row whose cursor it
+  can follow, and nothing in the session so far is excluded by the rule in
+  [PROMPT-REDRAW-COLORING.md](https://github.com/inxbit/prismtty/blob/main/PROMPT-REDRAW-COLORING.md),
+  which also lists the controls it follows. It tests the shape of that text,
+  not the shell's actual prompt. Every other such read is written as before.
+  Piped and file output, `profiles test` and the library's
+  `Highlighter::highlight*` are unchanged.
+
+  These keep such reads as they came for the rest of the session:
+  - a control that is not on the list, such as VT52 mode, a soft reset
+    (DECSTR) or a character set designation other than ASCII as G0;
+  - local echo (`--local-echo`);
+  - a program that saves the cursor while a scroll region remains set (even
+    across the full screen) or another state in the document's Followed
+    states table is on, as apt's and dpkg's progress bar does;
+  - a window title or directory holding a character whose UTF-8 form has a
+    byte from 80 to 9F, such as `界` or `❯`;
+  - under a locale that is not UTF-8, any text past ASCII, in the output or
+    in a title; under a UTF-8 locale, text that is not valid UTF-8.
+
+  Known limits:
+  - If a later read moves the cursor back into one of those lines and
+    rewrites only part of it without erasing, the text left untouched keeps
+    its color.
+  - PrismTTY sees only the output that passes through it. A state the
+    terminal was in before PrismTTY started, output another program writes
+    to the terminal directly, and a different terminal attached to the same
+    session later by a tool that does not keep the screen, such as dtach, are
+    not seen. Then a read can move back over those lines and leave color on
+    part of them, or show the added colors as text.
+  - PrismTTY takes a UTF-8 locale to mean that the terminal reads UTF-8. A
+    terminal that reads 8-bit bytes under a UTF-8 locale can take a byte of
+    a character for a control.
+  - A terminal resized after PrismTTY read its size, and before it drew the
+    read, can stop a move at another edge than PrismTTY expected and leave a
+    prompt written over with those lines colored.
+
 ## 1.5.2 - 2026-11-30
 
 ### Fixed

@@ -1,0 +1,55 @@
+name: Dependabot rebase
+
+# Auto-merge cannot update a branch that falls behind main, and branch
+# protection wants up-to-date branches. A branch update pushed with this
+# workflow's token would not start CI, so Dependabot does the rebase. Every
+# hour this asks Dependabot to rebase its own pull requests that are behind,
+# once per head commit, and pauses while a release pull request is open.
+on:
+  schedule:
+    - cron: "23 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rebase:
+    name: Rebase stuck Dependabot PRs
+    if: github.repository == 'inxbit/prismtty'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: write
+    steps:
+      - name: Ask Dependabot to rebase pull requests behind main
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+        run: |
+          releases="$(gh pr list --repo "${REPO}" --state open --limit 100 --json title \
+            --jq '[.[] | select(.title | startswith("Release PrismTTY "))] | length')"
+          if [[ "${releases}" != "0" ]]; then
+            echo "::notice::A release pull request is open; no rebases until it merges."
+            exit 0
+          fi
+          # Unarmed PRs are included: a rebase reruns the auto-merge workflow,
+          # which arms the ones it skipped while a release was open.
+          prs="$(gh pr list --repo "${REPO}" --author app/dependabot --state open \
+            --json number,mergeStateStatus \
+            --jq '.[] | select(.mergeStateStatus == "BEHIND") | .number')"
+          for pr in ${prs}; do
+            # Skip when a rebase was already asked for after the newest commit.
+            # $head below is a jq variable, not a shell one.
+            # shellcheck disable=SC2016
+            asked="$(gh pr view "${pr}" --repo "${REPO}" --json commits,comments \
+              --jq '(.commits[-1].committedDate) as $head
+                | [.comments[] | select(.body == "@dependabot rebase" and .createdAt > $head)]
+                | length')"
+            if [[ "${asked}" != "0" ]]; then
+              echo "#${pr}: rebase already requested for this head"
+              continue
+            fi
+            gh pr comment "${pr}" --repo "${REPO}" --body "@dependabot rebase"
+            echo "#${pr}: rebase requested"
+          done
