@@ -6728,6 +6728,39 @@ mod command_watch_tests {
     }
 
     #[test]
+    fn a_group_seen_with_a_command_s_own_enter_is_that_command_s() {
+        // A busy terminal hands over a line's Enter, its echo and the first
+        // output of the job it starts in one read. The group sampled for
+        // that read runs the new command, not the one before it.
+        let store = ProfileStore::builtin();
+        let mut runtime = cat_long_log(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"", b"laptop% ");
+        let probe = Probe::new();
+        probe.shell_session_alone.set(false);
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Group(JOB + 1),
+                b"sh -c 'echo TWO; read x'\r",
+                b"sh -c 'echo TWO; read x'\r\nTWO\r\n",
+            ),
+            None
+        );
+        // The key that ends it was typed into its job.
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"\r",
+            b"\r\nlaptop% ",
+        );
+        probe.shell_session_alone.set(true);
+        assert_eq!(runtime.confirm_completion(&probe), Some(names(LOCAL)));
+    }
+
+    #[test]
     fn more_than_eight_groups_decline_also_before_the_first_output() {
         // Review 88: eight groups each give a read with no visible output
         // while the command waits for its first output, and the ninth
