@@ -318,6 +318,27 @@ fn pause_after_the_record_for_test() {
     hold_for_test(&RECORD_PAUSE, 1);
 }
 
+/// Test only: when `at` is 1, holds the next handler of an End just past
+/// the gate and any late catch, before the record, as `END_HANDLER_PAUSE`
+/// does at `AfterTheGate`, but armed apart from it, so that one handler can
+/// be held both before and after the gate.
+#[cfg(test)]
+static GATE_EXIT_PAUSE: EndHandlerPause = EndHandlerPause {
+    at: AtomicU8::new(0),
+    held: AtomicBool::new(false),
+    released: AtomicBool::new(false),
+    waited: AtomicBool::new(false),
+};
+
+/// Test only: how many actions `catch_the_messages_again` put back.
+#[cfg(test)]
+static LATE_CATCHES_FOR_TEST: AtomicUsize = AtomicUsize::new(0);
+
+/// Test only: how many SIGUSR1 the handler wrote to the self-pipe, to be
+/// passed on.
+#[cfg(test)]
+static USR1_PASSED_ON_FOR_TEST: AtomicUsize = AtomicUsize::new(0);
+
 /// Async-signal-safe: atomics and the monotonic clock.
 #[cfg(test)]
 fn hold_for_test(pause: &EndHandlerPause, at: u8) {
@@ -3125,7 +3146,13 @@ extern "C" fn restore_raw_mode_for_signal(
             }
             #[cfg(test)]
             pause_end_handler_for_test(EndHandlerPoint::AfterTheGate);
+            #[cfg(test)]
+            hold_for_test(&GATE_EXIT_PAUSE, 1);
             PENDING_END.record(signal);
+        }
+        #[cfg(test)]
+        if signal == libc::SIGUSR1 {
+            USR1_PASSED_ON_FOR_TEST.fetch_add(1, Ordering::SeqCst);
         }
         RAW_MODE_SIGNAL_PIPE.notify(signal as u8);
     }
@@ -3141,6 +3168,8 @@ extern "C" fn restore_raw_mode_for_signal(
 fn catch_the_messages_again() {
     for signal in [libc::SIGUSR1, libc::SIGUSR2] {
         let _ = install_session_handler(signal);
+        #[cfg(test)]
+        LATE_CATCHES_FOR_TEST.fetch_add(1, Ordering::SeqCst);
     }
 }
 
@@ -6255,6 +6284,25 @@ mod tests {
         super::PENDING_END.get().is_some()
     }
 
+    /// The give-back probe's states in which the End comes after the
+    /// give-back: SIGUSR1 inherited ignored with SIGUSR2 caught ("mixed"),
+    /// both inherited ignored, and SIGUSR1 inherited blocked.
+    const LATE_STATES: [&str; 3] = ["mixed", "both ignored", "usr1 blocked"];
+
+    /// The actions SIGUSR1 and SIGUSR2 must have once an End is recorded in
+    /// `give_back_probe`: prismtty's handler, or SIG_IGN for one inherited
+    /// ignored.
+    fn expected_message_actions() -> [usize; 2] {
+        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            super::restore_raw_mode_for_signal;
+        let ours = handler as libc::sighandler_t;
+        match GIVE_BACK_STATE.get().map_or("", String::as_str) {
+            "mixed" => [libc::SIG_IGN, ours],
+            "both ignored" => [libc::SIG_IGN, libc::SIG_IGN],
+            _ => [ours, ours],
+        }
+    }
+
     /// What `give_back_probe` does at each step of the give-back.
     fn act_at_give_back_step(step: super::GiveBackStep) {
         let state = GIVE_BACK_STATE.get().map_or("", String::as_str);
@@ -6290,6 +6338,24 @@ mod tests {
                 std::thread::sleep(Duration::from_secs(1));
             }
             super::GiveBackStep::Done => {
+                if LATE_STATES.contains(&state) {
+                    // The End comes now, after the give-back; it is held
+                    // again past the gate, before the record.
+                    pause.released.store(true, Ordering::SeqCst);
+                    let gate_exit = &super::GATE_EXIT_PAUSE;
+                    holds_within(limit, || gate_exit.held.load(Ordering::SeqCst));
+                    // SAFETY: raise has no memory-safety preconditions.
+                    unsafe {
+                        libc::raise(libc::SIGUSR1);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    println!(
+                        "before the record: usr1 ignored={} usr1 passed on={}",
+                        super::signal_is_ignored(libc::SIGUSR1),
+                        super::USR1_PASSED_ON_FOR_TEST.load(Ordering::SeqCst)
+                    );
+                    gate_exit.released.store(true, Ordering::SeqCst);
+                }
                 if state == "waiting, held at the record" {
                     let record = &super::RECORD_PAUSE;
                     holds_within(limit, || record.held.load(Ordering::SeqCst));
@@ -6324,7 +6390,11 @@ mod tests {
     /// records the End, prints whether the messages are caught then, and
     /// lets it go; in state "in flight" it is held just past the gate and let
     /// go once the give-back is done, or, should the give-back pass the gate
-    /// all the same, then. In state "none", no End comes. A message given back after
+    /// all the same, then. In states "mixed" (SIGUSR1 inherited ignored),
+    /// "both ignored" and "usr1 blocked" (SIGUSR1 inherited blocked in every
+    /// thread), it is held before the gate until the give-back is done and
+    /// again past the gate, where a SIGUSR1 is raised and what it met is
+    /// printed. In state "none", no End comes. A message given back after
     /// an End was recorded is printed, and one is sent, which kills the probe
     /// at its default action; so is one sent right after the record, at the
     /// end of the give-back, before `stop` catches anything again. A thread
@@ -6343,10 +6413,31 @@ mod tests {
         if state == "waiting, held at the record" {
             super::RECORD_PAUSE.at.store(1, Ordering::SeqCst);
         }
-        let point = match state.as_str() {
-            "waiting" | "waiting, held at the record" => {
-                Some(super::EndHandlerPoint::BeforeTheGate)
+        if LATE_STATES.contains(&state.as_str()) {
+            super::GATE_EXIT_PAUSE.at.store(1, Ordering::SeqCst);
+        }
+        // SAFETY: plain signal calls on a stack-local set; only this probe runs in this process,
+        // and no other thread is started yet.
+        unsafe {
+            if state == "mixed" || state == "both ignored" {
+                libc::signal(libc::SIGUSR1, libc::SIG_IGN);
             }
+            if state == "both ignored" {
+                libc::signal(libc::SIGUSR2, libc::SIG_IGN);
+            }
+            if state == "usr1 blocked" {
+                let mut set = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR1);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            }
+        }
+        let point = match state.as_str() {
+            "waiting"
+            | "waiting, held at the record"
+            | "mixed"
+            | "both ignored"
+            | "usr1 blocked" => Some(super::EndHandlerPoint::BeforeTheGate),
             "in flight" => Some(super::EndHandlerPoint::AfterTheGate),
             _ => None,
         };
@@ -6376,7 +6467,7 @@ mod tests {
                 block_messages_here();
                 let until = Instant::now() + Duration::from_secs(10);
                 while sampling.load(Ordering::SeqCst) && Instant::now() < until {
-                    if end_recorded() && !messages_caught() {
+                    if end_recorded() && message_actions() != expected_message_actions() {
                         return false;
                     }
                 }
@@ -6402,7 +6493,11 @@ mod tests {
             super::END_HANDLER_PAUSE.held.load(Ordering::SeqCst),
             super::END_HANDLER_PAUSE.waited.load(Ordering::SeqCst)
         );
-        println!("after the record, only prismtty's handler on the messages={only_ours}");
+        println!("after the record, only the expected actions on the messages={only_ours}");
+        println!(
+            "late catches={}",
+            super::LATE_CATCHES_FOR_TEST.load(Ordering::SeqCst)
+        );
         send_to_taker(libc::SIGUSR1);
         std::thread::sleep(Duration::from_millis(100));
         println!("a SIGUSR1 sent then did not end the process");
@@ -6435,13 +6530,45 @@ mod tests {
                 && status.signal() == Some(libc::SIGUSR1),
             "with no End, the messages were not given back: {status:?} {printed}"
         );
-        // Whether the handler was held, and whether it waited at the gate:
-        // the interleaving each state is for.
-        for (state, interleaving) in [
-            ("before", "held=false waited=false"),
-            ("waiting", "held=true waited=true"),
-            ("waiting, held at the record", "held=true waited=true"),
-            ("in flight", "held=true waited=false"),
+        // Whether the messages are both caught at the end, whether the
+        // handler was held and whether it waited at the gate (the
+        // interleaving each state is for), how many actions the handler of
+        // the End put back on the messages, and for the states where the End
+        // comes after the give-back, what a SIGUSR1 raised between that and
+        // the record met: one inherited ignored must stay ignored and never
+        // be passed on.
+        for (state, caught, interleaving, late_catches, before_the_record) in [
+            ("before", true, "held=false waited=false", 0, None),
+            ("waiting", true, "held=true waited=true", 2, None),
+            (
+                "waiting, held at the record",
+                true,
+                "held=true waited=true",
+                2,
+                None,
+            ),
+            ("in flight", true, "held=true waited=false", 0, None),
+            (
+                "mixed",
+                false,
+                "held=true waited=false",
+                1,
+                Some("usr1 ignored=true usr1 passed on=0"),
+            ),
+            (
+                "both ignored",
+                false,
+                "held=true waited=false",
+                0,
+                Some("usr1 ignored=true usr1 passed on=0"),
+            ),
+            (
+                "usr1 blocked",
+                true,
+                "held=true waited=false",
+                2,
+                Some("usr1 ignored=false usr1 passed on=0"),
+            ),
         ] {
             let (status, printed, timed_out) =
                 run_ending_probe_within("give_back_probe", state, Duration::from_secs(15));
@@ -6454,12 +6581,22 @@ mod tests {
                 "{state}: {status:?} {printed}"
             );
             assert!(
-                printed.contains(&format!("recorded=Some(15) caught=true {interleaving}"))
+                printed.contains(&format!("recorded=Some(15) caught={caught} {interleaving}"))
                     && printed.contains("a SIGUSR1 right after the record did not end the process")
-                    && printed
-                        .contains("after the record, only prismtty's handler on the messages=true")
+                    && printed.contains(
+                        "after the record, only the expected actions on the messages=true"
+                    )
                     && printed.contains("a SIGUSR1 sent then did not end the process"),
                 "{state}: {status:?} {printed}"
+            );
+            assert!(
+                printed.contains(&format!("late catches={late_catches}")),
+                "{state}: the handler of the End put back other actions: {printed}"
+            );
+            assert!(
+                before_the_record
+                    .is_none_or(|line| { printed.contains(&format!("before the record: {line}")) }),
+                "{state}: a message inherited ignored was caught again: {printed}"
             );
             assert!(
                 state != "waiting, held at the record"
