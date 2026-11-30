@@ -214,54 +214,98 @@ fn program_args(_pid: libc::pid_t) -> Option<Vec<u8>> {
     None
 }
 
-/// Whether a process other than `shell` is in `shell`'s session: a job in
-/// the background or stopped, a program in the shell's own group, or
-/// anything a job started that stayed in the session. `None` when the
-/// listing cannot be complete.
+/// Whether `shell` has a job it could bring forward: a living child (in
+/// the background, stopped, disowned, under nohup, any process of a
+/// pipeline), or another process in its own group (a program run with job
+/// control off, or one left there). A zombie can no longer write and does
+/// not count; nor does a process whose parent has exited, in a group of its
+/// own, as a prompt's helper is. `None` when the listing cannot be
+/// complete.
 #[cfg(target_os = "macos")]
-fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
-    // SAFETY: getsid has no memory-safety preconditions.
-    let session = unsafe { libc::getsid(shell) };
-    if session <= 0 {
+fn shell_has_jobs(shell: libc::pid_t) -> Option<bool> {
+    // SAFETY: getpgid has no memory-safety preconditions.
+    let own_group = unsafe { libc::getpgid(shell) };
+    if own_group <= 0 {
         return None;
     }
-    // SAFETY: a null buffer asks only for the number of processes.
-    let count = unsafe { libc::proc_listallpids(std::ptr::null_mut(), 0) };
-    let capacity = usize::try_from(count).ok()?.checked_add(64)?;
-    let mut pids = vec![0 as libc::pid_t; capacity];
-    let size = libc::c_int::try_from(capacity * std::mem::size_of::<libc::pid_t>()).ok()?;
-    // SAFETY: the buffer is writable for the size passed.
-    let listed = unsafe { libc::proc_listallpids(pids.as_mut_ptr().cast(), size) };
-    let listed = usize::try_from(listed).ok()?;
-    if listed == 0 || listed >= capacity {
-        // Nothing listed, or a full buffer that may have been cut short.
+    let children = listed_pids(Listing::Children(shell))?;
+    let members = listed_pids(Listing::Group(own_group))?;
+    if !members.contains(&shell) {
+        // A listing of the shell's group without the shell says nothing.
         return None;
     }
-    pids.truncate(listed);
-    if !pids.contains(&shell) {
-        // A listing without the shell itself says nothing.
-        return None;
-    }
-    for pid in pids.into_iter().filter(|pid| *pid > 0 && *pid != shell) {
-        // SAFETY: as above.
-        let sid = unsafe { libc::getsid(pid) };
-        if sid == session {
-            return Some(true);
-        }
-        // Gone since the listing, or a zombie, which can no longer write:
-        // not in the session. Any other failure is unknown.
-        if sid < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
+    let shell = u32::try_from(shell).ok()?;
+    let own_group = u32::try_from(own_group).ok()?;
+    for pid in children
+        .into_iter()
+        .chain(members)
+        .filter(|pid| *pid > 0 && u32::try_from(*pid).ok() != Some(shell))
+    {
+        // SAFETY: proc_bsdinfo is plain data; zeroes are a valid value.
+        let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+        let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+        // SAFETY: the buffer is `info`, writable for the size passed.
+        let read = unsafe {
+            libc::proc_pidinfo(
+                pid,
+                libc::PROC_PIDTBSDINFO,
+                0,
+                std::ptr::from_mut(&mut info).cast(),
+                size,
+            )
+        };
+        if read != size {
+            // Gone since the listing, or a zombie: no longer a process that
+            // can write. Any other failure is unknown.
+            if read <= 0 && io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
+                continue;
+            }
             return None;
+        }
+        // Asked again: the pid may name another process since the listing.
+        let related = info.pbi_ppid == shell || info.pbi_pgid == own_group;
+        if related && info.pbi_status != libc::SZOMB {
+            return Some(true);
         }
     }
     Some(false)
 }
 
+#[cfg(target_os = "macos")]
+enum Listing {
+    Children(libc::pid_t),
+    Group(libc::pid_t),
+}
+
+/// The pids a libproc listing fills in: asked first how many there may be,
+/// then into a buffer with room to spare. `None` on an error, or a full
+/// buffer, which may have cut the listing short.
+#[cfg(target_os = "macos")]
+fn listed_pids(listing: Listing) -> Option<Vec<libc::pid_t>> {
+    let list = |buffer: *mut libc::c_void, size: libc::c_int| match listing {
+        // SAFETY: `buffer` is null with a size of 0, or writable for `size`
+        // bytes; the calls write no more.
+        Listing::Children(parent) => unsafe { libc::proc_listchildpids(parent, buffer, size) },
+        // SAFETY: as above.
+        Listing::Group(group) => unsafe { libc::proc_listpgrppids(group, buffer, size) },
+    };
+    let count = list(std::ptr::null_mut(), 0);
+    let capacity = usize::try_from(count).ok()?.checked_add(64)?;
+    let mut pids = vec![0 as libc::pid_t; capacity];
+    let size = libc::c_int::try_from(capacity * std::mem::size_of::<libc::pid_t>()).ok()?;
+    let listed = usize::try_from(list(pids.as_mut_ptr().cast(), size)).ok()?;
+    if listed >= capacity {
+        return None;
+    }
+    pids.truncate(listed);
+    Some(pids)
+}
+
 #[cfg(target_os = "linux")]
-fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
-    // SAFETY: getsid has no memory-safety preconditions.
-    let session = unsafe { libc::getsid(shell) };
-    if session <= 0 {
+fn shell_has_jobs(shell: libc::pid_t) -> Option<bool> {
+    // SAFETY: getpgid has no memory-safety preconditions.
+    let own_group = unsafe { libc::getpgid(shell) };
+    if own_group <= 0 {
         return None;
     }
     let mounts = std::fs::read_to_string("/proc/self/mounts").ok()?;
@@ -269,7 +313,7 @@ fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
         return None;
     }
     let mut shell_listed = false;
-    // Any error listing /proc is unknown, not alone.
+    // Any error listing /proc is unknown.
     for entry in std::fs::read_dir("/proc").ok()? {
         let Some(pid) = entry
             .ok()?
@@ -280,10 +324,12 @@ fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
             continue;
         };
         let stat = std::fs::read_to_string(format!("/proc/{pid}/stat"));
-        let in_session = proc_entry_in_session(stat, session)?;
+        let Some((parent, group)) = proc_parent_and_group(stat)? else {
+            continue;
+        };
         if pid == shell {
-            shell_listed = in_session;
-        } else if in_session {
+            shell_listed = true;
+        } else if parent == shell || group == own_group {
             return Some(true);
         }
     }
@@ -291,30 +337,29 @@ fn session_has_other_members(shell: libc::pid_t) -> Option<bool> {
     shell_listed.then_some(false)
 }
 
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn shell_has_jobs(_shell: libc::pid_t) -> Option<bool> {
+    None
+}
+
 /// One `/proc/<pid>/stat` read: the parent and the group of a living
 /// process; `Some(None)` if it has ended or is a zombie, which can no
 /// longer write; `None` if it cannot be read.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn proc_parent_and_group(
-    _stat: std::io::Result<String>,
+    stat: std::io::Result<String>,
 ) -> Option<Option<(libc::pid_t, libc::pid_t)>> {
-    None
-}
-
-/// One `/proc/<pid>/stat` read: whether that process is in `session`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-fn proc_entry_in_session(stat: std::io::Result<String>, session: libc::pid_t) -> Option<bool> {
     match stat {
-        // pid (comm) state ppid pgrp session ...
+        // pid (comm) state ppid pgrp ...
         Ok(stat) => {
             let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
             let state = fields.next()?;
-            let sid = fields.nth(2)?.parse::<libc::pid_t>().ok()?;
-            // A zombie can no longer write: not in the session.
-            Some(!matches!(state, "Z" | "X") && sid == session)
+            let parent = fields.next()?.parse::<libc::pid_t>().ok()?;
+            let group = fields.next()?.parse::<libc::pid_t>().ok()?;
+            Some((!matches!(state, "Z" | "X")).then_some((parent, group)))
         }
         // Gone since the listing.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
         // Unreadable: the listing is not complete.
         Err(_) => None,
     }
@@ -341,11 +386,6 @@ fn proc_mount_hides_processes(mounts: &str) -> bool {
         .split(',')
         .filter_map(|option| option.strip_prefix("hidepid="))
         .any(|value| !matches!(value, "0" | "off"))
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn session_has_other_members(_shell: libc::pid_t) -> Option<bool> {
-    None
 }
 
 impl TerminalProbe for PtyProbe {
@@ -388,7 +428,7 @@ impl TerminalProbe for PtyProbe {
     }
 
     fn shell_alone(&self) -> bool {
-        session_has_other_members(self.shell_pid) == Some(false)
+        shell_has_jobs(self.shell_pid) == Some(false)
     }
 
     /// Records the wrapped pid's program once: its first output means it

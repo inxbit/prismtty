@@ -1021,13 +1021,6 @@ impl ProfileRuntime {
             self.end_command_watch();
             return None;
         }
-        if !probe.shell_alone() {
-            // A job of the shell's session may have printed the prompt or be
-            // brought forward later: one in the background or stopped, or a
-            // program in the shell's own group. The shell's next prompt after
-            // it is gone is checked again.
-            return None;
-        }
         self.shell_owns_terminal();
         if self.active_profiles == self.baseline_profiles && self.stack.is_empty() {
             // Nothing to restore; the next command starts a new watch.
@@ -1040,6 +1033,16 @@ impl ProfileRuntime {
             .groups
             .retain(|group| probe.group_state(*group) != GroupState::Gone);
         if !watch.current_seen || watch.overflow || !watch.groups.is_empty() {
+            return None;
+        }
+        // Asked last: the listing reads every process.
+        if !probe.shell_alone() {
+            // A job the shell can bring forward still runs (in the
+            // background, stopped, disowned, a pipeline's last process), or a
+            // program runs in its own group. The watch stays; while this
+            // prompt still waits, the first key typed at it checks again,
+            // as it would have without the quiet check.
+            self.prompt_candidate = self.prompt_waits();
             return None;
         }
         self.command_watch = None;
@@ -1056,6 +1059,20 @@ impl ProfileRuntime {
         self.clear_output_window();
         self.clear_pending_prompt();
         Some(self.active_profiles.clone())
+    }
+
+    /// The shell owns the terminal and the waiting line ends with the
+    /// watched command's prompt.
+    fn prompt_waits(&self) -> bool {
+        self.foreground == Foreground::Shell
+            && self
+                .command_watch
+                .as_ref()
+                .and_then(|watch| watch.prompt.as_deref())
+                .is_some_and(|prompt| {
+                    self.waiting_line()
+                        .is_some_and(|line| line.ends_with(prompt))
+                })
     }
 
     fn end_command_watch(&mut self) {
@@ -1108,15 +1125,7 @@ impl ProfileRuntime {
             // nothing could tell. Nothing can show its owner gone.
             self.end_command_watch();
         }
-        self.prompt_candidate = self.foreground == Foreground::Shell
-            && self
-                .command_watch
-                .as_ref()
-                .and_then(|watch| watch.prompt.as_deref())
-                .is_some_and(|prompt| {
-                    self.waiting_line()
-                        .is_some_and(|line| line.ends_with(prompt))
-                });
+        self.prompt_candidate = self.prompt_waits();
         self.foreground_at_last_output = self.foreground;
         if transition.is_some() {
             self.transition_rollback.get_or_insert(rollback);
