@@ -5359,81 +5359,100 @@ mod tests {
         );
     }
 
-    /// Starts the signal watcher with a command registered that exits 7 on
-    /// SIGTERM, floods this thread alone with SIGUSR1 and SIGUSR2 while each
-    /// run of their handler lasts about 200 microseconds, so the flood outruns
-    /// the handler whatever the machine, and once it runs at full rate has
-    /// another thread take SIGTERM. This thread then does what the main thread
-    /// does at a normal end: it waits for the watcher's outcome, works for a
-    /// while, and claims the exit with the command's 7. A thread the flood
-    /// still holds in the handler cannot, and the limit ends the process with
-    /// 128 plus SIGTERM at four seconds.
-    #[test]
-    fn end_under_flood_probe() {
-        use std::sync::atomic::AtomicU64;
+    /// As `run_ending_probe`, but the probe is killed if it has not ended
+    /// within `limit`; the last value says whether it had to be.
+    fn run_ending_probe_within(
+        probe: &str,
+        state: &str,
+        limit: Duration,
+    ) -> (std::process::ExitStatus, String, bool) {
+        use std::io::Read;
 
-        if probe_state("end_under_flood_probe").is_none() {
-            return;
-        }
-        let messages = |set: &mut libc::sigset_t| {
-            // SAFETY: `set` is a valid, exclusively borrowed sigset_t.
-            unsafe {
-                libc::sigemptyset(set);
-                libc::sigaddset(set, libc::SIGUSR1);
-                libc::sigaddset(set, libc::SIGUSR2);
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                &format!("{module}::{probe}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, format!("{probe}:{state}"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run the probe");
+        let until = Instant::now() + limit;
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the probe") {
+                break status;
             }
+            if Instant::now() >= until {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait().expect("reap the probe");
+            }
+            std::thread::sleep(Duration::from_millis(10));
         };
-        // The signals this probe relies on at their default and unblocked,
-        // whatever the runner left, before the watcher catches them.
-        // SAFETY: plain signal calls on a stack-local signal set; only this probe runs in this
+        let mut printed = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut printed);
+        }
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut printed);
+        }
+        (status, printed, timed_out)
+    }
+
+    /// In a probe: SIGTERM, SIGUSR1 and SIGUSR2 at their default and
+    /// unblocked in this thread, whatever the runner left, before the
+    /// watcher catches them.
+    fn probe_signals_at_default() {
+        // SAFETY: plain signal calls on a stack-local signal set; only the probe runs in this
         // process.
         unsafe {
             let mut set = std::mem::zeroed::<libc::sigset_t>();
-            messages(&mut set);
-            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigemptyset(&mut set);
             for signal in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+                libc::sigaddset(&mut set, signal);
                 libc::signal(signal, libc::SIG_DFL);
             }
             libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
         }
-        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
-        let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
-        let ready = tempfile::NamedTempFile::new().expect("ready marker");
-        let ready_path = ready.path().to_path_buf();
-        std::fs::remove_file(&ready_path).expect("remove the marker");
-        // Nothing goes to the command's terminal, which nobody reads: on macOS
-        // the exit of a session leader waits for its unread output (here the
-        // shell's report of its sleep killed by SIGTERM).
-        let script = format!(
-            "exec > /dev/null 2>&1; trap '' USR1 USR2; trap 'exit 7' TERM; echo > '{}'; \
-             while :; do sleep 0.05; done",
-            ready_path.display()
-        );
-        let (child, _pty) = spawn_command("sh", &["-c", &script]);
-        let pid = child.process_id().expect("command pid") as libc::pid_t;
-        super::set_forward_child_pid(pid);
-        let until = Instant::now() + Duration::from_secs(5);
-        while !ready_path.exists() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(ready_path.exists(), "the command never set its traps");
+    }
 
+    /// Blocks SIGUSR1 and SIGUSR2 in the calling thread, so that a flood
+    /// sent to another thread stays there.
+    fn block_messages_here() {
+        // SAFETY: a stack-local signal set.
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::sigaddset(&mut set, libc::SIGUSR2);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+    }
+
+    /// The probes' flood: two threads, each blocking the messages itself,
+    /// send SIGUSR1 or SIGUSR2 to the calling thread alone as fast as they
+    /// can, until `stop` is set or three seconds have passed. Each run of
+    /// the message handler is made to last about 200 microseconds, so the
+    /// flood outruns it whatever the machine. Returns the count of sends,
+    /// which the senders keep up to date.
+    fn flood_this_thread(stop: &Arc<AtomicBool>) -> Arc<std::sync::atomic::AtomicU64> {
         super::SLOW_MESSAGE_HANDLER.store(true, Ordering::SeqCst);
         // SAFETY: pthread_self has no preconditions.
         let target = unsafe { libc::pthread_self() } as usize;
-        let sent = Arc::new(AtomicU64::new(0));
+        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
         for kind in [libc::SIGUSR1, libc::SIGUSR2] {
-            let sent = Arc::clone(&sent);
+            let (sent, stop) = (Arc::clone(&sent), Arc::clone(stop));
             std::thread::spawn(move || {
-                // SAFETY: a stack-local signal set; blocking the messages here keeps the
-                // flood on its target.
-                unsafe {
-                    let mut set = std::mem::zeroed::<libc::sigset_t>();
-                    messages(&mut set);
-                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-                }
-                let until = Instant::now() + Duration::from_secs(10);
-                while Instant::now() < until {
+                block_messages_here();
+                let until = Instant::now() + Duration::from_secs(3);
+                while !stop.load(Ordering::Relaxed) && Instant::now() < until {
                     // SAFETY: `target` is the probe's thread, which lives until the process
                     // exits.
                     unsafe {
@@ -5443,28 +5462,71 @@ mod tests {
                 }
             });
         }
+        sent
+    }
+
+    /// Starts the signal watcher with a command registered that exits 7 on
+    /// SIGTERM, floods this thread (see `flood_this_thread`), and once 10,000
+    /// messages are sent has another thread take SIGTERM. That thread prints
+    /// how many were sent before SIGTERM and in the 200 ms after it. This
+    /// thread does what the main thread does at a normal end: it waits for
+    /// the watcher's outcome, works for 100 ms, and claims the exit with the
+    /// command's 7. A thread the flood still holds in the handler cannot,
+    /// and the limit ends the process with 128 plus SIGTERM at four seconds.
+    /// Its state is a folder the parent owns, for the command's marker.
+    #[test]
+    fn end_under_flood_probe() {
+        let Some(folder) = probe_state("end_under_flood_probe") else {
+            return;
+        };
+        probe_signals_at_default();
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
+        let ready_path = std::path::Path::new(&folder).join("ready");
+        // Nothing goes to the command's terminal, which nobody reads: on macOS
+        // the exit of a session leader waits for its unread output (here the
+        // shell's report of its sleep killed by SIGTERM). The loop ends by
+        // itself after ten seconds.
+        let script = format!(
+            "exec > /dev/null 2>&1; trap '' USR1 USR2; trap 'exit 7' TERM; echo > '{}'; \
+             i=0; while [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done",
+            ready_path.display()
+        );
+        let (child, _pty) = spawn_command("sh", &["-c", &script]);
+        let pid = child.process_id().expect("command pid") as libc::pid_t;
+        super::set_forward_child_pid(pid);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !ready_path.exists() {
+            println!("the command never set its traps");
+            std::process::exit(3);
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let sent = flood_this_thread(&stop);
+        let reported = Arc::new(AtomicBool::new(false));
         {
-            let sent = Arc::clone(&sent);
+            let (sent, reported) = (Arc::clone(&sent), Arc::clone(&reported));
             std::thread::spawn(move || {
-                // SAFETY: as above; this thread takes SIGTERM, not the flood.
-                unsafe {
-                    let mut set = std::mem::zeroed::<libc::sigset_t>();
-                    messages(&mut set);
-                    libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
-                }
-                let until = Instant::now() + Duration::from_secs(5);
-                while sent.load(Ordering::Relaxed) < 100_000 && Instant::now() < until {
+                block_messages_here();
+                let until = Instant::now() + Duration::from_secs(3);
+                while sent.load(Ordering::Relaxed) < 10_000 && Instant::now() < until {
                     std::thread::sleep(Duration::from_millis(1));
                 }
-                println!(
-                    "flood at full rate: {} messages sent before SIGTERM",
-                    sent.load(Ordering::Relaxed)
-                );
+                let before = sent.load(Ordering::Relaxed);
                 // SAFETY: raise has no memory-safety preconditions; SIGTERM is caught by the
                 // watcher's handler.
                 unsafe {
                     libc::raise(libc::SIGTERM);
                 }
+                std::thread::sleep(Duration::from_millis(200));
+                println!(
+                    "flood: {before} messages sent before SIGTERM, {} in the 200 ms after",
+                    sent.load(Ordering::Relaxed) - before
+                );
+                reported.store(true, Ordering::SeqCst);
             });
         }
         let started = Instant::now();
@@ -5472,10 +5534,19 @@ mod tests {
             if let Some(outcome) = super::published_end_outcome() {
                 break outcome;
             }
+            if started.elapsed() > Duration::from_secs(8) {
+                println!("no outcome was published");
+                std::process::exit(3);
+            }
             std::thread::sleep(Duration::from_millis(1));
         };
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(2));
+        }
+        stop.store(true, Ordering::SeqCst);
+        let until = Instant::now() + Duration::from_secs(2);
+        while !reported.load(Ordering::SeqCst) && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
         }
         if outcome.owner == super::EndOwner::NormalEnd
             && super::claim_exit(super::EXIT_AFTER_NORMAL_END)
@@ -5491,17 +5562,33 @@ mod tests {
     }
 
     // An End cannot be held up by a flood of messages that outruns their
-    // handler on the thread that finishes the session: once the End is taken
-    // they are no longer handled, so the normal end goes on and the command's
-    // code is returned, not the limit's 128 plus the signal.
+    // handler on the thread that finishes the session: once the End is
+    // recorded they are no longer handled, so the normal end goes on and the
+    // command's code is returned, not the limit's 128 plus the signal. The
+    // flood must have run on across SIGTERM for the run to say so.
     #[test]
     fn a_flood_of_messages_cannot_hold_up_the_normal_end() {
         use std::os::unix::process::ExitStatusExt;
 
-        let (status, printed) = run_ending_probe("end_under_flood_probe", "flood");
+        let folder = tempfile::tempdir().expect("probe folder");
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "end_under_flood_probe",
+            folder.path().to_str().expect("UTF-8 path"),
+            Duration::from_secs(15),
+        );
+        assert!(!timed_out, "the probe did not end within 15 s: {printed}");
+        let counts: Vec<u64> = printed
+            .lines()
+            .find_map(|line| line.split_once("flood: "))
+            .map(|(_, rest)| {
+                rest.split_whitespace()
+                    .filter_map(|word| word.trim_end_matches(',').parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
         assert!(
-            printed.contains("flood at full rate"),
-            "the flood never ran at full rate: {status:?} {printed}"
+            counts.len() >= 2 && counts[0] >= 10_000 && counts[1] > 0,
+            "the flood did not run on across SIGTERM (sent before, after): {counts:?} {printed}"
         );
         assert_eq!(
             (status.signal(), status.code()),
