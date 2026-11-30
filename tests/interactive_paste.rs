@@ -1594,11 +1594,11 @@ fn prompt_background_ends_where_the_program_ends_it() {
 }
 
 /// How a test puts prismtty on a terminal: `Stdout` makes the PTY its
-/// standard output and a file that holds the output of `printf` its input,
-/// which prismtty gets whole in its first read (8 KiB; a read from a regular
-/// file returns every byte asked for that is there); `Wrapped` runs the
-/// command under `ptty`, which reads it from a PTY of its own, in reads that
-/// can fall anywhere.
+/// standard output and a file that holds the output of `printf` its input.
+/// The inputs here are short, fit prismtty's 8 KiB read buffer and are
+/// written whole before prismtty starts, so on these local files its first
+/// read gets all of them. `Wrapped` runs the command under `ptty`, which
+/// reads it from a PTY of its own, in reads that can fall anywhere.
 #[derive(Clone, Copy, Debug)]
 enum OnPty {
     Stdout,
