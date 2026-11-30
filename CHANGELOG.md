@@ -47,6 +47,103 @@ All notable changes to PrismTTY are documented here.
     read, can stop a move at another edge than PrismTTY expected and leave a
     prompt written over with those lines colored.
 
+## 1.5.2 - 2026-11-30
+
+### Fixed
+
+- Leaving a device that you reached from another device can now return to the
+  first device's colors, where PrismTTY used to keep the colors of the device
+  you left. In short: after `exit`, `quit`, `logout` or Ctrl-D on the inner
+  device, the colors return when the outer device's prompt is back and the
+  first command you type there is shown as you typed it. If that first command
+  is edited or recalled (Backspace, Tab, an arrow key, a history recall), the
+  colors stay as before. The exact conditions follow. It watches for two
+  exchanges:
+
+  - After you type or paste `exit`, `quit` or `logout`, or press Ctrl-D on an
+    empty line, on a device you opened by typing `ssh`, `mosh` or `telnet` on
+    another device, the output shows `[Connection to NAME closed by foreign
+    host]`, where NAME is the host you typed in that command, and the first
+    prompt after it is exactly the prompt you were at when you opened that
+    connection. The exit line may be edited with Backspace or Ctrl-U; a line
+    edited with the arrow keys, Tab, Ctrl-W or another control key, or
+    recalled from history, does not count. The prompt must end within the
+    first 512 bytes after the echo of your exit line (for Ctrl-D, after the
+    `exit` or `logout` line the device shows for it, if any), counting bytes
+    as the terminal receives them, escape sequences not counted. The close
+    line and the prompt must come within 3 seconds of PrismTTY handling the
+    Enter or the Ctrl-D.
+
+    A prompt shown as a complete line confirms at once, unless it follows an
+    Enter alone (see below). A prompt waiting for input confirms only when the
+    next line you type there, with at least one character before its Enter, is
+    followed by exactly those bytes: from your first key to your Enter, every
+    byte the terminal shows (escape sequences not counted) is the next byte you
+    typed, and the Enter is matched by a carriage return or a line feed. The
+    colors change at that line end. The prompt line and the part of that first
+    command shown before its line end are drawn in the colors of the device you
+    left; an echo that arrives in the same read as its line end, as in a paste,
+    is drawn in the parent's colors. Everything after that line end, in the
+    same read or later, is read in the parent's colors like any other output,
+    so a banner there switches to the next device; if that device's rules
+    cannot be built, the return still stands and the parent's colors are drawn.
+    Pasted text counts as typed; arrow keys, focus reports and paste markers
+    are not keys and are ignored. Once the prompt waits, the line may be typed
+    later than 3 seconds if no other output comes first. A line of 512 bytes or
+    more before its Enter keeps the colors.
+
+    An Enter alone at the waiting prompt does not confirm. The parent prompt
+    shown again for it, as a complete line or as the next waiting prompt, does
+    not confirm either; the next line you type at that waiting prompt confirms
+    it as above. After an empty line, the output is bounded by the 512 bytes,
+    still counted from the end of the echo of your exit line (the bracket and
+    everything shown since count), not by the 3 seconds. PrismTTY treats a line
+    that is not followed by its echo as typed at the device you are still on: a
+    connection that line opens is not judged against that prompt later. So is
+    the next line typed at that prompt after Ctrl-C or Ctrl-D ended the line,
+    unless the device showed a new line first; this ends when a connection
+    opens or closes.
+
+  - After Ctrl-] and `quit` (or `q`, `qu`, `qui`) in telnet, the output shows
+    telnet's own `telnet> quit` line (or `telnet> q`, `telnet> qu`, `telnet>
+    qui`), ending after your Enter and within 4,096 bytes of the Ctrl-], and
+    the first non-blank line after it is `Connection closed.` or `Connection
+    closed`, starting within 256 bytes of the end of that line. This rule has
+    these byte bounds and no time limit. Every telnet you went through must
+    have announced its escape character (`Escape character is '^]'.`). The
+    first telnet that announced `^]` is closed, with every device you opened
+    from it, and a close message printed before telnet's line cancels the
+    exchange.
+
+  Missed, so the colors stay as before: a close shown after 3 seconds or past
+  512 bytes; a close after you typed ahead of the parent prompt; at a waiting
+  parent prompt, Backspace, Ctrl-U, Tab, a first Ctrl-C (which prints `^C`) or
+  another control key, output that is not the echo of what you typed (a log
+  message, a redraw, a completion, a history recall, or an arrow key or paste
+  marker shown as `^[[A` or `^[[200~`), and a parent that does not echo what
+  you type (`--local-echo` does not count: its echo is not the device's
+  output); a parent prompt that changed (configuration mode, a clock or status
+  in the prompt); a telnet that printed no escape announcement, a custom
+  escape (`-e`, `-E`, `-r`, or another announced character), telnet's `close`,
+  `!` and `z`; and a telnet whose connection drops with a bare `Connection
+  closed.` line, which a still-connected telnet session can also print. The
+  clock is checked when PrismTTY reads output, so a stopped or very slow
+  session can also miss a close.
+
+  Outside these two exchanges, the close messages PrismTTY already recognized,
+  such as `Connection to NAME closed.`, `Connection closed by foreign host.`
+  or a `logout` line, still end a connection as before.
+
+  PrismTTY trusts these lines. A device, or a logout script on it, that prints
+  the same lines while you are still connected, for example a saved session
+  log or a configuration that holds the parent prompt as a line, switches the
+  colors early; so does a device that, still connected, shows the bracket and
+  the exact parent prompt and then exactly the bytes you type and a line end,
+  whether it echoes them or prints the same bytes by chance. The echo cannot
+  show which program printed it. Only colors change, with one exception: with
+  `--show-profile` and a stderr that nobody reads, the read that confirms the
+  switch waits until stderr drains, and terminal output waits with it.
+
 ## 1.5.1 - 2026-11-27
 
 ### Fixed
