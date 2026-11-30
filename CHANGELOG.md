@@ -38,7 +38,7 @@ All notable changes to PrismTTY are documented here.
     to the next device. Pasted text counts as typed; arrow keys, focus reports
     and paste markers are not keys and are ignored. Once the prompt waits, the
     line may be typed later than 3 seconds if no other output comes first. A
-    line longer than 512 bytes keeps the colors.
+    line of 512 bytes or more before its Enter keeps the colors.
 
     An Enter alone at the waiting prompt does not confirm. The parent prompt
     shown again for it, as a complete line or as the next waiting prompt, does

@@ -4849,6 +4849,50 @@ mod leave_tests {
         assert_eq!(runtime.stack_len(), 2);
     }
 
+    #[test]
+    fn c2b_the_line_match_holds_across_utf8_splits_the_cap_and_a_second_line() {
+        let store = ProfileStore::builtin();
+        // A UTF-8 character typed byte by byte, its echo split between its
+        // bytes.
+        let typed = "sh \u{e9}\r".as_bytes();
+        let echo = "sh \u{e9}\r\nsw1#".as_bytes();
+        for split in 0..echo.len() {
+            let mut runtime = cisco_then_juniper(&store);
+            exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+            for byte in typed {
+                runtime.observe_input(&[*byte]);
+            }
+            let mut last = None;
+            for chunk in reads(echo, split) {
+                last = runtime.observe_output(chunk, &store).or(last);
+            }
+            assert_eq!(last, Some(names(CISCO)), "split at {split}");
+        }
+        // A line of 511 bytes and its Enter confirms; at 512 bytes there is
+        // no room left for the Enter.
+        for (length, returns) in [(511, true), (512, false)] {
+            let mut runtime = cisco_then_juniper(&store);
+            exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+            let line = "s".repeat(length);
+            runtime.observe_input(format!("{line}\r").as_bytes());
+            let last = runtime.observe_output(format!("{line}\r\nsw1#").as_bytes(), &store);
+            assert_eq!(last, returns.then(|| names(CISCO)), "{length} bytes");
+        }
+        // A second line typed before the first one's echo: the first one
+        // decides, and the second is the parent's next command.
+        let mut runtime = cisco_then_juniper(&store);
+        exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+        runtime.observe_input(b"show clock\rshow version\r");
+        assert_eq!(
+            runtime.observe_output(
+                b"show clock\r\n12:00\r\nsw1#show version\r\nHostname: sw1\r\nsw1#",
+                &store
+            ),
+            Some(names(CISCO))
+        );
+        assert_eq!(runtime.stack_len(), 1);
+    }
+
     // C-2b, an empty line at the waiting prompt (review 86).
 
     #[test]
