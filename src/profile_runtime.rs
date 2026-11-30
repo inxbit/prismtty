@@ -4980,6 +4980,178 @@ mod leave_tests {
         assert_eq!(runtime.stack_len(), 2);
     }
 
+    // C-2b, a switch rejected in the confirming read (review 87, must-fix 1).
+
+    /// Feeds one read the way the stream does when Arista's rules cannot be
+    /// built: that switch is rejected, any other one accepted.
+    fn observe_rejecting_arista(runtime: &mut ProfileRuntime, store: &ProfileStore, chunk: &[u8]) {
+        match runtime.observe_output(chunk, store) {
+            Some(profiles) if profiles == names(ARISTA) => runtime.reject_transition(),
+            Some(_) => runtime.accept_transition(),
+            None => {}
+        }
+    }
+
+    #[test]
+    fn c2b_a_rejected_switch_after_the_return_keeps_the_return() {
+        // `ssh sw3` typed first at the parent prompt; its echo, the banner
+        // and the prompt come in one read or split anywhere, and Arista's
+        // rules cannot be built. Rolling back that switch keeps the return:
+        // each split ends as the same output does after a plain `ssh sw3`
+        // typed at sw1, with sw3 open and unresolved on sw1.
+        let store = ProfileStore::builtin();
+        let output = b"ssh sw3\r\nArista Networks EOS version 4.31\r\nleaf3#";
+        let enter = output.iter().position(|byte| *byte == b'\r').expect("cr");
+        for split in 0..output.len() {
+            let chunks = reads(output, split);
+            let mut plain = local(&store);
+            step(&mut plain, &store, "ssh sw1", &["Cisco IOS Software\nsw1#"]);
+            plain.observe_input(b"ssh sw3\r");
+            for chunk in &chunks {
+                observe_rejecting_arista(&mut plain, &store, chunk);
+            }
+            assert_eq!(plain.active_profiles(), names(CISCO), "split at {split}");
+            for keys_first in [true, false] {
+                let mut runtime = cisco_then_juniper(&store);
+                exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+                if keys_first {
+                    runtime.observe_input(b"ssh sw3\r");
+                } else {
+                    runtime.observe_input(&output[..enter]);
+                }
+                let mut fed = 0;
+                for chunk in &chunks {
+                    if !keys_first && fed <= enter && fed + chunk.len() > enter {
+                        runtime.observe_input(b"\r");
+                    }
+                    fed += chunk.len();
+                    observe_rejecting_arista(&mut runtime, &store, chunk);
+                }
+                let case = format!("keys first {keys_first}, split at {split}");
+                assert_eq!(runtime.active_profiles(), names(CISCO), "{case}");
+                assert_eq!(runtime.stack_len(), plain.stack_len(), "{case}");
+            }
+        }
+        // In one read: sw2 is gone and sw3 is open on sw1, in sw1's colors.
+        // Leaving sw3 either way returns to sw1, and leaving sw1 to the
+        // laptop.
+        for bracket in [false, true] {
+            let mut runtime = cisco_then_juniper(&store);
+            exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+            runtime.observe_input(b"ssh sw3\r");
+            observe_rejecting_arista(&mut runtime, &store, output);
+            assert_eq!(runtime.active_profiles(), names(CISCO));
+            assert_eq!(runtime.stack_len(), 2);
+            if bracket {
+                exit_with(
+                    &mut runtime,
+                    &store,
+                    "\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
+                    &[],
+                );
+                assert_eq!(key(&mut runtime, &store), None, "sw3 had sw1's colors");
+            } else {
+                exit_with(
+                    &mut runtime,
+                    &store,
+                    "\r\nConnection to sw3 closed.\r\nsw1#",
+                    &[],
+                );
+            }
+            assert_eq!(runtime.active_profiles(), names(CISCO), "bracket {bracket}");
+            assert_eq!(runtime.stack_len(), 1, "bracket {bracket}");
+            assert_eq!(
+                step(
+                    &mut runtime,
+                    &store,
+                    "exit",
+                    &["Connection to sw1 closed.\nuser@laptop:~$ "]
+                ),
+                Some(names(LOCAL)),
+                "bracket {bracket}"
+            );
+            assert_eq!(runtime.stack_len(), 0, "bracket {bracket}");
+        }
+    }
+
+    // C-2b, how long a failed candidate is distrusted (review 87, must-fix 2).
+
+    /// After the genuine reply, `prefix` (input and output in turn), then
+    /// `ssh sw3` opens Arista and is left with the bracket and `sw1#`.
+    /// Returns the profiles and the stack length at the end.
+    fn open_and_leave_sw3(prefix: &[(&[u8], &[u8])]) -> (Vec<String>, usize) {
+        let store = ProfileStore::builtin();
+        let mut runtime = cisco_then_juniper(&store);
+        exit_with(&mut runtime, &store, &genuine_reply(), &[]);
+        at_parent_prompt(&mut runtime, &store, prefix);
+        step(
+            &mut runtime,
+            &store,
+            "ssh sw3",
+            &["Arista Networks EOS version 4.31\nleaf3#"],
+        );
+        assert_eq!(runtime.active_profiles(), names(ARISTA));
+        exit_with(
+            &mut runtime,
+            &store,
+            "\r\n[Connection to sw3 closed by foreign host]\r\nsw1#",
+            &[],
+        );
+        key(&mut runtime, &store);
+        (runtime.active_profiles(), runtime.stack_len())
+    }
+
+    #[test]
+    fn c2b_a_failed_candidate_is_distrusted_until_its_line_or_its_connection_ends() {
+        // Review 87's sequence: `s` echoed at the waiting prompt, Ctrl-C and
+        // the parent's new prompt, then an ordinary close of sw2. sw3 is
+        // opened from sw1, and its bracket return is read.
+        let close = &b"\r\nConnection to sw2 closed.\r\nsw1#"[..];
+        assert_eq!(
+            open_and_leave_sw3(&[(b"s", b"s"), (b"\x03", b"^C\r\nsw1#"), (b"", close)]),
+            (names(CISCO), 1)
+        );
+        // Each way a line can fail and end ends as the same keys and output
+        // without the failed line do.
+        type Exchange<'a> = &'a [(&'a [u8], &'a [u8])];
+        let cases: [(&str, Exchange, Exchange); 3] = [
+            (
+                "Ctrl-C and a new prompt",
+                &[(b"s", b"s"), (b"\x03", b"^C\r\nsw1#")],
+                &[(b"\x03", b"^C\r\nsw1#")],
+            ),
+            (
+                "Backspace, then Ctrl-D and a new prompt",
+                &[
+                    (b"s", b"s"),
+                    (b"\x7f", b"\x08 \x08"),
+                    (b"\x04", b"\r\nsw1#"),
+                ],
+                &[(b"\x04", b"\r\nsw1#")],
+            ),
+            (
+                "Ctrl-U, then an ordinary close of sw2",
+                &[(b"s", b"s"), (b"\x15", b"\x08 \x08"), (b"", close)],
+                &[(b"", close)],
+            ),
+        ];
+        for (name, failed, without) in cases {
+            assert_eq!(
+                open_and_leave_sw3(failed),
+                open_and_leave_sw3(without),
+                "{name}"
+            );
+        }
+        // Still connected: a key not echoed, Ctrl-C, and nothing shown
+        // before `ssh sw3` is typed. That line starts at the same failed
+        // candidate, so sw3, opened from sw2, gets no parent prompt, and
+        // the bracket and `sw1#` from it do not end it.
+        assert_eq!(
+            open_and_leave_sw3(&[(b"s", b""), (b"\x03", b"")]),
+            (names(ARISTA), 3)
+        );
+    }
+
     // C-2b, input sequences that are not keys (review 81, must-fix 2).
 
     #[test]
