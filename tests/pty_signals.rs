@@ -5125,6 +5125,27 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
         run.output()
     );
     assert!(sent > 0, "the flood sent nothing");
+    // A wrapper that died by a fault crashed: never an end the checks below
+    // can explain away.
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let fault = [
+            libc::SIGBUS,
+            libc::SIGSEGV,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+            libc::SIGABRT,
+            libc::SIGSYS,
+        ];
+        assert!(
+            !status.core_dumped()
+                && !status
+                    .signal()
+                    .is_some_and(|signal| fault.contains(&signal)),
+            "the wrapper crashed under the flood: {seen}"
+        );
+    }
     assert!(
         ended.is_some(),
         "the wrapper did not end during the flood: {seen}"
