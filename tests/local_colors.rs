@@ -29,6 +29,8 @@ printf '%s' "$prompt"
 while IFS= read -r line; do
   case "$line" in
     exit)
+      # With CLOSE_GATE set, the close waits until the test opens that FIFO.
+      if [ -n "$CLOSE_GATE" ]; then IFS= read -r _ < "$CLOSE_GATE_FILE"; fi
       # With SAME_READ_CLOSE set, the close line and the laptop's prompt in
       # one write, as one read may bring both.
       if [ -n "$SAME_READ_CLOSE" ]; then
@@ -42,10 +44,6 @@ while IFS= read -r line; do
 done
 "#;
 
-/// `cat`, then a moment more in the foreground, so its output is read
-/// while its job owns the terminal.
-const SLOWCAT: &str = "#!/bin/sh\ncat \"$@\"\nsleep 1\n";
-
 /// Design review 85's client: it leaves its job (fork and setsid, or a
 /// double fork that execs), keeps the terminal, prints the laptop's prompt
 /// and answers a command sent through a FIFO.
@@ -53,7 +51,6 @@ const DETACHED_CLIENT: &str = r#"#!/usr/bin/env python3
 import os
 import select
 import sys
-import time
 
 fifo = os.environ['DETACHED_COMMAND_FILE']
 if sys.argv[1:] != ['worker']:
@@ -77,14 +74,14 @@ with open(os.environ['DETACHED_PID_FILE'], 'w') as handle:
 
 prompt = 'laptop% ' if os.environ['SHELL_KIND'] == 'zsh' else 'laptop$ '
 input_fd = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
-time.sleep(0.10)
 os.write(1, prompt.encode())
-if select.select([input_fd], [], [], 8.0)[0]:
+# The test sends its command when it is ready; the bound only ends the
+# client if the test stopped without ending it.
+if select.select([input_fd], [], [], 300.0)[0]:
     command = os.read(input_fd, 256)
     if b'show version' in command:
         os.write(1, b'Hostname: sw1\r\n')
         os.write(1, prompt.encode())
-        time.sleep(0.5)
 os.close(input_fd)
 "#;
 
@@ -129,11 +126,7 @@ impl Session {
         let dir = tempfile::tempdir().expect("scratch");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
-        for (name, body) in [
-            ("ssh", FAKE_SSH),
-            ("slowcat", SLOWCAT),
-            ("detached-client", DETACHED_CLIENT),
-        ] {
+        for (name, body) in [("ssh", FAKE_SSH), ("detached-client", DETACHED_CLIENT)] {
             let path = bin.join(name);
             std::fs::write(&path, body).expect("fake writes");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
@@ -169,6 +162,7 @@ impl Session {
         builder.env("DETACHED_COMMAND_FILE", dir.path().join("detached.fifo"));
         builder.env("DETACHED_PID_FILE", dir.path().join("detached.pid"));
         builder.env("DETACHED_MODE", detached_mode);
+        builder.env("CLOSE_GATE_FILE", close_gate(dir.path()));
         for (name, value) in env {
             builder.env(name, value);
         }
@@ -281,6 +275,41 @@ impl Session {
     fn prompts(&self) -> usize {
         self.text().matches(self.prompt()).count()
     }
+
+    /// Lets the fake client's `exit` go on: with `CLOSE_GATE` set it waits
+    /// at the FIFO `close.gate` until this opens it, so what the test typed
+    /// before is typed before the close.
+    fn open_close_gate(&self) {
+        let gate = self.dir.path().join("close.gate");
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let mut opened = loop {
+            match std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&gate)
+            {
+                Ok(file) => break file,
+                Err(error) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "{}: the client never waited at the gate: {error}",
+                        self.name()
+                    );
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+        };
+        opened.write_all(b"go\n").expect("open the gate");
+    }
+}
+
+/// Makes the FIFO a fake client's close waits at when `CLOSE_GATE` is set.
+fn close_gate(dir: &Path) -> PathBuf {
+    let gate = dir.join("close.gate");
+    let path = std::ffi::CString::new(gate.as_os_str().as_encoded_bytes()).expect("path");
+    // SAFETY: `path` is a valid NUL-terminated path in the test's scratch.
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+    gate
 }
 
 fn report_list(text: &str) -> Vec<String> {
@@ -409,7 +438,8 @@ fn a_device_client_that_stops_itself_keeps_its_colors() {
         session.wait_for("Device client suspended", 1);
         session.wait_for(session.prompt(), prompts + 3);
         session.type_keys(b"fg\r");
-        thread::sleep(Duration::from_millis(500));
+        // Resumed, the client shows its prompt again and reads the keys.
+        session.wait_for(session.prompt(), prompts + 4);
         session.type_keys(b"show version\r");
         session.wait_for("Hostname: sw1", 1);
         assert_eq!(
@@ -433,7 +463,9 @@ fn known_limit_a_client_that_detaches_from_its_job_is_colored_as_local_output() 
         for (kind, shell) in shells() {
             let mut session = Session::start(kind, &shell, mode);
             let prompts = session.prompts();
-            session.type_keys(b"slowcat long.log; detached-client\r");
+            // The log is larger than the terminal holds, so cat is still
+            // writing, its job owning the terminal, when the switch is read.
+            session.type_keys(b"cat long.log; detached-client\r");
             // The shell's prompt and the client's copy of it.
             session.wait_for(session.prompt(), prompts + 2);
             let deadline = Instant::now() + WAIT_LIMIT;
@@ -475,38 +507,57 @@ fn known_limit_a_client_that_detaches_from_its_job_is_colored_as_local_output() 
 fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
     // The alias hides `ssh` from PrismTTY, so the watch sees the client's
     // job; profile-leave's close messages see its close line. The close
-    // line and a prompt come in one write, and the next command is typed
-    // before the shell's prompt is back. The colors change back once.
-    for (kind, shell) in shells() {
-        let mut session = Session::start_with(kind, &shell, "single", &[("SAME_READ_CLOSE", "1")]);
-        let prompts = session.prompts();
-        session.run("alias sw='ssh sw1'", prompts + 1);
-        session.type_keys(b"sw\r");
-        session.wait_for("lab@sw1> ", 1);
-        session.type_keys(b"show version\r");
-        session.wait_for("Hostname: sw1", 1);
-        assert_eq!(
-            session.profile_before("Hostname: sw1"),
-            "generic, juniper",
-            "{}: {:?}",
-            session.name(),
-            session.reports()
-        );
-        session.wait_for("lab@sw1> ", 2);
-        session.type_keys(b"exit\recho NEXT$((40+2))\r");
-        session.wait_for("NEXT42", 1);
-        assert_eq!(
-            session.profile_before("NEXT42"),
-            "generic",
-            "{}: {:?}",
-            session.name(),
-            session.reports()
-        );
-        let reports = session.reports();
-        let after = &reports[reports
-            .iter()
-            .position(|report| report == "generic, juniper")
-            .expect("juniper")..];
-        assert_eq!(after, ["generic, juniper", "generic"], "{}", session.name());
+    // line and a prompt come in one write, with the next command typed
+    // before the shell's prompt is back or at it: the client's close
+    // waits at a gate until the test has typed what it types first. The
+    // colors change back once.
+    for typed_ahead in [true, false] {
+        for (kind, shell) in shells() {
+            let mut session = Session::start_with(
+                kind,
+                &shell,
+                "single",
+                &[("SAME_READ_CLOSE", "1"), ("CLOSE_GATE", "1")],
+            );
+            let name = format!("{} typed ahead {typed_ahead}", session.name());
+            let prompts = session.prompts();
+            session.run("alias sw='ssh sw1'", prompts + 1);
+            session.type_keys(b"sw\r");
+            session.wait_for("lab@sw1> ", 1);
+            session.type_keys(b"show version\r");
+            session.wait_for("Hostname: sw1", 1);
+            assert_eq!(
+                session.profile_before("Hostname: sw1"),
+                "generic, juniper",
+                "{name}: {:?}",
+                session.reports()
+            );
+            session.wait_for("lab@sw1> ", 2);
+            session.type_keys(b"exit\r");
+            if typed_ahead {
+                // Shown by the terminal as typed while the client reads.
+                session.type_keys(b"echo NEXT$((40+2))\r");
+                session.wait_for("NEXT$((40+2))", 1);
+                session.open_close_gate();
+            } else {
+                session.open_close_gate();
+                // The client's copy of the prompt and the shell's own.
+                session.wait_for(session.prompt(), prompts + 3);
+                session.type_keys(b"echo NEXT$((40+2))\r");
+            }
+            session.wait_for("NEXT42", 1);
+            assert_eq!(
+                session.profile_before("NEXT42"),
+                "generic",
+                "{name}: {:?}",
+                session.reports()
+            );
+            let reports = session.reports();
+            let after = &reports[reports
+                .iter()
+                .position(|report| report == "generic, juniper")
+                .expect("juniper")..];
+            assert_eq!(after, ["generic, juniper", "generic"], "{name}");
+        }
     }
 }
