@@ -176,6 +176,8 @@ struct Session {
     output: Arc<Mutex<Vec<u8>>>,
     dir: tempfile::TempDir,
     kind: Kind,
+    /// Set for a traced session: stops its process recorder.
+    recording: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 impl Session {
@@ -186,6 +188,23 @@ impl Session {
     }
 
     fn start_with(kind: Kind, shell: &Path, detached_mode: &str, env: &[(&str, &str)]) -> Self {
+        Self::start_inner(kind, shell, detached_mode, env, false)
+    }
+
+    /// Like `start`, with `--trace-io` and a recorder of the shell's
+    /// children, groups and sessions. When the test fails, both files are
+    /// copied to `LOCAL_COLORS_KEEP` if that names a directory.
+    fn start_traced(kind: Kind, shell: &Path) -> Self {
+        Self::start_inner(kind, shell, "single", &[], true)
+    }
+
+    fn start_inner(
+        kind: Kind,
+        shell: &Path,
+        detached_mode: &str,
+        env: &[(&str, &str)],
+        traced: bool,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("scratch");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
@@ -244,6 +263,10 @@ impl Session {
         for (name, value) in env {
             builder.env(name, value);
         }
+        if traced {
+            builder.arg("--trace-io");
+            builder.arg(dir.path().join("trace.log"));
+        }
         builder.args(["--show-profile", "--config"]);
         builder.arg(&config);
         builder.arg("--");
@@ -276,12 +299,17 @@ impl Session {
                 sink.lock().expect("output").extend_from_slice(&buf[..read]);
             }
         });
+        let recording = traced.then(|| {
+            let wrapper = child.process_id().expect("the wrapper's pid");
+            record_processes(wrapper, dir.path().join("processes.log"))
+        });
         let session = Self {
             child,
             writer,
             output,
             dir,
             kind,
+            recording,
         };
         session.wait_for(session.prompt(), 1);
         session
@@ -570,8 +598,93 @@ fn report_list(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Every 20 ms, while the session runs: the wrapped shell's children and
+/// the members of its group, each with its parent, group, session and
+/// state, written when they change, with the milliseconds since the
+/// recorder started (within a few ms of the wrapper's own trace clock).
+fn record_processes(wrapper: u32, log: PathBuf) -> Arc<std::sync::atomic::AtomicBool> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let running = Arc::new(AtomicBool::new(true));
+    let still = Arc::clone(&running);
+    thread::spawn(move || {
+        let start = Instant::now();
+        let mut file = std::fs::File::create(&log).expect("process log");
+        let mut last = String::new();
+        let mut shell = None;
+        while still.load(Ordering::Relaxed) {
+            let listing = std::process::Command::new("ps")
+                .args(["-axo", "pid=,ppid=,pgid=,stat=,comm="])
+                .output()
+                .map(|out| String::from_utf8_lossy(&out.stdout).into_owned())
+                .unwrap_or_default();
+            let rows: Vec<Vec<&str>> = listing
+                .lines()
+                .map(|line| line.split_whitespace().collect::<Vec<_>>())
+                .filter(|fields| fields.len() >= 5)
+                .collect();
+            if shell.is_none() {
+                shell = rows
+                    .iter()
+                    .find(|fields| fields[1] == wrapper.to_string())
+                    .map(|fields| fields[0].to_string());
+            }
+            if let Some(shell) = &shell {
+                let mut now = String::new();
+                for fields in rows
+                    .iter()
+                    .filter(|fields| fields[1] == *shell || fields[2] == *shell)
+                {
+                    let pid: libc::pid_t = fields[0].parse().unwrap_or(0);
+                    // SAFETY: getsid has no memory-safety preconditions.
+                    let sid = unsafe { libc::getsid(pid) };
+                    now.push_str(&format!(
+                        " [pid {} ppid {} pgid {} sid {sid} {} {}]",
+                        fields[0], fields[1], fields[2], fields[3], fields[4]
+                    ));
+                }
+                if now != last {
+                    let _ = writeln!(
+                        file,
+                        "{:>7} ms shell {shell}:{}",
+                        start.elapsed().as_millis(),
+                        if now.is_empty() { " none" } else { &now }
+                    );
+                    last = now;
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    });
+    running
+}
+
 impl Drop for Session {
     fn drop(&mut self) {
+        if let Some(recording) = &self.recording {
+            recording.store(false, std::sync::atomic::Ordering::Relaxed);
+            // A failed test keeps its trace, its process log and its screen.
+            if thread::panicking() {
+                if let Some(keep) = std::env::var_os("LOCAL_COLORS_KEEP") {
+                    let keep = PathBuf::from(keep);
+                    let test = thread::current()
+                        .name()
+                        .unwrap_or("test")
+                        .replace(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_', "-");
+                    let stamp = format!("{test}-{}-{}", self.name(), std::process::id());
+                    for file in ["trace.log", "processes.log"] {
+                        let _ = std::fs::copy(
+                            self.dir.path().join(file),
+                            keep.join(format!("{stamp}-{file}")),
+                        );
+                    }
+                    let _ = std::fs::write(keep.join(format!("{stamp}-screen.txt")), self.text());
+                    eprintln!(
+                        "kept the failed session's files in {} as {stamp}-*",
+                        keep.display()
+                    );
+                }
+            }
+        }
         // The detached client ends itself; end it here if a test stopped
         // before it did. It is this test's own process.
         if let Ok(pid) = std::fs::read_to_string(self.dir.path().join("detached.pid")) {
@@ -891,7 +1004,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
 fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
     for form in ["silent", "disown", "nohup", "stopped"] {
         for (kind, shell) in shells() {
-            let mut session = Session::start(kind, &shell, "single");
+            let mut session = Session::start_traced(kind, &shell);
             let name = format!("{} {form}", session.name());
             let prompts = session.prompts();
             match form {
@@ -998,7 +1111,7 @@ fn a_client_put_in_the_background_after_the_restore_gets_its_colors() {
 #[test]
 fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
     for (kind, shell) in shells() {
-        let mut session = Session::start(kind, &shell, "single");
+        let mut session = Session::start_traced(kind, &shell);
         // Started in the background, as a prompt starts its helper: never
         // in the foreground.
         session.run_until("helper & echo HELPED", "HELPED");
@@ -1009,9 +1122,10 @@ fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
         assert_eq!(
             session.profile_before("NEXT42"),
             "generic",
-            "{}: {:?}",
+            "{}: {:?}; output: {:?}",
             session.name(),
-            session.reports()
+            session.reports(),
+            session.tail()
         );
     }
 }
