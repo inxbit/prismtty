@@ -4914,11 +4914,12 @@ fn an_unhandled_usr1_ends_the_command_and_the_session_as_any_command_death() {
     );
 }
 
-/// The command handles SIGUSR1 by writing a line and SIGTERM by exiting 7.
+/// The command handles SIGUSR1 and SIGUSR2 by writing a line each, and
+/// SIGTERM by writing `term` and exiting 7.
 fn message_counting_script() -> String {
     format!(
         "trap 'echo x >> \"$SCRATCH/got\"' USR1; trap 'echo y >> \"$SCRATCH/got\"' USR2; \
-         trap 'exit 7' TERM; echo READY; {IDLE}"
+         trap 'echo term > \"$SCRATCH/term\"; exit 7' TERM; echo READY; {IDLE}"
     )
 }
 
@@ -5015,7 +5016,10 @@ fn a_burst_of_messages_coalesces_and_the_session_goes_on() {
 }
 
 /// SIGTERM ends the session while messages keep arriving: the end is not
-/// queued behind them.
+/// queued behind them. The command's one child, its idle `sleep`, dies from
+/// the SIGTERM at once (no core dump), so the command runs its trap and
+/// exits 7 well inside the wrapper's two-second grace, and the wrapper must
+/// return that 7. The test checks each step and says which one failed.
 #[test]
 fn sigterm_ends_the_session_during_a_flood_of_messages() {
     use std::os::unix::process::ExitStatusExt;
@@ -5028,21 +5032,55 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
     thread::sleep(Duration::from_millis(500));
     let term_sent = Instant::now();
     send(pid, libc::SIGTERM);
-    let ended = wait_for_condition(Duration::from_secs(8), || has_exited(pid));
-    let took = term_sent.elapsed();
+    let mut trap_ran = None;
+    let mut ended = None;
+    let mut seen_trap = |at: Duration| {
+        if trap_ran.is_none() && scratch.path("term").exists() {
+            trap_ran = Some(at);
+        }
+    };
+    while term_sent.elapsed() < Duration::from_secs(8) {
+        seen_trap(term_sent.elapsed());
+        if has_exited(pid) {
+            let at = term_sent.elapsed();
+            // A marker written just before this check is seen here, by `at`.
+            seen_trap(at);
+            ended = Some(at);
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
     let sent = flood.stop();
     let status = run.wait(Duration::from_secs(5));
-    assert!(ended, "the wrapper did not end during the flood");
+    let seen = format!(
+        "after {sent} messages ({} handled), the command's trap ran {trap_ran:?} and the \
+         wrapper ended {ended:?} after SIGTERM with {status:?}: {:?}",
+        lines_in(&scratch, "got"),
+        run.output()
+    );
     assert!(sent > 0, "the flood sent nothing");
+    assert!(
+        ended.is_some(),
+        "the wrapper did not end during the flood: {seen}"
+    );
+    assert!(
+        trap_ran.is_some(),
+        "the command never ran its SIGTERM trap: {seen}"
+    );
+    assert!(
+        trap_ran.is_some_and(|at| at < HANDLED_BY),
+        "the command ran its SIGTERM trap too close to the wrapper's two-second grace \
+         to owe its code: {seen}"
+    );
     assert_eq!(
         (status.signal(), status.code()),
         (None, Some(7)),
-        "after {sent} messages: {:?}",
-        run.output()
+        "the command exited 7 by itself within {HANDLED_BY:?} of SIGTERM, and the wrapper \
+         did not return that 7: {seen}"
     );
     assert!(
-        took < Duration::from_secs(5),
-        "the end took {took:?} during the flood"
+        ended.is_some_and(|at| at < Duration::from_secs(5)),
+        "the end took too long during the flood: {seen}"
     );
 }
 
