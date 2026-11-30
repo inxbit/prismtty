@@ -5504,6 +5504,65 @@ mod tests {
         assert!(printed.contains("normal end done"), "{printed}");
     }
 
+    /// Catches SIGTERM, SIGUSR1 and SIGUSR2 with prismtty's handler, as a
+    /// session does, runs `catch_signals_again` on them as `stop` does when
+    /// an End is recorded while they were being given back, and prints what
+    /// each is set to then.
+    #[test]
+    fn catch_again_probe() {
+        if probe_state("catch_again_probe").is_none() {
+            return;
+        }
+        let handlers: Vec<_> = [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2]
+            .into_iter()
+            .map(|signal| {
+                let previous = super::install_signal_handler(
+                    signal,
+                    super::restore_raw_mode_for_signal,
+                    libc::SA_RESTART,
+                )
+                .expect("catch");
+                (signal, previous)
+            })
+            .collect();
+        super::catch_signals_again(&handlers);
+        let state = |signal| {
+            // SAFETY: sigaction is a plain C struct that the query fills.
+            let mut current = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            // SAFETY: a null new action only queries; `current` is valid for the call.
+            unsafe {
+                libc::sigaction(signal, std::ptr::null(), &mut current);
+            }
+            if current.sa_sigaction == libc::SIG_IGN {
+                "ignored"
+            } else if current.sa_sigaction == libc::SIG_DFL {
+                "default"
+            } else {
+                "caught"
+            }
+        };
+        println!(
+            "term={} usr1={} usr2={}",
+            state(libc::SIGTERM),
+            state(libc::SIGUSR1),
+            state(libc::SIGUSR2)
+        );
+    }
+
+    // An End recorded while the session gave its signals back puts
+    // prismtty's handler back on the ending signals, and leaves SIGUSR1 and
+    // SIGUSR2 ignored, as taking an End does: an End the watcher took just
+    // before must not have its messages caught again, where a flood of them
+    // would keep the stopping thread in their handler.
+    #[test]
+    fn catching_the_signals_again_leaves_the_messages_ignored() {
+        let printed = run_probe("catch_again_probe", "after the give-back");
+        assert!(
+            printed.contains("term=caught usr1=ignored usr2=ignored"),
+            "{printed}"
+        );
+    }
+
     // When the limit ends the process, the 1.4.0 SIGINT rule still holds: a
     // SIGINT that PrismTTY was sent and that killed the command ends PrismTTY
     // by SIGINT; with any other signal it exits with 128 plus that signal.
