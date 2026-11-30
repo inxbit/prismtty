@@ -1758,6 +1758,37 @@ fn pty_strings_are_judged_as_a_utf8_terminal_reads_them_review_82() {
     }
 }
 
+/// A stray raw C1 byte earlier in the session keeps a later read that would
+/// be promoted on the bypass, in either locale: in an 8-bit one the byte is
+/// a control off the table, in a UTF-8 one it is text that is not UTF-8.
+/// Either way the reads are written as they came, as 1.5.3 writes them.
+/// Without the byte the same read is colored.
+#[test]
+fn pty_reads_after_a_stray_raw_c1_byte_stay_on_the_bypass_in_either_locale() {
+    let read: &[u8] = b"error\r\n\x1b[1GR1# ";
+    for lang in ["en_US.UTF-8", "C"] {
+        let bypassed: [(&str, &[&[u8]]); 2] = [
+            ("a raw 9B", &[b"x\x9b1m y\r\n", read]),
+            ("a raw 90 in front of text", &[b"\x90text\x9c\r\n", read]),
+        ];
+        for (name, reads) in bypassed {
+            let run = pty_reads_in(lang, 5, 40, &[], reads);
+            assert_eq!(
+                run.renders,
+                reads.concat(),
+                "{name}, {lang}: {:?}",
+                String::from_utf8_lossy(&run.renders)
+            );
+        }
+        let run = pty_reads_in(lang, 5, 40, &[], &[b"x y\r\n", read]);
+        assert!(
+            contains(&run.renders, b"\x1b[38;2;255;0;0merror"),
+            "no stray byte, {lang}: {:?}",
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
+}
+
 /// With `--local-echo` PrismTTY writes typed bytes to the terminal outside
 /// the highlighter, where the guard does not see them, so no read is
 /// promoted in that session.
