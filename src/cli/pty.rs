@@ -5672,45 +5672,113 @@ mod tests {
     }
 
     /// The probes' flood: two threads, each blocking the messages itself,
-    /// send SIGUSR1 or SIGUSR2 to the calling thread alone as fast as they
-    /// can, until `stop` is set or six seconds have passed: longer than the
-    /// four-second limit, so that a flood that holds the thread is still on
-    /// when the limit ends the process, instead of letting go first. Each
-    /// run of the message handler is made to last about 200 microseconds, so
-    /// the flood outruns it whatever the machine. Returns the count of sends,
-    /// which the senders keep up to date.
-    fn flood_this_thread(stop: &Arc<AtomicBool>) -> Arc<std::sync::atomic::AtomicU64> {
-        super::SLOW_MESSAGE_HANDLER.store(true, Ordering::SeqCst);
-        // SAFETY: pthread_self has no preconditions.
-        let target = unsafe { libc::pthread_self() } as usize;
-        let sent = Arc::new(std::sync::atomic::AtomicU64::new(0));
-        for kind in [libc::SIGUSR1, libc::SIGUSR2] {
-            let (sent, stop) = (Arc::clone(&sent), Arc::clone(stop));
-            std::thread::spawn(move || {
-                block_messages_here();
-                let until = Instant::now() + Duration::from_secs(6);
-                while !stop.load(Ordering::Relaxed) && Instant::now() < until {
-                    // SAFETY: `target` is the probe's thread, which lives until the process
-                    // exits.
-                    unsafe {
-                        libc::pthread_kill(target as libc::pthread_t, kind);
-                    }
-                    sent.fetch_add(1, Ordering::Relaxed);
-                }
-            });
+    /// send SIGUSR1 or SIGUSR2 to one thread alone as fast as they can,
+    /// until it is stopped or gives up. Each run of the message handler is
+    /// made to last about 200 microseconds, so the flood outruns it whatever
+    /// the machine, and a thread it lands on can do nothing else: so every
+    /// thread a probe needs is started before the flood. The senders keep
+    /// the count of sends up to date.
+    #[derive(Clone)]
+    struct Flood {
+        stop: Arc<AtomicBool>,
+        sent: Arc<std::sync::atomic::AtomicU64>,
+        /// When the senders give up, in milliseconds after `start`.
+        give_up_ms: Arc<std::sync::atomic::AtomicU64>,
+        start: Instant,
+    }
+
+    impl Flood {
+        /// A flood not yet aimed, which gives up ten seconds after it is
+        /// made unless told otherwise.
+        fn new() -> Self {
+            Self {
+                stop: Arc::new(AtomicBool::new(false)),
+                sent: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                give_up_ms: Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
+                start: Instant::now(),
+            }
         }
-        sent
+
+        /// Starts the senders, aimed at the calling thread.
+        fn aim_at_this_thread(&self) {
+            super::SLOW_MESSAGE_HANDLER.store(true, Ordering::SeqCst);
+            // SAFETY: pthread_self has no preconditions.
+            let target = unsafe { libc::pthread_self() } as usize;
+            for kind in [libc::SIGUSR1, libc::SIGUSR2] {
+                let flood = self.clone();
+                std::thread::spawn(move || {
+                    block_messages_here();
+                    while !flood.stop.load(Ordering::Relaxed)
+                        && flood.start.elapsed().as_millis()
+                            < u128::from(flood.give_up_ms.load(Ordering::Relaxed))
+                    {
+                        // SAFETY: `target` is the probe's thread, which lives until the process
+                        // exits.
+                        unsafe {
+                            libc::pthread_kill(target as libc::pthread_t, kind);
+                        }
+                        flood.sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+
+        fn sent(&self) -> u64 {
+            self.sent.load(Ordering::Relaxed)
+        }
+
+        /// Keeps the flood on for `time` from now, unless it is stopped.
+        fn go_on_for(&self, time: Duration) {
+            let until = (self.start.elapsed() + time).as_millis();
+            self.give_up_ms
+                .store(u64::try_from(until).unwrap_or(u64::MAX), Ordering::SeqCst);
+        }
+
+        fn stop(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The reporter thread of the flood probes: waits for 10,000 sends (five
+    /// seconds at most) and then for `settle`, keeps the flood on for eight
+    /// more seconds, twice the four-second limit, so that a flood that holds
+    /// a thread is still on when the limit ends the process instead of
+    /// letting go first, and takes SIGTERM. Returns the count of sends
+    /// before SIGTERM. Blocks the messages itself, so the flood never lands
+    /// on it.
+    fn send_sigterm_into(flood: &Flood, settle: Duration) -> u64 {
+        block_messages_here();
+        let until = Instant::now() + Duration::from_secs(5);
+        while flood.sent() < 10_000 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(settle);
+        flood.go_on_for(Duration::from_secs(8));
+        let before = flood.sent();
+        // SAFETY: raise has no memory-safety preconditions; SIGTERM is caught by the
+        // watcher's handler.
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        before
     }
 
     /// Starts the signal watcher with a command registered that exits 7 on
-    /// SIGTERM, floods this thread (see `flood_this_thread`), and once 10,000
-    /// messages are sent has another thread take SIGTERM. That thread prints
-    /// how many were sent before SIGTERM and in the 200 ms after it. This
-    /// thread does what the main thread does at a normal end: it waits for
-    /// the watcher's outcome, works for 100 ms, and claims the exit with the
-    /// command's 7. A thread the flood still holds in the handler cannot,
-    /// and the limit ends the process with 128 plus SIGTERM at four seconds.
-    /// Its state is a folder the parent owns, for the command's marker.
+    /// SIGTERM, floods this thread (see `Flood`), and once 10,000 messages
+    /// are sent has another thread, started before the flood, take SIGTERM
+    /// (see `send_sigterm_into`). That thread prints how many were sent
+    /// before SIGTERM and in the 200 ms after it. This thread does what the
+    /// main thread does at a normal end: it waits for the watcher's outcome,
+    /// works for 100 ms, and claims the exit with the command's 7, then
+    /// waits for that report (five seconds at most) and exits. A thread the
+    /// flood still holds in the handler cannot, and the limit ends the
+    /// process with 128 plus SIGTERM at four seconds. Its state is a folder
+    /// the parent owns, for the command's marker.
+    ///
+    /// Timing: a runner too slow for 10,000 sends in five seconds fails the
+    /// run on its counts. Without the fix, only a stall of the limit's own
+    /// thread past the flood's eight seconds after SIGTERM could let the
+    /// held thread recover and the run pass.
     #[test]
     fn end_under_flood_probe() {
         let Some(folder) = probe_state("end_under_flood_probe") else {
@@ -5723,7 +5791,8 @@ mod tests {
         // Nothing goes to the command's terminal, which nobody reads: on macOS
         // the exit of a session leader waits for its unread output (here the
         // shell's report of its sleep killed by SIGTERM). The loop ends by
-        // itself after ten seconds.
+        // itself after 200 sleeps of 0.05 s, about ten seconds, more under
+        // load; a probe the parent kills can leave it running until then.
         let script = format!(
             "exec > /dev/null 2>&1; trap '' USR1 USR2; trap 'exit 7' TERM; echo > '{}'; \
              i=0; while [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done",
@@ -5741,31 +5810,21 @@ mod tests {
             std::process::exit(3);
         }
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let sent = flood_this_thread(&stop);
+        let flood = Flood::new();
         let reported = Arc::new(AtomicBool::new(false));
         {
-            let (sent, reported) = (Arc::clone(&sent), Arc::clone(&reported));
+            let (flood, reported) = (flood.clone(), Arc::clone(&reported));
             std::thread::spawn(move || {
-                block_messages_here();
-                let until = Instant::now() + Duration::from_secs(3);
-                while sent.load(Ordering::Relaxed) < 10_000 && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                let before = sent.load(Ordering::Relaxed);
-                // SAFETY: raise has no memory-safety preconditions; SIGTERM is caught by the
-                // watcher's handler.
-                unsafe {
-                    libc::raise(libc::SIGTERM);
-                }
+                let before = send_sigterm_into(&flood, Duration::ZERO);
                 std::thread::sleep(Duration::from_millis(200));
                 println!(
                     "flood: {before} messages sent before SIGTERM, {} in the 200 ms after",
-                    sent.load(Ordering::Relaxed) - before
+                    flood.sent() - before
                 );
                 reported.store(true, Ordering::SeqCst);
             });
         }
+        flood.aim_at_this_thread();
         let started = Instant::now();
         let outcome = loop {
             if let Some(outcome) = super::published_end_outcome() {
@@ -5780,18 +5839,14 @@ mod tests {
         for _ in 0..50 {
             std::thread::sleep(Duration::from_millis(2));
         }
-        stop.store(true, Ordering::SeqCst);
-        let until = Instant::now() + Duration::from_secs(2);
-        while !reported.load(Ordering::SeqCst) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        flood.stop();
         if outcome.owner == super::EndOwner::NormalEnd
             && super::claim_exit(super::EXIT_AFTER_NORMAL_END)
         {
-            println!(
-                "normal end done {:?} after the flood began",
-                started.elapsed()
-            );
+            let done = started.elapsed();
+            // The exit is claimed, so the limit no longer ends the process.
+            holds_within(Duration::from_secs(5), || reported.load(Ordering::SeqCst));
+            println!("normal end done {done:?} after the flood began");
             std::process::exit(7);
         }
         println!("outcome {outcome:?}");
@@ -5837,13 +5892,14 @@ mod tests {
 
     /// Starts the signal watcher and holds the reap lock on this thread, as
     /// the main thread does while it reaps the command or cleans up after a
-    /// failure, while this thread is flooded (see `flood_this_thread`). The
-    /// watcher, passing a queued message on, waits for that lock. Another
-    /// thread then takes SIGTERM and prints, 300 ms later, whether the End
-    /// was recorded, whether the watcher could take it, and whether SIGUSR1
-    /// and SIGUSR2 were ignored by then. It then stops the flood and lets
-    /// this thread release the lock; with no command registered, the End
-    /// then ends the process with 128 plus SIGTERM.
+    /// failure, while this thread is flooded (see `Flood`). The watcher,
+    /// passing a queued message on, waits for that lock. Another thread,
+    /// started before the flood, then takes SIGTERM (see `send_sigterm_into`)
+    /// and prints, 300 ms later, whether the End was recorded, whether the
+    /// watcher could take it, and whether SIGUSR1 and SIGUSR2 were ignored by
+    /// then. It then stops the flood and lets this thread release the lock;
+    /// with no command registered, the End then ends the process with 128
+    /// plus SIGTERM.
     #[test]
     fn end_recorded_while_the_reap_lock_is_held_probe() {
         if probe_state("end_recorded_while_the_reap_lock_is_held_probe").is_none() {
@@ -5853,25 +5909,16 @@ mod tests {
         let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
         let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
         let release = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
         let reap_lock = super::forward_child_lock();
-        let sent = flood_this_thread(&stop);
+        let flood = Flood::new();
         {
-            let (sent, stop, release) =
-                (Arc::clone(&sent), Arc::clone(&stop), Arc::clone(&release));
+            let (flood, release) = (flood.clone(), Arc::clone(&release));
             std::thread::spawn(move || {
-                block_messages_here();
-                let until = Instant::now() + Duration::from_secs(3);
-                while sent.load(Ordering::Relaxed) < 10_000 && Instant::now() < until {
-                    std::thread::sleep(Duration::from_millis(1));
-                }
-                // The watcher has bytes to pass on by now and waits for the lock.
-                std::thread::sleep(Duration::from_millis(100));
-                // SAFETY: raise has no memory-safety preconditions; SIGTERM is caught by the
-                // watcher's handler.
-                unsafe {
-                    libc::raise(libc::SIGTERM);
-                }
+                // The watcher has bytes to pass on 300 ms after 10,000 sends
+                // and waits for the lock. One that has not reached it by then
+                // takes the End, and the run fails on `taken` rather than
+                // passing.
+                send_sigterm_into(&flood, Duration::from_millis(300));
                 std::thread::sleep(Duration::from_millis(300));
                 println!(
                     "recorded end={:?} taken={} ignored={}",
@@ -5879,14 +5926,12 @@ mod tests {
                     super::PENDING_END.taken.load(Ordering::SeqCst),
                     messages_ignored()
                 );
-                stop.store(true, Ordering::SeqCst);
+                flood.stop();
                 release.store(true, Ordering::SeqCst);
             });
         }
-        let until = Instant::now() + Duration::from_secs(5);
-        while !release.load(Ordering::SeqCst) && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(1));
-        }
+        flood.aim_at_this_thread();
+        holds_within(Duration::from_secs(8), || release.load(Ordering::SeqCst));
         drop(reap_lock);
         std::thread::sleep(Duration::from_secs(6));
         println!("the End did not end the process");
