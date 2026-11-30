@@ -243,7 +243,8 @@ a saved device log or a console wrapper script, the laptop's colors come back at
 the shell's next prompt once that command's own job has ended and the shell has
 no other job left. PrismTTY checks this 250 ms after the prompt or at your next
 key; anything it cannot find out counts as no, and the changelog lists each
-check. A prompt's helpers, such as powerlevel10k's gitstatusd, are not the
+check. A prompt's helpers, such as powerlevel10k's gitstatusd, and a worker a
+prompt keeps on a terminal of its own (zsh-async, the pure prompt) are not the
 shell's jobs and do not hold the colors back. The colors stay as before while
 the shell has any job in the background or stopped (also disowned or under
 `nohup`), for commands that run no job of their own (job control off, builtins,
