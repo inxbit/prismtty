@@ -315,9 +315,12 @@ pub(crate) struct ProfileRuntime {
     /// The time the exit rule reads; `None` is the system clock. Tests set
     /// it so the 3 second bound is checked exactly.
     clock: Option<std::time::Instant>,
-    /// A parent prompt candidate whose typed line failed its echo: the line
-    /// was typed in the child, so it is not that line's parent prompt.
-    untrusted_prompt: Option<String>,
+    /// A parent prompt candidate whose typed line failed its echo, with the
+    /// stack generation it was shown in: the line was typed in the child,
+    /// so it is not that line's parent prompt. The distrust ends with that
+    /// line (at its Enter, or once Ctrl-C or Ctrl-D ended it and the output
+    /// goes on to a new line) and with any change of the stack.
+    untrusted_prompt: Option<(u64, String)>,
 }
 
 impl ProfileRuntime {
@@ -482,7 +485,7 @@ impl ProfileRuntime {
                             .line_start_prompt
                             .clone()
                             .flatten()
-                            .filter(|prompt| self.untrusted_prompt.as_ref() != Some(prompt));
+                            .filter(|prompt| !self.prompt_untrusted(prompt));
                         self.arm_remote_attempt(attempt.clone());
                         self.pending_parent_prompt = parent_prompt.map(|prompt| (attempt, prompt));
                     } else {
@@ -747,6 +750,11 @@ impl ProfileRuntime {
 
         match text.rfind(is_line_terminator) {
             Some(end) => {
+                if self.line_start_prompt.is_none() {
+                    // No line is typed now: the one a failed candidate was
+                    // distrusted for has ended, and the output went on.
+                    self.untrusted_prompt = None;
+                }
                 self.last_output_line.clear();
                 self.last_output_line.push_str(&text[end + 1..]);
             }
@@ -1118,7 +1126,7 @@ impl ProfileRuntime {
                     .clone()
                     .flatten()
                     .or_else(|| self.waiting_prompt_before(&typed))
-                    .filter(|prompt| self.untrusted_prompt.as_ref() != Some(prompt));
+                    .filter(|prompt| !self.prompt_untrusted(prompt));
                 self.arm_remote_attempt(attempt.clone());
                 self.pending_parent_prompt = parent_prompt.map(|prompt| (attempt, prompt));
             }
@@ -1348,8 +1356,16 @@ impl ProfileRuntime {
                 self.pending_parent_prompt = None;
             }
         } else {
-            self.untrusted_prompt = Some(parent_prompt);
+            self.untrusted_prompt = Some((self.stack_generation, parent_prompt));
         }
+    }
+
+    fn prompt_untrusted(&self, prompt: &str) -> bool {
+        self.untrusted_prompt
+            .as_ref()
+            .is_some_and(|(generation, untrusted)| {
+                *generation == self.stack_generation && untrusted == prompt
+            })
     }
 
     /// A key typed while an exit intent is set. At the parent's waiting
