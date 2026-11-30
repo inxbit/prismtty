@@ -86,12 +86,16 @@ jobs:
           cargo test --locked --lib > "$out/lib-with-fix.txt" 2>&1
           echo "lib unit tests with the fix: exit $?" | tee -a "$out/summary.txt"
           grep -E '^test result|FAILED' "$out/lib-with-fix.txt" | tee -a "$out/summary.txt"
-          # The red leg: the fix's two calls taken out, the flood unit test run alone.
-          sed -i 's/^    ignore_messages_from_now_on();$/    \/\/ fix taken out for the red leg/' src/cli/pty.rs
+          # The red leg: the fix's three calls taken out (in the handler that
+          # records an End, at taking it, and at catching the signals again),
+          # then the two flood unit tests, which must fail there.
+          sed -i -e 's/^        let _ = ignore_messages_from_now_on();$/        \/\/ fix taken out for the red leg/' \
+            -e 's/^    ignore_messages_for_the_end();$/    \/\/ fix taken out for the red leg/' src/cli/pty.rs
           echo "red leg: $(grep -c 'fix taken out for the red leg' src/cli/pty.rs) calls taken out" | tee -a "$out/summary.txt"
-          cargo test --locked --lib a_flood_of_messages_cannot_hold_up_the_normal_end > "$out/red-leg.txt" 2>&1
-          echo "red leg, flood unit test without the fix: exit $?" | tee -a "$out/summary.txt"
-          grep -E 'left:|right:|test result|flood at full rate' "$out/red-leg.txt" | tee -a "$out/summary.txt"
+          cargo test --locked --lib -- a_flood_of_messages_cannot_hold_up_the_normal_end \
+            an_end_recorded_while_the_watcher_waits_for_the_reap_lock_ignores_the_messages > "$out/red-leg.txt" 2>&1
+          echo "red leg, flood unit tests without the fix: exit $?" | tee -a "$out/summary.txt"
+          grep -E '^test cli|left:|right:|test result|recorded end=|flood: ' "$out/red-leg.txt" | tee -a "$out/summary.txt"
           git checkout -- src/cli/pty.rs
       - name: Core dumps logged by systemd
         if: always()
