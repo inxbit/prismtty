@@ -101,7 +101,7 @@ examples that preserve only the token shape needed to reproduce the issue.
   from such a sequence is restored after a highlight, but a restore still
   writes live controls for the ordinary SGR state: for
   `ESC[34m C2 9B 39m failed plain` with `failed` highlighted, PrismTTY
-  writes `ESC[34m` after the highlight where 1.5.2 wrote `ESC[39m`. The
+  writes `ESC[34m` after the highlight where 1.5.3 wrote `ESC[39m`. The
   prompt-echo handling and the
   choice to close a highlight before a line end do read that form, so a
   style it may have set is ended after a prompt like any other. On a
