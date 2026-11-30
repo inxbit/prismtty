@@ -5024,7 +5024,7 @@ mod tests {
         if probe_state("cleanup_after_end_probe").is_none() {
             return;
         }
-        let (mut child, _pty) = spawn_command("sleep", &["5"]);
+        let (mut child, _pty) = spawn_command("sleep", &["60"]);
         let pid = child.process_id().expect("decoy pid") as libc::pid_t;
         super::set_forward_child_pid(pid);
         {
