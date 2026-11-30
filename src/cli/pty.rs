@@ -611,6 +611,41 @@ fn set_forward_child_pid(pid: libc::pid_t) {
     *reap_state = ReapState::Unreaped;
     PUBLISHED_LEADER_STATUS.store(0, Ordering::SeqCst);
     FORWARD_CHILD_PID.store(pid, Ordering::SeqCst);
+    probe_diag(format_args!("registered command {pid}"));
+}
+
+/// PROBE ONLY, branch probe/flood-ci, never merged: one line per decision
+/// at the end of a session, appended to /tmp/pttydiag/<wrapper pid>.log.
+fn probe_diag(args: std::fmt::Arguments<'_>) {
+    let _ = std::fs::create_dir_all("/tmp/pttydiag");
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(format!("/tmp/pttydiag/{}.log", std::process::id()))
+    {
+        let at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        let thread = thread::current();
+        let _ = writeln!(
+            file,
+            "{}.{:06} [{}] {args}",
+            at.as_secs(),
+            at.subsec_micros(),
+            thread.name().unwrap_or("?")
+        );
+    }
+}
+
+fn probe_status(status: Option<libc::c_int>) -> String {
+    match status {
+        Some(status) if libc::WIFEXITED(status) => format!("exited {}", libc::WEXITSTATUS(status)),
+        Some(status) if libc::WIFSIGNALED(status) => {
+            format!("killed by {}", libc::WTERMSIG(status))
+        }
+        Some(status) => format!("raw {status:#x}"),
+        None => "not collected".to_owned(),
+    }
 }
 
 /// Maps a raw process exit code to a process exit byte, clamping codes above
@@ -1021,7 +1056,12 @@ impl<R: Read, E: Read + AsRawFd> ChildExitReader<R, E> {
                 self.remaining = Some(0);
                 Ok(0)
             }
-            MasterReadiness::Failed => Err(master_poll_failed()),
+            MasterReadiness::Failed => {
+                probe_diag(format_args!(
+                    "master poll failed after the exit, revents {master:#x}"
+                ));
+                Err(master_poll_failed())
+            }
         }
     }
 }
@@ -1078,7 +1118,10 @@ impl<R: Read, E: Read + AsRawFd> Read for ChildExitReader<R, E> {
                     return Ok(0);
                 }
                 MasterReadiness::Quiet => {}
-                MasterReadiness::Failed => return Err(master_poll_failed()),
+                MasterReadiness::Failed => {
+                    probe_diag(format_args!("master poll failed, revents {master:#x}"));
+                    return Err(master_poll_failed());
+                }
             }
         }
     }
@@ -1480,6 +1523,10 @@ fn start_end_watchdog(signal: libc::c_int, deadline: Instant, sigint_left_defaul
 /// collected it only an instant before and not yet published), the end is
 /// 128 plus `signal`.
 fn end_at_deadline(signal: libc::c_int, sigint_left_default: bool) {
+    probe_diag(format_args!(
+        "limit reached, published {:?}",
+        published_leader_status().map(probe_status)
+    ));
     let outcome = EndOutcome {
         signal,
         leader_status: published_leader_status().flatten(),
@@ -1494,6 +1541,12 @@ fn end_at_deadline(signal: libc::c_int, sigint_left_default: bool) {
 /// `kill -INT`) ends prismtty the same way; anything else exits with 128 plus
 /// the signal prismtty was sent, whatever the command then died from.
 fn end_abruptly(outcome: &EndOutcome, sigint_left_default: bool) -> ! {
+    probe_diag(format_args!(
+        "abrupt end: signal {}, command {}, owner {:?}",
+        outcome.signal,
+        probe_status(outcome.leader_status),
+        outcome.owner
+    ));
     if !claim_exit(EXIT_ABRUPTLY) {
         wait_for_the_claimed_exit();
     }
@@ -1595,12 +1648,20 @@ fn end_session_after_signal(
     pause_at_end_entry_for_test();
     let deadline = Instant::now() + END_LIMIT;
     let bounded = start_end_watchdog(signal, deadline, sigint_left_default);
+    probe_diag(format_args!(
+        "end taken: signal {signal}, limit started {bounded}"
+    ));
     if let Err(error) = terminate_raw_mode_from_signal_state(raw_mode_state) {
         warn(format_args!(
             "prismtty: could not restore terminal before exit: {error}"
         ));
     }
     let outcome = end_registered_child(signal, deadline, bounded);
+    probe_diag(format_args!(
+        "end outcome: command {}, owner {:?}",
+        probe_status(outcome.leader_status),
+        outcome.owner
+    ));
     if outcome.owner == EndOwner::Watcher {
         end_abruptly(&outcome, sigint_left_default);
     }
@@ -1620,7 +1681,13 @@ fn exit_after_end_signal(outcome: &EndOutcome, normal_end: Option<u8>) -> ExitCo
         }
         _ => (EXIT_ABRUPTLY, outcome.abrupt_code()),
     };
+    probe_diag(format_args!(
+        "exit after the end: normal end {normal_end:?}, owner {:?}, before the limit {}, claim {claim}, code {code}",
+        outcome.owner,
+        Instant::now() < outcome.deadline
+    ));
     if !claim_exit(claim) {
+        probe_diag(format_args!("exit claim lost"));
         wait_for_the_claimed_exit();
     }
     ExitCode::from(code)
@@ -1744,6 +1811,14 @@ pub(super) fn run_command(options: Options, command: Vec<OsString>) -> Result<Ex
     // failed after that ends abruptly, without an error message, as 1.4.0's
     // watcher ended it.
     if let Some(outcome) = published_end_outcome() {
+        probe_diag(format_args!(
+            "session after the end: {}",
+            match &session {
+                Ok(SessionEnd::Exit(code)) => format!("exit {code}"),
+                Ok(SessionEnd::Interrupted) => "interrupted".to_owned(),
+                Err(error) => format!("error {error}"),
+            }
+        ));
         let normal_end = match session {
             Ok(SessionEnd::Exit(code)) => Some(code),
             _ => None,
