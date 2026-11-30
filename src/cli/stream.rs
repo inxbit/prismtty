@@ -5901,23 +5901,21 @@ mod watch_stream_tests {
     #[test]
     fn the_probe_sees_an_exec_and_another_process_in_the_shell_s_group() {
         use std::io::{BufRead, Write};
-        use std::os::unix::process::CommandExt;
         use std::process::Stdio;
 
         // A shell that starts a child in its own group and says so, then,
         // told to go on, becomes the same shell binary with other arguments
         // and says so. Each check waits for the shell's word, not for time.
-        let mut shell = std::process::Command::new("/bin/sh")
-            .args([
-                "-c",
-                "sleep 30 & echo started; read x; exec /bin/sh -c 'echo replaced; read y'",
-            ])
-            .process_group(0)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .spawn()
-            .expect("spawn sh");
+        let mut shell = in_a_session_of_its_own(std::process::Command::new("/bin/sh").args([
+            "-c",
+            "sleep 30 & echo started; read x; exec /bin/sh -c 'echo replaced; read y'",
+        ]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn sh");
         let pid = libc::pid_t::try_from(shell.id()).expect("pid");
+        let mut started = KillGroups(vec![pid]);
         let mut to_shell = shell.stdin.take().expect("stdin");
         let mut from_shell = std::io::BufReader::new(shell.stdout.take().expect("stdout"));
         let mut said = String::new();
@@ -5936,19 +5934,107 @@ mod watch_stream_tests {
         assert_eq!(said, "replaced\n");
         assert!(!probe.program_unchanged(), "the same pid was exec'd");
 
-        let mut alone = std::process::Command::new("/bin/sleep")
-            .arg("30")
-            .process_group(0)
+        let mut alone = in_a_session_of_its_own(std::process::Command::new("/bin/sleep").arg("30"))
             .spawn()
             .expect("spawn sleep");
         let alone_pid = libc::pid_t::try_from(alone.id()).expect("pid");
+        started.0.push(alone_pid);
         assert!(super::PtyProbe::new(-1, alone_pid).shell_group_alone());
 
-        for (child, group) in [(&mut shell, pid), (&mut alone, alone_pid)] {
-            // SAFETY: the group is one this test started.
-            unsafe { libc::kill(-group, libc::SIGKILL) };
+        drop(started);
+        for child in [&mut shell, &mut alone] {
             child.wait().expect("reap");
         }
+    }
+
+    /// Kills the groups a probe test started when it ends, also when an
+    /// assertion fails.
+    struct KillGroups(Vec<libc::pid_t>);
+
+    impl Drop for KillGroups {
+        fn drop(&mut self) {
+            for group in &self.0 {
+                // SAFETY: each group is one this test started.
+                unsafe { libc::kill(-group, libc::SIGKILL) };
+            }
+        }
+    }
+
+    /// A command started as the wrapped shell is: the leader of a session
+    /// of its own.
+    fn in_a_session_of_its_own(command: &mut std::process::Command) -> &mut std::process::Command {
+        use std::os::unix::process::CommandExt;
+        // SAFETY: setsid is async-signal-safe and touches no memory of the
+        // parent; it runs in the child between fork and exec.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setsid() < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            })
+        }
+    }
+
+    /// Design review 88: a job of the shell's session in another group, as
+    /// a background job is, keeps the shell from being alone; one that left
+    /// the session, or ended, does not.
+    #[test]
+    fn the_probe_sees_a_job_of_the_shell_s_session_in_another_group() {
+        use std::io::{BufRead, Write};
+        use std::process::Stdio;
+
+        const GROUPED: &str = "import os, time; os.setpgid(0, 0); \
+            print('grouped', os.getpid(), flush=True); time.sleep(60)";
+        const LEAVING: &str = "import os, time; os.setsid(); \
+            print('left', os.getpid(), flush=True); time.sleep(60)";
+        let mut shell = in_a_session_of_its_own(std::process::Command::new("/bin/sh").args([
+            "-c",
+            "python3 -c \"$1\" & read x; python3 -c \"$2\" & read y",
+            "sh",
+            GROUPED,
+            LEAVING,
+        ]))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn sh");
+        let pid = libc::pid_t::try_from(shell.id()).expect("pid");
+        let mut started = KillGroups(vec![pid]);
+        let mut to_shell = shell.stdin.take().expect("stdin");
+        let mut from_shell = std::io::BufReader::new(shell.stdout.take().expect("stdout"));
+        let mut said = String::new();
+        let mut child = |word: &str| -> libc::pid_t {
+            said.clear();
+            from_shell.read_line(&mut said).expect("read");
+            let (heard, child) = said.trim().split_once(' ').expect("word and pid");
+            assert_eq!(heard, word);
+            child.parse().expect("pid")
+        };
+        let grouped = child("grouped");
+        started.0.push(grouped);
+        let probe = super::PtyProbe::new(-1, pid);
+        assert!(
+            !probe.shell_group_alone(),
+            "a job in another group of the shell's session"
+        );
+        writeln!(to_shell, "go").expect("go");
+        let left = child("left");
+        started.0.push(left);
+        assert!(!probe.shell_group_alone(), "the grouped job is still there");
+        // SAFETY: the group is one this test's shell started.
+        unsafe { libc::kill(-grouped, libc::SIGKILL) };
+        // Dead, and only the child that left the session is still running.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while !probe.shell_group_alone() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the killed job to count as gone"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        drop(started);
+        shell.wait().expect("reap");
     }
 
     /// Design review 85: the Linux listing for rule 7 must not answer

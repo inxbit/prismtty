@@ -6695,6 +6695,40 @@ mod command_watch_tests {
     }
 
     #[test]
+    fn more_than_eight_groups_decline_also_before_the_first_output() {
+        // Review 88: eight groups each give a read with no visible output
+        // while the command waits for its first output, and the ninth
+        // prints a banner and stays live. Past the limit nothing is known.
+        let store = ProfileStore::builtin();
+        let mut runtime = at_prompt(&store);
+        read(&mut runtime, &store, Foreground::Shell, b"silent\r", b"");
+        for group in 2001..=2008 {
+            read(&mut runtime, &store, Foreground::Group(group), b"", b"");
+        }
+        assert_eq!(
+            read(
+                &mut runtime,
+                &store,
+                Foreground::Group(2009),
+                b"",
+                b"--- JUNOS 22.4R3 Kernel 64-bit\r\nlaptop% "
+            ),
+            Some(names(JUNIPER))
+        );
+        read(
+            &mut runtime,
+            &store,
+            Foreground::Shell,
+            b"",
+            b"\r\nlaptop% ",
+        );
+        let probe = Probe::new();
+        probe.live.set(Some(2009));
+        assert_eq!(runtime.confirm_completion(&probe), None);
+        assert_eq!(runtime.active_profiles(), names(JUNIPER));
+    }
+
+    #[test]
     fn a_job_that_is_stopped_or_in_the_background_keeps_the_colors() {
         let store = ProfileStore::builtin();
         let mut runtime = cat_long_log(&store);
