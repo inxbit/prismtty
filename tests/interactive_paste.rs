@@ -28,6 +28,9 @@ const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CAPTURE_BYTE_LIMIT: usize = 1024 * 1024;
 const CLEANUP_WAIT_LIMIT: Duration = Duration::from_secs(2);
 const THREAD_JOIN_LIMIT: Duration = Duration::from_millis(250);
+/// How long a PTY test waits for its child to exit and its output to end
+/// before it fails as a timeout.
+const COMPLETION_LIMIT: Duration = Duration::from_secs(30);
 
 struct PtyChildGuard {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -45,6 +48,37 @@ impl PtyChildGuard {
 
     fn pid(&self) -> libc::pid_t {
         self.pid
+    }
+
+    /// Whether the child has exited. It is not reaped here, so its pid stays
+    /// this test's until `terminate_and_wait` reaps it. An interrupted check
+    /// answers not yet, so the caller asks again until its own deadline; any
+    /// other failure is returned, not taken for an exit.
+    fn has_exited(&self) -> std::io::Result<bool> {
+        if self.child.is_none() {
+            return Ok(true);
+        }
+        // SAFETY: siginfo_t is plain data, for which all zero bytes are valid.
+        let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+        // SAFETY: `info` is a valid siginfo_t for waitid to write; WNOWAIT
+        // leaves the child waitable, and the pid is this test's own child.
+        let checked = unsafe {
+            libc::waitid(
+                libc::P_PID,
+                self.pid as libc::id_t,
+                &mut info,
+                libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+            )
+        };
+        if checked == 0 {
+            // SAFETY: waitid filled `info`, or left it zeroed with WNOHANG.
+            return Ok(unsafe { info.si_pid() } != 0);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(false);
+        }
+        Err(error)
     }
 
     fn terminate_and_wait(&mut self) {
@@ -82,6 +116,8 @@ struct CaptureTask {
     output: Arc<Mutex<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     finished: Arc<AtomicBool>,
+    /// Why the capture is not the whole output, when it is not.
+    stopped_on: Arc<Mutex<Option<String>>>,
     completion: mpsc::Receiver<()>,
     thread: Option<thread::JoinHandle<()>>,
 }
@@ -107,8 +143,15 @@ impl CaptureTask {
         let thread_stop = Arc::clone(&stop);
         let finished = Arc::new(AtomicBool::new(false));
         let thread_finished = Arc::clone(&finished);
+        let stopped_on = Arc::new(Mutex::new(None));
+        let thread_stopped_on = Arc::clone(&stopped_on);
         let (completion_tx, completion) = mpsc::sync_channel(1);
         let thread = thread::spawn(move || {
+            let stop_on = |reason: String| {
+                *thread_stopped_on
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(reason);
+            };
             struct Finished(Arc<AtomicBool>, mpsc::SyncSender<()>);
             impl Drop for Finished {
                 fn drop(&mut self) {
@@ -133,9 +176,11 @@ impl CaptureTask {
                     )
                 };
                 if ready < 0 {
-                    if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    let error = std::io::Error::last_os_error();
+                    if error.kind() == std::io::ErrorKind::Interrupted {
                         continue;
                     }
+                    stop_on(format!("poll failed: {error}"));
                     break;
                 }
                 if ready == 0 {
@@ -152,6 +197,9 @@ impl CaptureTask {
                             output.extend_from_slice(&buf[..n.min(remaining)]);
                         }
                         drop(output);
+                        if n > remaining {
+                            stop_on(format!("output passed the {CAPTURE_BYTE_LIMIT} byte limit"));
+                        }
                         if matches!(
                             sender.try_send(()),
                             Err(mpsc::TrySendError::Disconnected(()))
@@ -161,7 +209,11 @@ impl CaptureTask {
                     }
                     Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                     // PTY masters commonly report EIO after their slave closes.
-                    Err(_) => break,
+                    Err(error) if error.raw_os_error() == Some(libc::EIO) => break,
+                    Err(error) => {
+                        stop_on(format!("read failed: {error}"));
+                        break;
+                    }
                 }
             }
         });
@@ -171,9 +223,18 @@ impl CaptureTask {
             output,
             stop,
             finished,
+            stopped_on,
             completion,
             thread: Some(thread),
         }
+    }
+
+    /// Why the capture is not the whole output, when it is not.
+    fn stopped_on(&self) -> Option<String> {
+        self.stopped_on
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
 
     fn wait_until(&self, timeout: Duration, mut predicate: impl FnMut(&[u8]) -> bool) -> Vec<u8> {
@@ -261,6 +322,46 @@ impl PtySession {
 
     fn capture(&self) -> &CaptureTask {
         &self.capture
+    }
+
+    /// All the output, once the child has exited and the capture has read
+    /// the PTY to its end. A run that takes longer than `COMPLETION_LIMIT`
+    /// fails as a timeout, and one whose exit check or capture failed fails
+    /// with that error, each with what had arrived; none is compared as if it
+    /// were the whole output.
+    fn output_at_exit(&mut self, what: &str) -> Vec<u8> {
+        let deadline = Instant::now() + COMPLETION_LIMIT;
+        let mut exit_check_failed = None;
+        let exited = wait_for_condition(COMPLETION_LIMIT, || match self.child.has_exited() {
+            Ok(exited) => exited,
+            Err(error) => {
+                exit_check_failed = Some(error);
+                true
+            }
+        });
+        let finished = self.capture.finished_flag();
+        let out = self
+            .capture
+            .wait_until(deadline.saturating_duration_since(Instant::now()), |_| {
+                exit_check_failed.is_some() || finished.load(Ordering::Acquire)
+            });
+        let output_so_far = String::from_utf8_lossy(&out);
+        if let Some(error) = exit_check_failed {
+            panic!(
+                "EXIT CHECK FAILED: {what}: waitid on the child: {error}; output so far: {output_so_far:?}"
+            );
+        }
+        assert!(
+            exited && finished.load(Ordering::Acquire),
+            "TIMED OUT after {COMPLETION_LIMIT:?}: {what} (child exited: {exited}, PTY read to its end: {}); output so far: {output_so_far:?}",
+            finished.load(Ordering::Acquire),
+        );
+        if let Some(reason) = self.capture.stopped_on() {
+            panic!(
+                "CAPTURE FAILED: {what}: the PTY capture is not the whole output: {reason}; output so far: {output_so_far:?}"
+            );
+        }
+        out
     }
 }
 
@@ -1234,36 +1335,21 @@ fn quiet_piped_output_tail_is_visible_after_holdback() {
 }
 
 /// Whether the terminal reads UTF-8 decides what a raw `9B` is: in a UTF-8
-/// locale an invalid byte with text after it, in an 8-bit one a CSI. A line
-/// end it holds runs either way, so under an inverse rendition an open
-/// highlight leaves it out. In UTF-8 only the line end leaves the highlight,
-/// and the text around it keeps it; in an 8-bit locale the highlight closes
-/// before the whole CSI and opens again after it.
+/// locale an isolated invalid byte in ordinary text, in an 8-bit one a CSI.
+/// In UTF-8 the bytes after it are text like any other, so the highlight
+/// ends after the matched word and nothing after the byte is colored; in an
+/// 8-bit locale a line end the CSI holds runs, so under an inverse rendition
+/// the highlight closes before the whole CSI and opens again after it.
 #[test]
 fn a_line_end_in_a_raw_9b_sequence_leaves_the_highlight_as_the_locale_reads_it() {
-    let home = tempfile::tempdir().expect("scratch home");
-    let runtime = home.path().join("runtime");
-    std::fs::create_dir(&runtime).expect("runtime dir");
-    std::fs::set_permissions(
-        &runtime,
-        std::os::unix::fs::PermissionsExt::from_mode(0o700),
-    )
-    .expect("runtime dir mode");
-    let config = home.path().join("rules.yml");
-    std::fs::write(
-        &config,
-        "rules:\n  - description: failure\n    regex: 'failed'\n    color: f#ff0000\n",
-    )
-    .expect("config");
-
     const RED: &str = "\x1b[38;2;255;0;0m";
-    let utf8_minimal = format!("failed\u{9b}3\x1b[39m\r\n{RED}1m{RED}\x1b[39mnext");
-    let utf8_full = format!("failed\u{9b}3\x1b[0m\x1b[7m\r\n{RED}1m{RED}\x1b[0m\x1b[7mnext");
+    let utf8_minimal = "failed\x1b[39m\u{9b}3\r\n1mnext".to_string();
+    let utf8_full = "failed\x1b[0m\x1b[7m\u{9b}3\r\n1mnext".to_string();
     let eight_bit_minimal = "failed\x1b[39m\u{9b}3\r\n1m\x1b[".to_string();
     let eight_bit_full = "failed\x1b[0m\x1b[7m\u{9b}3\r\n1m\x1b[".to_string();
-    // A raw 9B holding no line end keeps 1.4.0's bytes in either locale:
-    // inert text in UTF-8, the program's own red in an 8-bit locale.
-    let utf8_no_line_end = format!("failed\u{9b}31m{RED}\x1b[39mx");
+    // Without a line end: text after the highlight in UTF-8, the program's
+    // own red in an 8-bit locale.
+    let utf8_no_line_end = "failed\x1b[39m\u{9b}31mx".to_string();
     let eight_bit_no_line_end = format!("failed\u{9b}31m{RED}\x1b[31mx");
     for (locale, flags, printed, expected) in [
         ("en_US.UTF-8", &[][..], "\\2333\\n1m", utf8_minimal),
@@ -1289,32 +1375,15 @@ fn a_line_end_in_a_raw_9b_sequence_leaves_the_highlight_as_the_locale_reads_it()
             .map(|c| if c == '\u{9b}' { 0x9b } else { c as u8 })
             .collect();
         let expected = expected.as_slice();
-        let pair = native_pty_system()
-            .openpty(PtySize {
-                rows: 24,
-                cols: 80,
-                pixel_width: 0,
-                pixel_height: 0,
-            })
-            .expect("openpty");
-        let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
-        builder.env("LC_ALL", locale);
-        builder.env("HOME", home.path());
-        builder.env("XDG_CONFIG_HOME", home.path());
-        builder.env("PRISMTTY_RUNTIME_DIR", &runtime);
-        builder.arg("-c");
-        builder.arg(&config);
-        builder.args(["--rgb", "--no-auto-detect", "--no-dynamic-profile"]);
-        builder.args(flags);
-        builder.args(["sh", "-c"]);
-        builder.arg(format!("printf '\\033[7mfailed{printed}next\\033[0m\\n'"));
-
-        let child = pair.slave.spawn_command(builder).expect("spawn ptty");
-        drop(pair.slave);
-        let session = PtySession::new(child, &*pair.master);
-        let out = session
-            .capture()
-            .wait_until(Duration::from_secs(5), |out| contains_bytes(out, b"next"));
+        // Stdout mode gives prismtty the whole input in one read, so the
+        // highlight cannot depend on how it falls into reads.
+        let out = printf_on_a_pty_with_rules(
+            OnPty::Stdout,
+            &[("LC_ALL", locale)],
+            flags,
+            &format!("\\033[7mfailed{printed}next\\033[0m\\n"),
+            "rules:\n  - description: failure\n    regex: 'failed'\n    color: f#ff0000\n",
+        );
 
         assert!(
             contains_bytes(&out, expected),
@@ -1325,16 +1394,21 @@ fn a_line_end_in_a_raw_9b_sequence_leaves_the_highlight_as_the_locale_reads_it()
     }
 }
 
+/// The rules file that paints `rule` in its color: `WARN` black on yellow,
+/// anything else red.
+fn rules_painting(rule: &str) -> String {
+    let color = if rule == "WARN" {
+        "b#ffff00 f#000000"
+    } else {
+        "f#ff0000"
+    };
+    format!("rules:\n  - description: rule\n    regex: '{rule}'\n    color: {color}\n")
+}
+
 /// Runs `ptty` around `sh -c "printf <format>"` on a PTY this test creates,
-/// with `rule` painted in its color, and returns the output once it is at
-/// least `expected_len` bytes long or five seconds have passed.
-fn ptty_printf_output(
-    locale: &str,
-    full_reset: bool,
-    rule: &str,
-    format: &str,
-    expected_len: usize,
-) -> Vec<u8> {
+/// with `rule` painted in its color, and returns all the output once `ptty`
+/// has exited and its PTY has closed.
+fn ptty_printf_output(locale: &str, full_reset: bool, rule: &str, format: &str) -> Vec<u8> {
     let home = tempfile::tempdir().expect("scratch home");
     let runtime = home.path().join("runtime");
     std::fs::create_dir(&runtime).expect("runtime dir");
@@ -1344,16 +1418,7 @@ fn ptty_printf_output(
     )
     .expect("runtime dir mode");
     let config = home.path().join("rules.yml");
-    let color = if rule == "WARN" {
-        "b#ffff00 f#000000"
-    } else {
-        "f#ff0000"
-    };
-    std::fs::write(
-        &config,
-        format!("rules:\n  - description: rule\n    regex: '{rule}'\n    color: {color}\n"),
-    )
-    .expect("config");
+    std::fs::write(&config, rules_painting(rule)).expect("config");
     let pair = native_pty_system()
         .openpty(PtySize {
             rows: 24,
@@ -1377,61 +1442,119 @@ fn ptty_printf_output(
     builder.arg(format!("printf '{format}'"));
     let child = pair.slave.spawn_command(builder).expect("spawn ptty");
     drop(pair.slave);
-    let session = PtySession::new(child, &*pair.master);
-    session
-        .capture()
-        .wait_until(Duration::from_secs(5), |out| out.len() >= expected_len)
+    let mut session = PtySession::new(child, &*pair.master);
+    session.output_at_exit(&format!("ptty around printf '{format}', {locale}"))
 }
 
 /// A raw 9B sequence that ends in a command saving the rendition (`s`, mode
 /// 1048 or 1049, XTPUSHSGR), or one filling blank cells under a highlight
 /// that paints them (`J`, `K`, `X`, `@`, `P`, `L`, `M`, `S`, `T`), already has
-/// the highlight closed before it in 1.4.0. In a UTF-8 locale these bytes are
-/// text, so the line end inside one must not open the highlight again over
-/// the text after it: the output is 1.4.0's, byte for byte, in both locales
-/// and both reset modes.
+/// the highlight closed before it in 1.4.0. In an 8-bit locale the output is
+/// 1.4.0's, byte for byte, in both reset modes. In a UTF-8 locale the raw
+/// `9B` is an isolated invalid byte in ordinary text, so no sequence ends
+/// there and nothing after the line end is colored again.
 #[test]
-fn a_raw_9b_sequence_with_the_highlight_closed_before_it_keeps_release_bytes() {
-    // Generated from the released 1.4.0 ptty: locale, full reset, rule, printf format, output.
+fn a_raw_9b_sequence_with_the_highlight_closed_before_it_keeps_its_bytes() {
+    // Locale, full reset, rule, printf format, output. The C rows were
+    // generated from the released 1.4.0 ptty; the UTF-8 rows give the bytes
+    // 1.4.1 gives when the raw byte is FF instead.
     const RELEASE_RAW_9B_FAMILY: &[(&str, bool, &str, &str, &[u8])] = &[
-        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b\x0d\x0as\x1b[38;2;255;0;0m\x1b[39mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233?1049\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b?1049\x0d\x0ah\x1b[38;2;255;0;0m\x1b[39mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233?1048\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b?1048\x0d\x0ah\x1b[38;2;255;0;0m\x1b[39mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233\\n#{next\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b\x0d\x0a#{\x1b[38;2;255;0;0m\x1b[39mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nJnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aJ\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aK\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nXnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aX\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\n@next\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0a@\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nPnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aP\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nLnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aL\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nMnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aM\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nSnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aS\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nTnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aT\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b\x0d\x0as\x1b[38;2;255;0;0m\x1b[0m\x1b[7mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233?1049\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b?1049\x0d\x0ah\x1b[38;2;255;0;0m\x1b[0m\x1b[7mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233?1048\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b?1048\x0d\x0ah\x1b[38;2;255;0;0m\x1b[0m\x1b[7mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233\\n#{next\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b\x0d\x0a#{\x1b[38;2;255;0;0m\x1b[0m\x1b[7mnext\x1b[0m\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nJnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aJ\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aK\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nXnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aX\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\n@next\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0a@\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nPnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aP\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nLnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aL\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nMnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aM\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nSnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aS\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
-        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nTnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aT\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b\x0d\x0asnext\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233?1049\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b?1049\x0d\x0ahnext\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233?1048\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b?1048\x0d\x0ahnext\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", false, "failed", "\\033[7mfailed\\233\\n#{next\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b\x0d\x0a#{next\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nJnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aJnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aKnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nXnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aXnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\n@next\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0a@next\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nPnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aPnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nLnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aLnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nMnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aMnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nSnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aSnext\x0d\x0a"),
+        ("en_US.UTF-8", false, "WARN", "WARN\\233\\nTnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aTnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[1;38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b\x0d\x0asnext\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233?1049\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[1;38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b?1049\x0d\x0ahnext\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233?1048\\nhnext\\033[0m\\n", b"\x1b[7m\x1b[1;38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b?1048\x0d\x0ahnext\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", true, "failed", "\\033[7mfailed\\233\\n#{next\\033[0m\\n", b"\x1b[7m\x1b[1;38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b\x0d\x0a#{next\x1b[0m\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nJnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aJnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aKnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nXnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aXnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\n@next\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0a@next\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nPnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aPnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nLnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aLnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nMnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aMnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nSnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aSnext\x0d\x0a"),
+        ("en_US.UTF-8", true, "WARN", "WARN\\233\\nTnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aTnext\x0d\x0a"),
         ("C", false, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[39m\x9b\x0d\x0as\x1b[38;2;255;0;0m\x1b[39mnext\x1b[0m\x0d\x0a"),
         ("C", false, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[39;49m\x9b\x0d\x0aK\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[39;49mnext\x0d\x0a"),
         ("C", true, "failed", "\\033[7mfailed\\233\\nsnext\\033[0m\\n", b"\x1b[7m\x1b[38;2;255;0;0mfailed\x1b[0m\x1b[7m\x9b\x0d\x0as\x1b[38;2;255;0;0m\x1b[0m\x1b[7mnext\x1b[0m\x0d\x0a"),
         ("C", true, "WARN", "WARN\\233\\nKnext\\n", b"\x1b[38;2;0;0;0;48;2;255;255;0mWARN\x1b[0m\x9b\x0d\x0aK\x1b[38;2;0;0;0;48;2;255;255;0m\x1b[0mnext\x0d\x0a"),
     ];
+    // Exact bytes are compared where the input arrives in one read: in
+    // stdout mode, from a file on prismtty's standard input, with the PTY as
+    // its standard output.
     for (locale, full_reset, rule, format, expected) in RELEASE_RAW_9B_FAMILY {
-        let out = ptty_printf_output(locale, *full_reset, rule, format, expected.len());
+        let flags: &[&str] = if *full_reset {
+            &["--no-minimal-reset"]
+        } else {
+            &[]
+        };
+        let out = printf_on_a_pty_with_rules(
+            OnPty::Stdout,
+            &[("LC_ALL", locale)],
+            flags,
+            format,
+            &rules_painting(rule),
+        );
         assert!(
             out == *expected,
             "{locale} full reset {full_reset}: {format}\n  got {:?}\n want {:?}",
             String::from_utf8_lossy(&out),
             String::from_utf8_lossy(expected)
+        );
+    }
+    // Wrapped, with nothing highlighted, so how the child's output falls
+    // into reads cannot change the bytes: they pass as they came.
+    for locale in ["en_US.UTF-8", "C"] {
+        for full_reset in [false, true] {
+            let out = ptty_printf_output(
+                locale,
+                full_reset,
+                "nomatch",
+                "\\033[7mplain\\233\\nsnext\\033[0m\\n",
+            );
+            assert!(
+                out == b"\x1b[7mplain\x9b\r\nsnext\x1b[0m\r\n",
+                "{locale} full reset {full_reset}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+    // Wrapped, with a word highlighted after a raw 9B. The child writes the
+    // 20 bytes in one write with no line end, tab or backspace, where a PTY
+    // splits a write. Should a read still fall inside them, the unfinished
+    // word is held back for 250 ms, far longer than the rest of one write
+    // takes to follow. In an 8-bit locale `9B 3m` turns italics on and the
+    // full reset puts it back after the highlight; in a UTF-8 locale it is
+    // text.
+    for (locale, full_reset, restore) in [
+        ("en_US.UTF-8", false, &b"\x1b[39m"[..]),
+        ("en_US.UTF-8", true, b"\x1b[0m\x1b[7m"),
+        ("C", false, b"\x1b[39m"),
+        ("C", true, b"\x1b[0m\x1b[3;7m"),
+    ] {
+        let out = ptty_printf_output(locale, full_reset, "up", "\\033[7mplain\\2333m up next");
+        let expected = [
+            b"\x1b[7mplain\x9b3m \x1b[38;2;255;0;0mup".as_slice(),
+            restore,
+            b" next",
+        ]
+        .concat();
+        assert!(
+            out == expected,
+            "wrapped {locale} full reset {full_reset}\n  got {:?}\n want {:?}",
+            String::from_utf8_lossy(&out),
+            String::from_utf8_lossy(&expected)
         );
     }
 }
@@ -1450,7 +1573,7 @@ fn prompt_background_ends_where_the_program_ends_it() {
     for (full_reset, reset) in [(false, "\x1b[39m"), (true, "\x1b[0m")] {
         let expected =
             format!("\x1b[44mR1#\x1b[49m {reset}show int\r\r\nnext output here\r\r\nR1#");
-        let out = ptty_printf_output("en_US.UTF-8", full_reset, "nomatch", format, expected.len());
+        let out = ptty_printf_output("en_US.UTF-8", full_reset, "nomatch", format);
         assert!(
             out == expected.as_bytes(),
             "full reset {full_reset}\n  got {:?}\n want {:?}",
@@ -1467,5 +1590,371 @@ fn prompt_background_ends_where_the_program_ends_it() {
             ]),
             "full reset {full_reset}"
         );
+    }
+}
+
+/// How a test puts prismtty on a terminal: `Stdout` makes the PTY its
+/// standard output and a file that holds the output of `printf` its input.
+/// The inputs here are short, fit prismtty's 8 KiB read buffer and are
+/// written whole before prismtty starts, so on these local files its first
+/// read gets all of them. `Wrapped` runs the command under `ptty`, which
+/// reads it from a PTY of its own, in reads that can fall anywhere.
+#[derive(Clone, Copy, Debug)]
+enum OnPty {
+    Stdout,
+    Wrapped,
+}
+
+/// Puts the output of `printf <format>` through prismtty on a PTY this test
+/// creates, with `up` painted green, in an environment that holds only the
+/// given locale variables, and returns all that reached the PTY once the
+/// child has exited and the PTY has closed.
+fn printf_on_a_pty(how: OnPty, locale: &[(&str, &str)], flags: &[&str], format: &str) -> Vec<u8> {
+    printf_on_a_pty_with_rules(
+        how,
+        locale,
+        flags,
+        format,
+        "rules:\n  - description: up\n    regex: '\\bup\\b'\n    color: f#00ff00\n",
+    )
+}
+
+/// `printf_on_a_pty` with the rules file `rules`.
+fn printf_on_a_pty_with_rules(
+    how: OnPty,
+    locale: &[(&str, &str)],
+    flags: &[&str],
+    format: &str,
+    rules: &str,
+) -> Vec<u8> {
+    let home = tempfile::tempdir().expect("scratch home");
+    let runtime = home.path().join("runtime");
+    std::fs::create_dir(&runtime).expect("runtime dir");
+    std::fs::set_permissions(
+        &runtime,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("runtime dir mode");
+    let config = home.path().join("rules.yml");
+    std::fs::write(&config, rules).expect("config");
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty");
+    let mut builder = match how {
+        OnPty::Stdout => {
+            let input = home.path().join("input");
+            let mut builder = CommandBuilder::new("sh");
+            builder.arg("-c");
+            builder.arg(format!(
+                "printf '{format}' > '{input}' && '{}' -c '{}' --rgb --no-auto-detect {} < '{input}'",
+                env!("CARGO_BIN_EXE_prismtty"),
+                config.display(),
+                flags.join(" "),
+                input = input.display(),
+            ));
+            builder
+        }
+        OnPty::Wrapped => {
+            let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+            builder.arg("-c");
+            builder.arg(&config);
+            builder.args(["--rgb", "--no-auto-detect", "--no-dynamic-profile"]);
+            builder.args(flags);
+            builder.args(["sh", "-c"]);
+            builder.arg(format!("printf '{format}'"));
+            builder
+        }
+    };
+    builder.env_clear();
+    builder.env("PATH", std::env::var_os("PATH").unwrap_or_default());
+    builder.env("TERM", "xterm-256color");
+    builder.env("HOME", home.path());
+    builder.env("XDG_CONFIG_HOME", home.path());
+    builder.env("PRISMTTY_RUNTIME_DIR", &runtime);
+    for (name, value) in locale {
+        builder.env(name, value);
+    }
+    let child = pair.slave.spawn_command(builder).expect("spawn prismtty");
+    drop(pair.slave);
+    let mut session = PtySession::new(child, &*pair.master);
+    session.output_at_exit(&format!("{how:?} printf '{format}', {locale:?}, {flags:?}"))
+}
+
+const UTF8_LOCALES_ON_A_PTY: &[&[(&str, &str)]] = &[
+    &[("LC_ALL", "en_US.UTF-8")],
+    &[("LC_ALL", ""), ("LC_CTYPE", "en_US.UTF-8")],
+    &[("LANG", "bogus.UTF-8")],
+];
+
+const EIGHT_BIT_LOCALES_ON_A_PTY: &[&[(&str, &str)]] = &[
+    &[("LC_ALL", "C")],
+    &[("LC_ALL", "en_US.ISO8859-1")],
+    &[("LC_ALL", "C"), ("LANG", "en_US.UTF-8")],
+];
+
+/// On a terminal the rule is the pipe's: in a UTF-8 locale an isolated
+/// invalid raw byte in ordinary text is text, by default and under
+/// `--sanitize`, and the text after it is highlighted; outside one it opens
+/// the string an 8-bit terminal reads, which hides the rest. `--sanitize`
+/// drops the ESC in front of a raw byte either way, so no OSC 52 reaches the
+/// terminal.
+#[test]
+fn a_stray_raw_c1_byte_reaches_a_terminal_as_the_locale_reads_it() {
+    const UP: &[u8] = b"\x1b[38;2;0;255;0mup";
+    for how in [OnPty::Stdout, OnPty::Wrapped] {
+        // Wrapped, the child's output can fall into reads in any way, so
+        // nothing there is highlighted and the bytes pass as they came.
+        let (stav, after_byte, next): (_, &[u8], &[u8]) = match how {
+            OnPty::Stdout => (
+                "Stav: dr\\236\\355, rest of line up\\nnext up\\n",
+                &[b"Stav: dr\x9e\xed, rest of line ".as_slice(), UP].concat(),
+                &[b"next ".as_slice(), UP].concat(),
+            ),
+            OnPty::Wrapped => (
+                "Stav: dr\\236\\355, rest of line\\nnext\\n",
+                b"Stav: dr\x9e\xed, rest of line\r\nnext\r\n",
+                b"next",
+            ),
+        };
+        for flags in [&[][..], &["--sanitize"][..]] {
+            for locale in UTF8_LOCALES_ON_A_PTY {
+                let out = printf_on_a_pty(how, locale, flags, stav);
+                assert!(
+                    contains_bytes(&out, after_byte) && contains_bytes(&out, next),
+                    "{how:?} {flags:?} {locale:?}: {:?}",
+                    String::from_utf8_lossy(&out)
+                );
+            }
+            for locale in EIGHT_BIT_LOCALES_ON_A_PTY {
+                let out = printf_on_a_pty(how, locale, flags, stav);
+                assert!(
+                    contains_bytes(&out, b"Stav: dr") && !contains_bytes(&out, b"rest of line"),
+                    "{how:?} {flags:?} {locale:?}: {:?}",
+                    String::from_utf8_lossy(&out)
+                );
+            }
+        }
+        for (locales, expected) in [
+            (UTF8_LOCALES_ON_A_PTY, b"A\x9d]52;c;QUJD\x07B".as_slice()),
+            (EIGHT_BIT_LOCALES_ON_A_PTY, b"AB".as_slice()),
+        ] {
+            for locale in locales {
+                let out = printf_on_a_pty(
+                    how,
+                    locale,
+                    &["--sanitize"],
+                    "A\\033\\235]52;c;QUJD\\007B\\n",
+                );
+                assert!(
+                    contains_bytes(&out, expected) && !contains_bytes(&out, b"\x1b]"),
+                    "{how:?} {locale:?}: {:?}",
+                    String::from_utf8_lossy(&out)
+                );
+            }
+        }
+    }
+}
+
+/// A color set after a prompt is taken out before the typed command. With a
+/// raw `9B` in the prompt, a UTF-8 terminal shows the byte and the text after
+/// it, so the line is no prompt and the program's red stays; in an 8-bit
+/// locale `9B ?1049h` switches to the alternate screen, where prompts are not
+/// read either.
+#[test]
+fn a_prompt_holding_a_raw_c1_byte_is_read_as_the_terminal_shows_it() {
+    let prompt = "\\233?1049hrouter\\233?9999999h#\\033[31mshow";
+    for how in [OnPty::Stdout, OnPty::Wrapped] {
+        for locale in UTF8_LOCALES_ON_A_PTY
+            .iter()
+            .chain(EIGHT_BIT_LOCALES_ON_A_PTY)
+        {
+            let out = printf_on_a_pty(how, locale, &[], prompt);
+            assert!(
+                contains_bytes(&out, b"\x9b?1049hrouter\x9b?9999999h#\x1b[31mshow"),
+                "{how:?} {locale:?}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+}
+
+/// Known limit, stated in SECURITY.md and both READMEs: on a terminal
+/// `--sanitize` does not end every unfinished control at the end of input.
+/// In a UTF-8 locale `9D X` is text, and the ESC after it reaches the
+/// terminal as it came, still open for whatever writes to the terminal next.
+/// In an 8-bit locale the raw OSC is dropped and nothing is left open.
+#[test]
+fn known_limit_sanitize_on_a_terminal_can_end_with_an_unfinished_escape() {
+    let tail = "user@host $ \\235X\\033";
+    for how in [OnPty::Stdout, OnPty::Wrapped] {
+        for locale in UTF8_LOCALES_ON_A_PTY {
+            let out = printf_on_a_pty(how, locale, &["--sanitize"], tail);
+            assert!(
+                out.ends_with(b"user@host $ \x9dX\x1b"),
+                "{how:?} {locale:?}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+        for locale in EIGHT_BIT_LOCALES_ON_A_PTY {
+            let out = printf_on_a_pty(how, locale, &["--sanitize"], tail);
+            assert!(
+                out.ends_with(b"user@host $ ") && !contains_bytes(&out, b"X"),
+                "{how:?} {locale:?}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+}
+
+/// A prompt whose style the UTF-8 form `C2 9B` opened, with a plain reset
+/// after the prompt (review 80's witness). The reset is taken out with the
+/// other SGRs of the prompt echo, so what it ended is written in its place,
+/// as 1.5.1 writes it: `49`, `27` or `24`. A terminal that runs `C2 9B`
+/// would otherwise keep the style on the command and the lines after it;
+/// on one that prints `C2 9B` the style was never set and the off changes
+/// nothing. The bytes are 1.5.1's in both locales, both reset modes and
+/// under `--sanitize`.
+#[test]
+fn a_prompt_style_opened_by_c2_9b_is_ended_where_its_reset_was() {
+    for (code, off) in [("44", "49"), ("7", "27"), ("4", "24")] {
+        let format =
+            format!("\\302\\233{code}mR1#\\033[0m show \\033[1mint\\r\\nnext output here\\r\\nR1#");
+        for (flags, reset) in [
+            (&[][..], "\x1b[39m"),
+            (&["--no-minimal-reset"][..], "\x1b[0m"),
+            (&["--sanitize"][..], "\x1b[39m"),
+            (&["--sanitize", "--no-minimal-reset"][..], "\x1b[0m"),
+        ] {
+            let expected = [
+                b"\xc2\x9b".as_slice(),
+                code.as_bytes(),
+                b"mR1#\x1b[",
+                off.as_bytes(),
+                b"m ",
+                reset.as_bytes(),
+                b"show int\r\r\nnext output here\r\r\nR1#",
+            ]
+            .concat();
+            for locale in [&[("LC_ALL", "en_US.UTF-8")][..], &[("LC_ALL", "C")][..]] {
+                let out = printf_on_a_pty(OnPty::Stdout, locale, flags, &format);
+                assert!(
+                    out == expected,
+                    "{code} {flags:?} {locale:?}\n  got {:?}\n want {:?}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&expected)
+                );
+            }
+        }
+    }
+}
+
+/// A highlight is closed before a line end when the program's rendition
+/// draws blank cells in the foreground (inverse, strike-through,
+/// overline), so the next line is not painted in it. A style that a
+/// `C2 9B` SGR may have set counts too, as in 1.5.1: on a terminal that
+/// prints `C2 9B` the close and reopen change nothing. In a UTF-8 locale
+/// the full reset that closes it is not followed by the `C2 9B` style,
+/// because no restore is written from that form; in C the bytes are
+/// 1.5.1's.
+#[test]
+fn a_highlight_closes_before_a_line_end_where_a_c2_9b_style_may_draw_blank_cells() {
+    const GREEN: &[u8] = b"\x1b[38;2;0;255;0m";
+    for code in ["7", "9", "53"] {
+        let format = format!("\\302\\233{code}mlink up\\r\\nnext\\r\\n");
+        let restore = format!("\x1b[{code}m");
+        for (locale, full_reset_restore) in [
+            (&[("LC_ALL", "en_US.UTF-8")][..], ""),
+            (&[("LC_ALL", "C")][..], restore.as_str()),
+        ] {
+            for (flags, close) in [
+                (&[][..], "\x1b[39m".to_string()),
+                (
+                    &["--no-minimal-reset"][..],
+                    format!("\x1b[0m{full_reset_restore}"),
+                ),
+            ] {
+                let expected = [
+                    b"\xc2\x9b".as_slice(),
+                    code.as_bytes(),
+                    b"mlink ",
+                    GREEN,
+                    b"up",
+                    close.as_bytes(),
+                    b"\r\r\n",
+                    GREEN,
+                    close.as_bytes(),
+                    b"next\r\r\n",
+                ]
+                .concat();
+                let out = printf_on_a_pty(OnPty::Stdout, locale, flags, &format);
+                assert!(
+                    out == expected,
+                    "{code} {flags:?} {locale:?}\n  got {:?}\n want {:?}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(&expected)
+                );
+            }
+        }
+    }
+}
+
+/// Review 83's witness: a prompt off ends a style a `C2 9B` SGR opened, and
+/// a highlight on a later line still closes before its line end where that
+/// style drew blank cells, as in 1.5.1: the state without the off, which
+/// decides where the highlight ends, still holds the style. With full resets
+/// 1.5.1 closes the highlight after the line end, and so does this. The
+/// bytes are 1.5.1's in both locales, both reset modes and under
+/// `--sanitize`.
+#[test]
+fn a_prompt_off_after_a_c2_9b_style_still_closes_a_later_highlight_before_its_line_end() {
+    const GREEN: &[u8] = b"\x1b[38;2;0;255;0m";
+    for (code, off) in [("7", "27"), ("9", "29"), ("53", "55")] {
+        let format =
+            format!("\\302\\233{code}mR1#\\033[0m show \\033[1mint\\r\\nup\\r\\nnext\\r\\n");
+        let head = [
+            b"\xc2\x9b".as_slice(),
+            code.as_bytes(),
+            b"mR1#\x1b[",
+            off.as_bytes(),
+            b"m ",
+        ]
+        .concat();
+        let minimal = [
+            head.as_slice(),
+            b"\x1b[39mshow int\r\r\n",
+            GREEN,
+            b"up\x1b[39m\r\r\n",
+            GREEN,
+            b"\x1b[39mnext\r\r\n",
+        ]
+        .concat();
+        let full = [
+            head.as_slice(),
+            b"\x1b[0mshow int\r\r\n",
+            GREEN,
+            b"up\r\r\n\x1b[0mnext\r\r\n",
+        ]
+        .concat();
+        for (flags, expected) in [
+            (&[][..], &minimal),
+            (&["--sanitize"][..], &minimal),
+            (&["--no-minimal-reset"][..], &full),
+            (&["--sanitize", "--no-minimal-reset"][..], &full),
+        ] {
+            for locale in [&[("LC_ALL", "en_US.UTF-8")][..], &[("LC_ALL", "C")][..]] {
+                let out = printf_on_a_pty(OnPty::Stdout, locale, flags, &format);
+                assert!(
+                    out == *expected,
+                    "{code} {flags:?} {locale:?}\n  got {:?}\n want {:?}",
+                    String::from_utf8_lossy(&out),
+                    String::from_utf8_lossy(expected)
+                );
+            }
+        }
     }
 }
