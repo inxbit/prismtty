@@ -1,10 +1,17 @@
 name: Dependabot rebase
 
 # Auto-merge cannot update a branch that falls behind main, and branch
-# protection wants up-to-date branches. A branch update pushed with this
-# workflow's token would not start CI, so Dependabot does the rebase. Every
-# hour this asks Dependabot to rebase its own pull requests that are behind,
-# once per head commit, and pauses while a release pull request is open.
+# protection wants up-to-date branches. A branch update pushed with the
+# built-in workflow token would not start CI, so Dependabot does the rebase.
+# Every hour this asks Dependabot to rebase its own pull requests that are
+# behind, once per head commit, and pauses while a release pull request is
+# open.
+#
+# Dependabot only obeys commands from users with push access: it answers
+# github-actions[bot] with "Sorry, only users with push access can use that
+# command." So the comment is posted with the owner's fine-grained token, kept
+# in the DEPENDABOT_REBASE_TOKEN Actions secret (Pull requests: read and
+# write). When the token expires this job fails until it is replaced.
 on:
   schedule:
     - cron: "23 * * * *"
@@ -19,12 +26,11 @@ jobs:
     if: github.repository == 'inxbit/prismtty'
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions:
-      pull-requests: write
+    permissions: {}
     steps:
       - name: Ask Dependabot to rebase pull requests behind main
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.DEPENDABOT_REBASE_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
           releases="$(gh pr list --repo "${REPO}" --state open --limit 100 --json title \
