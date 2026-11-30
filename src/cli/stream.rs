@@ -825,6 +825,12 @@ fn apply_automatic_profile_switch<W: Write>(
             runtime.accept_transition();
         } else {
             runtime.reject_transition();
+            // A return confirmed earlier in the same read stands when only
+            // the next switch fails: draw the profiles the runtime kept.
+            let kept = runtime.active_profiles();
+            if kept.as_slice() != session.profile_names() {
+                apply_automatic_profile_switch(session, writer, trace, None, kept);
+            }
         }
     }
     accepted

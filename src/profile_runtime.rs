@@ -364,7 +364,6 @@ impl ProfileRuntime {
         self.clock = Some(now);
     }
 
-    #[cfg(test)]
     pub(crate) fn active_profiles(&self) -> Vec<String> {
         self.active_profiles.clone()
     }
@@ -731,7 +730,7 @@ impl ProfileRuntime {
         let transition = self.observe_output_inner(visible_output, store);
         self.note_child_prompt();
         if transition.is_some() {
-            self.transition_rollback = Some(rollback);
+            self.transition_rollback.get_or_insert(rollback);
         }
         transition
     }
@@ -763,11 +762,14 @@ impl ProfileRuntime {
             {
                 // What follows the line end that confirmed the return is the
                 // parent's output, read like any other: a banner there opens
-                // the next device.
+                // the next device. Rejecting that switch leaves the return.
+                let returned = self.transition_state();
                 let rest_text = String::from_utf8_lossy(rest).into_owned();
-                return self
-                    .observe_output_after_exits(rest, &rest_text, store)
-                    .or(decision.transition);
+                let next = self.observe_output_after_exits(rest, &rest_text, store);
+                if next.is_some() {
+                    self.transition_rollback = Some(returned);
+                }
+                return next.or(decision.transition);
             }
             if decision.rest_from.is_none() {
                 self.output_window.push_str(&text);
