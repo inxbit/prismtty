@@ -4237,9 +4237,9 @@ fn string_payload_is_inert(text: &[u8]) -> bool {
 /// valid UTF-8 on a terminal known to read UTF-8. To a terminal that reads
 /// 8-bit bytes a byte from 80 to 9F is a C1 control even inside what UTF-8
 /// reads as one character (`E2 80 9B` holds a CSI), so there any byte past
-/// ASCII counts against it. A character cut off at the end of the chunk is
-/// held for the next read and judged whole there.
-fn text_is_inert(text: &[u8], reads_utf8: bool, at_chunk_end: bool) -> bool {
+/// ASCII counts against it. The read loop holds back a character that a
+/// read cuts off, so it is judged whole with the next read.
+fn text_is_inert(text: &[u8], reads_utf8: bool) -> bool {
     if text
         .iter()
         .any(|byte| (*byte < 0x20 || *byte == 0x7f) && !listed_text_control(*byte))
@@ -4249,13 +4249,7 @@ fn text_is_inert(text: &[u8], reads_utf8: bool, at_chunk_end: bool) -> bool {
     if text.is_ascii() {
         return true;
     }
-    if !reads_utf8 {
-        return false;
-    }
-    match std::str::from_utf8(text) {
-        Ok(_) => true,
-        Err(error) => at_chunk_end && error.error_len().is_none(),
-    }
+    reads_utf8 && std::str::from_utf8(text).is_ok()
 }
 
 /// Whether `byte`, a C0 control or DEL in the text, is on [`CONTROL_TABLE`].
@@ -4322,12 +4316,11 @@ struct LayoutModes {
 impl LayoutModes {
     fn observe(&mut self, tokens: &[Token]) {
         let reads_utf8 = terminal_reads_utf8();
-        for (index, token) in tokens.iter().enumerate() {
+        for token in tokens {
             match token {
                 Token::Ansi(bytes) => self.observe_control(bytes),
                 Token::Text(text) => {
-                    let at_chunk_end = index + 1 == tokens.len();
-                    if !text_is_inert(text, reads_utf8, at_chunk_end) {
+                    if !text_is_inert(text, reads_utf8) {
                         self.unlisted_control = true;
                     }
                 }
