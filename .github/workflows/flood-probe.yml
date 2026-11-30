@@ -102,12 +102,11 @@ jobs:
             grep -E '^test cli|left:|right:|test result|recorded end=|flood: |given back after' "$out/red-leg-$name.txt" | tee -a "$out/summary.txt"
             git checkout -- src/cli/pty.rs
           }
-          # Flood: the three ignore calls (in the handler that records an
-          # End, at taking it, and at catching the signals again).
-          sed -i -e 's/^        let _ = ignore_messages_from_now_on();$/        \/\/ fix taken out for the red leg/' \
-            -e 's/^    ignore_messages_for_the_end();$/    \/\/ fix taken out for the red leg/' src/cli/pty.rs
-          red_leg flood 3 a_flood_of_messages_cannot_hold_up_the_normal_end \
-            an_end_recorded_while_the_watcher_waits_for_the_reap_lock_ignores_the_messages
+          # Flood: the handler no longer blocks the messages on its thread
+          # once an End is recorded (it still does not pass them on).
+          sed -i -e 's/^        block_messages_on_return(context);$/        \/\/ fix taken out for the red leg/' src/cli/pty.rs
+          red_leg flood 1 a_flood_of_messages_cannot_hold_up_the_normal_end \
+            an_end_recorded_while_the_watcher_waits_for_the_reap_lock_frees_the_flooded_thread
           # Give-back: the stopping thread gives the messages back even when
           # an End passed the gate first.
           sed -i -e 's/^        if gate.is_err() {$/        if false { \/\/ gate taken out for the red leg/' src/cli/pty.rs
