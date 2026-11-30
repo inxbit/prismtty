@@ -269,10 +269,12 @@ without reinstallation, later signals take their previous actions.
 
 SIGUSR1 and SIGUSR2 sent to PrismTTY are passed to the command it started,
 alone, while it runs, unless PrismTTY inherited them ignored or blocked, and do
-not end PrismTTY themselves; like any signals of one kind they can coalesce,
-and one that arrives after PrismTTY began to end the session is not passed on:
-from then on PrismTTY ignores both, so even a flood of them cannot hold up the
-end.
+not end PrismTTY themselves; like any signals of one kind they can coalesce.
+From the moment PrismTTY records a signal that ends it, it ignores SIGUSR1 and
+SIGUSR2, a single one as much as a flood, so none sent after that is passed on
+and a flood of them cannot hold up that end. When the command ends without such
+a signal, the two stay caught until PrismTTY exits, and a flood of them can
+delay that end.
 A worker that handles SIGUSR1 while the command PrismTTY started ignores it
 gets nothing, and a shell that leaves SIGUSR1 at its default action dies from
 it and ends the session; to reach a server started through a shell, start it

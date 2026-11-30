@@ -6,15 +6,15 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
-- A flood of SIGUSR1 or SIGUSR2 sent to PrismTTY while it ends the session
-  no longer holds up that end. Such a message was already not passed on once
-  PrismTTY had taken a signal that ends it, but PrismTTY still ran its
-  handler for each one, and a flood faster than that handler (seen on Linux
-  at about a million signals a second) kept PrismTTY's main thread in it.
-  A command that cleaned up and exited by itself then gave 128 plus the
-  signal after about four seconds instead of its own exit code. PrismTTY now
-  ignores SIGUSR1 and SIGUSR2 from the moment it takes the ending signal.
-  Nothing changes outside such a flood. The bug came with 1.5.0.
+- From the moment PrismTTY records a signal that ends it, such as SIGTERM,
+  it now ignores SIGUSR1 and SIGUSR2, a single one as much as a flood; none
+  sent after that is passed on. Before, it still ran its handler for each
+  one, and a flood faster than that handler (seen on Linux at about a million
+  signals a second) kept PrismTTY's main thread in it: a command that cleaned
+  up and exited by itself then gave 128 plus the signal after about four
+  seconds instead of its own exit code. The bug came with 1.5.0. Known limit:
+  when the command ends without such a signal, SIGUSR1 and SIGUSR2 stay
+  caught until PrismTTY exits, and a flood of them can delay that end.
 
 ## 1.5.2 - 2026-11-30
 
