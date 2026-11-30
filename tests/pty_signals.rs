@@ -2149,25 +2149,33 @@ fn external_signal_is_forwarded_to_wrapped_child() {
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(ptty_pid, libc::SIGTERM) }, 0);
 
-    // The child's TERM trap writes the marker; poll for it.
+    // The child's TERM trap writes the marker and exits; poll for it.
     let forwarded = wait_for_condition(Duration::from_secs(10), || {
         std::fs::read_to_string(&marker_path)
             .map(|c| c.contains("forwarded"))
             .unwrap_or(false)
     });
+    let marker_at = signal_started.elapsed();
+    let status = session.wait_for_exit(Duration::from_secs(4));
+    let exited_after_marker = signal_started.elapsed().saturating_sub(marker_at);
 
-    assert_eq!(
-        session.wait_for_exit(Duration::from_secs(2)),
-        Some(0),
-        "the wrapper did not return the exit code of the command that handled SIGTERM"
-    );
     assert!(
         forwarded,
         "wrapped child never received the forwarded SIGTERM (it was orphaned)"
     );
+    assert_eq!(
+        status,
+        Some(0),
+        "the wrapper did not return the exit code of the command that handled SIGTERM"
+    );
+    // Timed from the command's exit, not from the signal: a wrapper that
+    // waits through the two-second grace ends about two seconds after the
+    // signal although its command exited at once, while a command that a
+    // loaded runner kept from its trap for a while says nothing about it.
     assert!(
-        signal_started.elapsed() < Duration::from_secs(2),
-        "graceful child exit waited through the full termination grace period"
+        exited_after_marker < Duration::from_millis(1500),
+        "graceful child exit waited through the full termination grace period: the wrapper \
+         ended {exited_after_marker:?} after its command, which exited {marker_at:?} after the signal"
     );
     wrapped_guard.disarm();
 }
