@@ -4021,8 +4021,10 @@ fn run_redirected(
         // spawned and has not reaped.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     }
+    // Long enough for a command killed by SIGQUIT on Linux, whose death runs
+    // the core handler first: on one CI runner that took more than 6 s.
     let status = wrapper
-        .wait_for_exit(Duration::from_secs(10))
+        .wait_for_exit(Duration::from_secs(30))
         .expect("wrapper exits");
     let mut output = std::fs::read_to_string(&output_path).unwrap_or_default();
     output.push_str(&std::fs::read_to_string(scratch.path("stderr")).unwrap_or_default());
