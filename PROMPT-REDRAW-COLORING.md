@@ -5,8 +5,9 @@ prompt, and a device prompt redrawn with `CSI G`. Over ssh or a slow link,
 the last lines of a command's output often arrive in the same read as that
 redraw. PrismTTY writes a read that holds a cursor move as it came, because
 added colors can be drawn in the wrong place once the cursor moves. When the
-conditions below hold, it colors the complete lines before the line with the
-first cursor move and writes the rest of the read as it came.
+conditions below hold, it colors the leading complete lines of such a read,
+up to the first line that does not qualify, and writes the rest of the read
+as it came.
 
 This applies to interactive output only. Piped and file output,
 `profiles test` and the library's `Highlighter::highlight*` are unchanged.
@@ -18,22 +19,38 @@ judges the read, and `LayoutModes` with `CONTROL_TABLE` judges the session.
 The lines are colored only when all of these hold:
 
 - PrismTTY could read the terminal's size just before it processed the read.
-- The read's last line still shows its prompt when the read ends. A
-  percentage such as `50% ` does not count. PrismTTY follows the cursor on
-  that line with the terminal's width, and the read stays as it came when a
-  later write or erase may reach the prompt or the cursor may have left its
-  row: after a move that stops at the edge of the screen and comes back over
-  the prompt, after text that reaches the last column, or after a line feed
-  from past the first column. A prompt holding characters that are not
-  ASCII, whose widths PrismTTY does not know, is taken to cover two columns
-  for each of them and counts only if that fits on the row. A write or erase
-  after it that PrismTTY cannot place clear of those columns, such as a right
-  prompt or an erase in line, forgets it.
-- Every other control in the read keeps the cursor on its row or below: moves
-  along the row, erase in line and below, SGR, bracketed paste, cursor-key and
-  keypad modes, and the window title or directory. A line that is rewritten in
-  place, holds a tab or shows a prompt with a typed command stays as it came,
-  and so does every line after it.
+- The read's last line holds text shaped like a prompt, and it is still
+  there when the read ends. PrismTTY tests the shape of the text written on
+  that line since the last carriage return, tab, cursor move or erase, not
+  the shell's actual prompt, so other text of that shape counts too. Without
+  its trailing spaces the text must end in `>`, `#`, `$` or `%`, or in a
+  Unicode prompt mark such as `❯`, among the other conditions in
+  `looks_like_prompt_tail`. A number followed by `%`, such as `50% `, does
+  not count.
+- PrismTTY follows the cursor's column on that line, on a terminal of the
+  width it read, while the column is certain. A carriage return, or `CSI G`
+  with a count it can read, makes it certain, and `CSI C` and `CSI D` keep
+  it, stopping at the edges of the screen as the terminal stops them. Text
+  that reaches the last column, a tab, a character that is not ASCII, a move
+  whose count is too large to read, and a line feed from any column but the
+  first make it uncertain. Text shaped like a prompt counts only when it
+  starts at a certain column and its width, taken as one column for each
+  ASCII character and two for each other one, fits on the row. A write or
+  erase that may reach the prompt's columns, or that comes while the column
+  is uncertain, forgets the prompt, and so does a line feed.
+- Every control in the read is SGR or one of these, none of which moves the
+  cursor off its row: `CSI G`, `CSI C` and `CSI D` with one decimal count or
+  none, erase in line (`CSI K` with no parameter, 0, 1 or 2), erase below
+  (`CSI J` with no parameter or 0), bracketed paste and cursor-key mode
+  (`CSI ? 2004` and `CSI ? 1`, set or reset), keypad mode (`ESC =`, `ESC >`),
+  and the window title or directory (OSC 0, 1, 2 or 7, under the string rule
+  below).
+  The text holds no control but CR, LF and HT.
+- Only lines that end in a line feed before the first cursor move, and hold
+  nothing but text and SGR, are colored. A line with a tab, a carriage
+  return followed by more of the line, or text that reads as a prompt
+  followed by a typed command stays as it came, and so does every line after
+  it.
 - No control is cut off at the end of the read.
 - A read with text past ASCII qualifies only when the terminal is known to
   read UTF-8. The command line takes a UTF-8 locale to mean that the terminal
@@ -49,22 +66,24 @@ turns it back on, RIS included:
   mode (`CSI ? 2 l`), Tektronix mode (`CSI ? 38 h`), 80 or 132 columns
   (`CSI ? 3 h` and `l`), rows of double width or height (`ESC # 3`, `4` and
   `6`), window resizes, status lines, newline mode (`CSI 20 h`), a soft reset
-  (DECSTR), a character set other than ASCII as G0, shift out, every C1
+  (DECSTR), any character set designation but ASCII as G0, shift out, every C1
   control in its 8-bit or UTF-8 form, every DCS, SOS, PM and APC string but
   vim's probe, a decoding switch other than `ESC % @` and `ESC % G`, and a
   restore of saved modes (XTRESTORE).
 - A C0 control in the text that is not on the table.
-- Text past ASCII while the terminal is not known to read UTF-8. To a terminal
-  that reads 8-bit bytes, a byte from 80 to 9F is a C1 control even inside
-  what UTF-8 reads as one character: `E2 80 9B` is U+201B in UTF-8 and a CSI
-  to such a terminal. Under the C locale on macOS, vim writes one such byte
-  (`BD`) when it starts, so opening vim there turns coloring off.
+- Text past ASCII while the terminal is not known to read UTF-8: any byte
+  from 80 to FF. To a terminal that reads 8-bit bytes, a byte from 80 to 9F
+  is a C1 control even inside what UTF-8 reads as one character: `E2 80 9B`
+  is U+201B in UTF-8 and a CSI to such a terminal. Under the C locale on
+  macOS, vim writes a byte past ASCII (`BD`) when it starts, so opening vim
+  there turns coloring off.
 - Text that is not valid UTF-8 under a UTF-8 locale, such as a lone `FF` or a
   lead byte with no continuation. A character cut off by the end of a read is
   judged whole when the rest of it arrives.
 - A title, directory or other string on the table whose text holds a C0
-  control, ESC, DEL or a byte from 80 to 9F, or, past ASCII, anything but valid
-  UTF-8 under a UTF-8 locale. A byte from 80 to 9F counts inside a UTF-8
+  control (ESC among them), DEL or a byte from 80 to 9F; any byte past ASCII
+  while the terminal is not known to read UTF-8; or, under a UTF-8 locale,
+  text that is not valid UTF-8. A byte from 80 to 9F counts inside a UTF-8
   character too, so a window title holding `界` (`E7 95 8C`) or `❯`
   (`E2 9D AF`) turns coloring off. A title holding `é` (`C3 A9`) under a UTF-8
   locale does not.
@@ -72,8 +91,11 @@ turns it back on, RIS included:
   parameters, or a switch to the alternate screen (`CSI ? 47 h`,
   `CSI ? 1047 h`, `CSI ? 1049 h`, also inside a longer list). Some terminals
   save autowrap with the cursor and restore it, where PrismTTY cannot see it.
-  apt's and dpkg's progress bar saves the cursor while a scroll region is set,
-  so after it such reads are written as before.
+  For this rule a scroll region counts as set, even one that spans the
+  screen, unless the last `CSI r` had a top of at most 1 and no bottom or a
+  bottom of 0, or RIS came after it. apt's and dpkg's progress bar saves the
+  cursor while a scroll region is set, so after it such reads are written as
+  before.
 - Local echo (`--local-echo`), which writes typed bytes to the terminal
   outside the highlighter.
 
@@ -82,7 +104,8 @@ turns it back on, RIS included:
 A few controls on the table leave a state that PrismTTY follows. While one is
 on, such reads stay as they came. A state counts as on after any form that
 may set it, a mode number at any position in the list included, and is
-cleared only by its exact reset within the first 16 parameters.
+cleared only by its exact reset within the first 16 parameters, or by RIS for
+the states marked Yes.
 
 | State | Set by | Cleared by | RIS clears it |
 | --- | --- | --- | --- |
@@ -102,11 +125,17 @@ the states marked Yes and nothing in the session guard.
 ## Controls on the table
 
 `CONTROL_TABLE` lists each entry with the reason it is there; the references
-are to xterm's source unless named. A CSI entry takes plain parameters up to
-the count the table gives. In short, the entries that change no followed state
-are:
+are to xterm's source unless named. A CSI matches an entry only with plain
+parameters (digits and `;`, and `:` as well for SGR) and at most one
+intermediate byte. The entries for a CSI with neither a private marker nor an
+intermediate limit how many parameters it may hold, SGR excepted; a window
+operation (`CSI t`) is matched by its first parameter alone; and a mode set or
+reset (`CSI h`, `CSI l`) is on the table only when every mode number in it
+is, however a terminal reads the list. An OSC is matched by its number, or
+for iTerm2's by how its text starts, and its text must pass the string rule.
+In short, the entries that change no followed state are:
 
-- C0 in the text: NUL, BEL, BS, HT, LF, VT, FF, CR, SI and DEL.
+- C0 and DEL in the text: NUL, BEL, BS, HT, LF, VT, FF, CR and SI, and DEL.
 - SGR with any parameters.
 - Cursor moves: CUU, CUD, CUF, CUB, CNL, CPL, CHA, CUP, HVP, VPA, VPR, HPR,
   HPA, IND, NEL and RI.
@@ -132,8 +161,7 @@ are:
   alignment test (`ESC # 8`), and ST alone.
 - OSC 0, 1, 2, 4, 7, 8, 10, 11, 12, 52, 104, 110, 111, 112, 133 and 633, and
   iTerm2's OSC 1337 `CurrentDir=`, `RemoteHost=`, `SetMark`,
-  `ShellIntegrationVersion=` and `SetUserVar=`, each under the string rule
-  above.
+  `ShellIntegrationVersion=` and `SetUserVar=`.
 
 ## Known limits
 

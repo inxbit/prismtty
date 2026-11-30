@@ -11,26 +11,25 @@ All notable changes to PrismTTY are documented here.
   arrive alone. zsh's right prompt and a device prompt redrawn with `CSI G`
   are such redraws, and ssh or a slow link often delivers a command's last
   lines in the same read. Before, any read that held a cursor move was written
-  as it came. PrismTTY colors those lines only when it can follow the cursor
-  on the prompt's row and nothing in the session so far is excluded by the
-  rule in
+  as it came. PrismTTY colors those lines only when the read ends in text
+  shaped like a prompt, such as `host% ` or `R1# `, on a row whose cursor it
+  can follow, and nothing in the session so far is excluded by the rule in
   [PROMPT-REDRAW-COLORING.md](https://github.com/inxbit/prismtty/blob/main/PROMPT-REDRAW-COLORING.md),
-  which also lists the controls it follows. Every other such read is written
-  as before.
+  which also lists the controls it follows. It tests the shape of that text,
+  not the shell's actual prompt. Every other such read is written as before.
   Piped and file output, `profiles test` and the library's
   `Highlighter::highlight*` are unchanged.
 
   These keep such reads as they came for the rest of the session:
   - a control that is not on the list, such as VT52 mode, a soft reset
-    (DECSTR) or a character set other than ASCII;
+    (DECSTR) or a character set designation other than ASCII as G0;
   - local echo (`--local-echo`);
-  - a program that saves the cursor while a scroll region is set, as apt's
-    and dpkg's progress bar does;
+  - a program that saves the cursor while a state PrismTTY follows is set,
+    such as a scroll region, as apt's and dpkg's progress bar does;
   - a window title or directory holding a character whose UTF-8 form has a
-    byte from 80 to 9F, such as `界` or `❯`, or, under a locale that is not
-    UTF-8, any character past ASCII;
-  - under a locale that is not UTF-8, any text past ASCII; under a UTF-8
-    locale, text that is not valid UTF-8.
+    byte from 80 to 9F, such as `界` or `❯`;
+  - under a locale that is not UTF-8, any text past ASCII, in the output or
+    in a title; under a UTF-8 locale, text that is not valid UTF-8.
 
   Known limits:
   - If a later read moves the cursor back into one of those lines and
