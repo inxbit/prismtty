@@ -6,9 +6,14 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
-- Leaving a device that you reached from another device now returns to the
+- Leaving a device that you reached from another device can now return to the
   first device's colors, where PrismTTY used to keep the colors of the device
-  you left. It watches for two exchanges:
+  you left. In short: after `exit`, `quit`, `logout` or Ctrl-D on the inner
+  device, the colors return when the outer device's prompt is back and the
+  first command you type there is shown as you typed it. If that first command
+  is edited or recalled (Backspace, Tab, an arrow key, a history recall), the
+  colors stay as before. The exact conditions follow. It watches for two
+  exchanges:
 
   - After you type or paste `exit`, `quit` or `logout`, or press Ctrl-D on an
     empty line, on a device you opened by typing `ssh`, `mosh` or `telnet` on
