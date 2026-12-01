@@ -4194,15 +4194,31 @@ mod tests {
     // the signal number, so we reap with waitpid and map the raw status).
     #[test]
     fn exit_code_from_wait_maps_signal_deaths_to_128_plus_signal() {
-        use std::os::unix::process::ExitStatusExt;
+        use std::os::unix::process::{CommandExt, ExitStatusExt};
 
         let raw_status = |script: &str| {
-            std::process::Command::new("sh")
-                .arg("-c")
-                .arg(script)
-                .status()
-                .expect("run sh")
-                .into_raw()
+            let mut command = std::process::Command::new("sh");
+            command.arg("-c").arg(script);
+            // SAFETY: the closure runs in the forked child before exec and only calls
+            // async-signal-safe functions on a stack-local signal set. A signal the test runner
+            // inherited as ignored or blocked must not keep sh alive.
+            unsafe {
+                command.pre_exec(|| {
+                    let mut set = std::mem::zeroed::<libc::sigset_t>();
+                    libc::sigemptyset(&mut set);
+                    #[cfg(target_os = "linux")]
+                    let signals = [libc::SIGTERM, 64];
+                    #[cfg(not(target_os = "linux"))]
+                    let signals = [libc::SIGTERM];
+                    for signal in signals {
+                        libc::sigaddset(&mut set, signal);
+                        libc::signal(signal, libc::SIG_DFL);
+                    }
+                    libc::sigprocmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+                    Ok(())
+                });
+            }
+            command.status().expect("run sh").into_raw()
         };
         assert_eq!(super::exit_code_from_wait(raw_status("exit 0")), 0);
         assert_eq!(super::exit_code_from_wait(raw_status("exit 42")), 42);
@@ -5451,7 +5467,7 @@ mod tests {
         if probe_state("cleanup_after_end_probe").is_none() {
             return;
         }
-        let (mut child, _pty) = spawn_command("sleep", &["5"]);
+        let (mut child, _pty) = spawn_command("sleep", &["60"]);
         let pid = child.process_id().expect("decoy pid") as libc::pid_t;
         super::set_forward_child_pid(pid);
         {
@@ -7192,13 +7208,15 @@ mod tests {
 
     // A waiter that could not report the exit closes the pipe without a
     // byte. The reader then reads to the master's EOF exactly as without it,
-    // and stops polling the dead pipe.
+    // and stops polling the dead pipe. /dev/null stands in for that pipe: it
+    // reads as the end at once, and it has no write end that a child another
+    // test spawns could inherit, as a pipe's can between pipe() and
+    // FD_CLOEXEC and then hold open after the test has closed its own.
     #[test]
     fn child_exit_reader_without_an_exit_byte_reads_to_eof() {
         use std::io::{Read, Write};
 
-        let (exit_read, exit_write) = test_pipe();
-        drop(exit_write);
+        let exit_read = std::fs::File::open("/dev/null").expect("open /dev/null");
         let (master_read, mut master_write) = test_pipe();
         let exit_seen = Arc::new(AtomicBool::new(false));
         let mut reader = exit_reader(master_read, exit_read, &exit_seen);

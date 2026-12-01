@@ -737,7 +737,8 @@ fn noninteractive_termination_reaps_a_signal_immune_child_group() {
     let marker_path = marker.path().to_path_buf();
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
-    let ptty = Command::new(env!("CARGO_BIN_EXE_ptty"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
+    command
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -746,9 +747,11 @@ fn noninteractive_termination_reaps_a_signal_immune_child_group() {
         )
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn noninteractive ptty");
+        .stderr(Stdio::null());
+    // A wrapper that inherited SIGTERM ignored or blocked keeps it so, and
+    // the test's SIGTERM would then reach nothing.
+    start_with_signals(&mut command, Leader::Inherited, &at_default(&TEST_SIGNALS));
+    let ptty = command.spawn().expect("spawn noninteractive ptty");
     let mut ptty = ProcessGuard::new(ptty);
     let (wrapped_pid, descendant_pid) = wait_for_pid_pair(&marker_path, Duration::from_secs(10));
     wrapped_guard.set(wrapped_pid);
@@ -1299,47 +1302,136 @@ fn interactive_command_gets_the_iterm_guard_environment() {
     );
 }
 
-fn assert_terminal_restored_after(signal: libc::c_int) {
+/// The ending signals the test below sends, by the names `trap` takes.
+const HANDLED_ENDS: [(libc::c_int, &str); 9] = [
+    (libc::SIGTERM, "TERM"),
+    (libc::SIGHUP, "HUP"),
+    (libc::SIGQUIT, "QUIT"),
+    (libc::SIGINT, "INT"),
+    (libc::SIGALRM, "ALRM"),
+    (libc::SIGVTALRM, "VTALRM"),
+    (libc::SIGPROF, "PROF"),
+    (libc::SIGXCPU, "XCPU"),
+    (libc::SIGXFSZ, "XFSZ"),
+];
+
+/// By when, after the signal, the command's handler must be about to exit
+/// for its exit code to be owed: well inside the wrapper's two-second grace.
+const HANDLED_BY: Duration = Duration::from_millis(1500);
+
+/// What one round of the test below saw after it sent its signal, for its
+/// failure messages: when the command's handler started and when it was
+/// about to exit, when the wrapper exited, and how.
+#[derive(Debug)]
+struct HandledEnd {
+    started: Option<Duration>,
+    exiting: Option<Duration>,
+    wrapper_exited: Option<Duration>,
+    status: Option<(Option<i32>, Option<i32>)>,
+}
+
+/// Sends `name` to a wrapper whose command handles it and exits 0, and
+/// records what happened. The terminal must be restored at once.
+///
+/// The command waits on the `wait` builtin, which a trapped signal ends at
+/// once, for a child that ignores the ending signals; the wrapper kills that
+/// child with the rest of the group once the command has exited. Had the
+/// command waited on a foreground child, it would run its handler only once
+/// that child, which gets the signal too, was gone, and a child killed by
+/// SIGQUIT, SIGXCPU or SIGXFSZ dumps core first: on the Ubuntu runners
+/// through systemd-coredump, which can take seconds, past the grace.
+fn handled_end(
+    signal: libc::c_int,
+    name: &'static str,
+    earlier: &[(&str, HandledEnd)],
+) -> HandledEnd {
     use std::os::unix::process::ExitStatusExt;
 
     let scratch = Scratch::new();
+    let names = HANDLED_ENDS.map(|(_, name)| name).join(" ");
     let mut session = OnTerminal::start(
         &scratch,
         &[],
         &format!(
-            "trap 'sleep 0.3; exit 0' HUP INT QUIT TERM ALRM VTALRM PROF XCPU XFSZ; echo READY; {IDLE}"
+            "trap 'echo started > \"$SCRATCH/started\"; sleep 0.3; echo exiting > \"$SCRATCH/exiting\"; exit 0' {names}; \
+             trap > \"$SCRATCH/traps\"; \
+             (trap '' {names}; echo READY; exec sleep 10) & wait $!"
         ),
     );
+    let traps = std::fs::read_to_string(scratch.path("traps")).unwrap_or_default();
+    assert!(
+        traps.lines().any(|line| line.contains("exiting")
+            && line
+                .split_whitespace()
+                .last()
+                .is_some_and(|last| last.strip_prefix("SIG").unwrap_or(last) == name)),
+        "the command had no handler for SIG{name} when it was sent: {traps:?}; earlier: {earlier:?}"
+    );
+    let sent = Instant::now();
     send(session.pid, signal);
     assert!(
         wait_for_condition(Duration::from_secs(1), || session.is_restored()),
-        "terminal attributes were not restored after signal {signal}"
+        "terminal attributes were not restored after SIG{name}; earlier: {earlier:?}"
     );
-    let status = session.wait(Duration::from_secs(5));
-    assert_eq!(
-        (status.signal(), status.code()),
-        (None, Some(0)),
-        "the wrapper did not return the exit code of the command that handled signal {signal}"
-    );
+    let mut round = HandledEnd {
+        started: None,
+        exiting: None,
+        wrapper_exited: None,
+        status: None,
+    };
+    let seen = |round: &mut HandledEnd, at: Duration| {
+        if round.started.is_none() && scratch.path("started").exists() {
+            round.started = Some(at);
+        }
+        if round.exiting.is_none() && scratch.path("exiting").exists() {
+            round.exiting = Some(at);
+        }
+    };
+    while sent.elapsed() < Duration::from_secs(6) {
+        seen(&mut round, sent.elapsed());
+        if let Some(status) = session.exited() {
+            let at = sent.elapsed();
+            // A marker written just before this check is seen here, by `at`.
+            seen(&mut round, at);
+            round.wrapper_exited = Some(at);
+            round.status = Some((status.signal(), status.code()));
+            break;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    round
 }
 
 /// The signals that end the wrapper restore the terminal it put in raw mode,
 /// and a command that handles one and exits by itself keeps its exit code.
-/// SIGUSR1 and SIGUSR2 are messages for the command instead (below).
+/// SIGUSR1 and SIGUSR2 are messages for the command instead (below). Each
+/// round first checks what that exit code depends on, and says which failed.
 #[test]
 fn ending_signals_restore_raw_terminal_state_and_keep_a_handled_exit_code() {
-    for signal in [
-        libc::SIGTERM,
-        libc::SIGHUP,
-        libc::SIGQUIT,
-        libc::SIGINT,
-        libc::SIGALRM,
-        libc::SIGVTALRM,
-        libc::SIGPROF,
-        libc::SIGXCPU,
-        libc::SIGXFSZ,
-    ] {
-        assert_terminal_restored_after(signal);
+    let mut rounds: Vec<(&str, HandledEnd)> = Vec::new();
+    for (signal, name) in HANDLED_ENDS {
+        let round = handled_end(signal, name, &rounds);
+        rounds.push((name, round));
+        let (_, round) = rounds.last().expect("this round");
+        assert!(
+            round.started.is_some(),
+            "the command never ran its handler for SIG{name}: {rounds:?}"
+        );
+        assert!(
+            round.exiting.is_some_and(|at| at < HANDLED_BY),
+            "the command's handler for SIG{name} was not about to exit within {HANDLED_BY:?} \
+             of the signal, too close to the wrapper's two-second grace to owe its code: {rounds:?}"
+        );
+        assert!(
+            round.wrapper_exited.is_some(),
+            "the wrapper did not exit within 6 s of SIG{name}: {rounds:?}"
+        );
+        assert_eq!(
+            round.status,
+            Some((None, Some(0))),
+            "the command exited 0 by itself within {HANDLED_BY:?} of SIG{name}, and the \
+             wrapper did not return that 0: {rounds:?}"
+        );
     }
 }
 
@@ -1409,7 +1501,33 @@ fn file_counter(path: &std::path::Path) -> Option<u64> {
     std::fs::read_to_string(path).ok()?.trim().parse().ok()
 }
 
+/// Runs the job-control round for `signal`, and once more if the wrapped
+/// child ran while ptty was stopped. A SIGCONT from outside (see
+/// JOB_CONTROL_OBSERVE_LIMIT) can run it for a moment in one round; ptty
+/// continuing it before its own stop would do so in every round, and fails.
 fn assert_job_control_stop_resume(signal: libc::c_int) {
+    let Some(first) = job_control_round(signal) else {
+        return;
+    };
+    eprintln!("job-control round for signal {signal} runs again: {first}");
+    if let Some(second) = job_control_round(signal) {
+        panic!(
+            "wrapped child kept running while ptty was stopped by signal {signal}, in two \
+             rounds: {first}; then {second}"
+        );
+    }
+}
+
+fn resumed_lines(path: &std::path::Path) -> usize {
+    std::fs::read_to_string(path).map_or(0, |contents| {
+        contents.lines().filter(|line| *line == "resumed").count()
+    })
+}
+
+/// One stop and resume of a wrapped shell by `signal`. Returns what was seen
+/// when the shell's heartbeat moved while ptty was stopped, after finishing
+/// the round; every other failure panics.
+fn job_control_round(signal: libc::c_int) -> Option<String> {
     use nix::sys::termios::{LocalFlags, tcgetattr};
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     use nix::unistd::Pid;
@@ -1539,14 +1657,27 @@ fn assert_job_control_stop_resume(signal: libc::c_int) {
     );
     // The stop persists until this test resumes the wrapper, so the child must
     // stay frozen: a momentary stop followed by a spurious continue would
-    // advance the heartbeat here.
+    // advance the heartbeat here. When it does, what continued whom is
+    // recorded: whether the wrapper was continued (WCONTINUED) and whether
+    // the shell's CONT trap ran.
     let frozen_heartbeat = file_counter(&heartbeat_path);
+    let resumed_before = resumed_lines(&resume_path);
     thread::sleep(HEARTBEAT_FREEZE_WINDOW);
-    assert_eq!(
-        file_counter(&heartbeat_path),
-        frozen_heartbeat,
-        "wrapped child kept running while ptty was stopped by signal {signal}"
-    );
+    let heartbeat_after = file_counter(&heartbeat_path);
+    let missed_freeze = (heartbeat_after != frozen_heartbeat).then(|| {
+        let wrapper_continued = matches!(
+            waitpid(
+                Pid::from_raw(pid),
+                Some(WaitPidFlag::WCONTINUED | WaitPidFlag::WNOHANG)
+            ),
+            Ok(WaitStatus::Continued(_))
+        );
+        format!(
+            "heartbeat {frozen_heartbeat:?} then {heartbeat_after:?}, wrapper continued \
+             (WCONTINUED) {wrapper_continued}, CONT trap lines {resumed_before} then {}",
+            resumed_lines(&resume_path)
+        )
+    });
     let stopped_heartbeat = file_counter(&heartbeat_path).unwrap_or(heartbeat_before_stop);
 
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
@@ -1587,6 +1718,7 @@ fn assert_job_control_stop_resume(signal: libc::c_int) {
         "wrapped child survived cleanup after job-control signal {signal}"
     );
     child_guard.disarm();
+    missed_freeze
 }
 
 #[test]
@@ -2060,25 +2192,33 @@ fn external_signal_is_forwarded_to_wrapped_child() {
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(ptty_pid, libc::SIGTERM) }, 0);
 
-    // The child's TERM trap writes the marker; poll for it.
+    // The child's TERM trap writes the marker and exits; poll for it.
     let forwarded = wait_for_condition(Duration::from_secs(10), || {
         std::fs::read_to_string(&marker_path)
             .map(|c| c.contains("forwarded"))
             .unwrap_or(false)
     });
+    let marker_at = signal_started.elapsed();
+    let status = session.wait_for_exit(Duration::from_secs(4));
+    let exited_after_marker = signal_started.elapsed().saturating_sub(marker_at);
 
-    assert_eq!(
-        session.wait_for_exit(Duration::from_secs(2)),
-        Some(0),
-        "the wrapper did not return the exit code of the command that handled SIGTERM"
-    );
     assert!(
         forwarded,
         "wrapped child never received the forwarded SIGTERM (it was orphaned)"
     );
+    assert_eq!(
+        status,
+        Some(0),
+        "the wrapper did not return the exit code of the command that handled SIGTERM"
+    );
+    // Timed from the command's exit, not from the signal: a wrapper that
+    // waits through the two-second grace ends about two seconds after the
+    // signal although its command exited at once, while a command that a
+    // loaded runner kept from its trap for a while says nothing about it.
     assert!(
-        signal_started.elapsed() < Duration::from_secs(2),
-        "graceful child exit waited through the full termination grace period"
+        exited_after_marker < Duration::from_millis(1500),
+        "graceful child exit waited through the full termination grace period: the wrapper \
+         ended {exited_after_marker:?} after its command, which exited {marker_at:?} after the signal"
     );
     wrapped_guard.disarm();
 }
@@ -3924,8 +4064,10 @@ fn run_redirected(
         // spawned and has not reaped.
         assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
     }
+    // Long enough for a command killed by SIGQUIT on Linux, whose death runs
+    // the core handler first: on one CI runner that took more than 6 s.
     let status = wrapper
-        .wait_for_exit(Duration::from_secs(10))
+        .wait_for_exit(Duration::from_secs(30))
         .expect("wrapper exits");
     let mut output = std::fs::read_to_string(&output_path).unwrap_or_default();
     output.push_str(&std::fs::read_to_string(scratch.path("stderr")).unwrap_or_default());
@@ -4689,6 +4831,11 @@ impl OnTerminal {
             .expect("the wrapper exits")
     }
 
+    /// The wrapper's status, once it has exited.
+    fn exited(&mut self) -> Option<std::process::ExitStatus> {
+        self.wrapper.child_mut().try_wait().expect("poll wrapper")
+    }
+
     fn output(&self) -> Vec<u8> {
         self.capture.wait_until(Duration::ZERO, |_| true)
     }
@@ -4820,11 +4967,15 @@ fn an_unhandled_usr1_ends_the_command_and_the_session_as_any_command_death() {
     );
 }
 
-/// The command handles SIGUSR1 by writing a line and SIGTERM by exiting 7.
+/// The command handles SIGUSR1 and SIGUSR2 by writing a line each, and
+/// SIGTERM by writing `term`, then `exiting` as the last thing before its
+/// `exit 7`. (Not an EXIT trap: bash 3.2, macOS's /bin/sh, skips that after
+/// `exit` in a trap while signals flood it, and still exits 7.)
 fn message_counting_script() -> String {
     format!(
         "trap 'echo x >> \"$SCRATCH/got\"' USR1; trap 'echo y >> \"$SCRATCH/got\"' USR2; \
-         trap 'exit 7' TERM; echo READY; {IDLE}"
+         trap 'echo term > \"$SCRATCH/term\"; echo exiting > \"$SCRATCH/exiting\"; exit 7' TERM; \
+         echo READY; {IDLE}"
     )
 }
 
@@ -4921,7 +5072,10 @@ fn a_burst_of_messages_coalesces_and_the_session_goes_on() {
 }
 
 /// SIGTERM ends the session while messages keep arriving: the end is not
-/// queued behind them.
+/// queued behind them. The command's one child, its idle `sleep`, dies from
+/// the SIGTERM at once (no core dump), so the command runs its trap and
+/// exits 7 well inside the wrapper's two-second grace, and the wrapper must
+/// return that 7. The test checks each step and says which one failed.
 #[test]
 fn sigterm_ends_the_session_during_a_flood_of_messages() {
     use std::os::unix::process::ExitStatusExt;
@@ -4934,21 +5088,94 @@ fn sigterm_ends_the_session_during_a_flood_of_messages() {
     thread::sleep(Duration::from_millis(500));
     let term_sent = Instant::now();
     send(pid, libc::SIGTERM);
-    let ended = wait_for_condition(Duration::from_secs(8), || has_exited(pid));
-    let took = term_sent.elapsed();
+    let mut trap_ran = None;
+    let mut command_exited = None;
+    let mut ended = None;
+    let mut seen_markers = |at: Duration| {
+        if trap_ran.is_none() && scratch.path("term").exists() {
+            trap_ran = Some(at);
+        }
+        if command_exited.is_none() && scratch.path("exiting").exists() {
+            command_exited = Some(at);
+        }
+    };
+    while term_sent.elapsed() < Duration::from_secs(8) {
+        seen_markers(term_sent.elapsed());
+        if has_exited(pid) {
+            let at = term_sent.elapsed();
+            // A marker written just before this check is seen here, by `at`.
+            seen_markers(at);
+            ended = Some(at);
+            break;
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
     let sent = flood.stop();
     let status = run.wait(Duration::from_secs(5));
-    assert!(ended, "the wrapper did not end during the flood");
-    assert!(sent > 0, "the flood sent nothing");
-    assert_eq!(
-        (status.signal(), status.code()),
-        (None, Some(7)),
-        "after {sent} messages: {:?}",
+    // Which end it was: no SIGTERM trap (the command never handled it), the
+    // trap but not `exiting` (the command was killed or crashed in its
+    // trap), or both (it exited 7, and any other code is the wrapper's).
+    // A shell under a flood of signals can also crash: bash 3.2 on macOS
+    // did, three times in three, with the messages sent to it directly.
+    let seen = format!(
+        "after {sent} messages ({} handled), the command's SIGTERM trap ran {trap_ran:?}, \
+         it was about to exit 7 {command_exited:?}, and the wrapper ended {ended:?} after SIGTERM \
+         with {status:?}: {:?}",
+        lines_in(&scratch, "got"),
         run.output()
     );
+    assert!(sent > 0, "the flood sent nothing");
+    // A wrapper that died by a fault crashed: never an end the checks below
+    // can explain away.
+    {
+        use std::os::unix::process::ExitStatusExt;
+        let fault = [
+            libc::SIGBUS,
+            libc::SIGSEGV,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+            libc::SIGABRT,
+            libc::SIGSYS,
+        ];
+        assert!(
+            !status.core_dumped()
+                && !status
+                    .signal()
+                    .is_some_and(|signal| fault.contains(&signal)),
+            "the wrapper crashed under the flood: {seen}"
+        );
+    }
     assert!(
-        took < Duration::from_secs(5),
-        "the end took {took:?} during the flood"
+        ended.is_some(),
+        "the wrapper did not end during the flood: {seen}"
+    );
+    assert!(
+        trap_ran.is_some(),
+        "the command never ran its SIGTERM trap: {seen}"
+    );
+    assert!(
+        trap_ran.is_some_and(|at| at < HANDLED_BY),
+        "the command ran its SIGTERM trap too close to the wrapper's two-second grace \
+         to owe its code: {seen}"
+    );
+    let returned_7 = (status.signal(), status.code()) == (None, Some(7));
+    // A command that did not reach its own exit was killed, or crashed under
+    // the flood: the wrapper then returns 128 plus the signal, as for any
+    // command that dies during an end, and the run says nothing about it.
+    assert!(
+        returned_7 || command_exited.is_some(),
+        "the command did not reach its own `exit 7` (it was killed or crashed in its trap), \
+         so this is not the wrapper's failure: {seen}"
+    );
+    assert!(
+        returned_7,
+        "the command exited 7 by itself within {HANDLED_BY:?} of SIGTERM, and the wrapper \
+         did not return that 7: {seen}"
+    );
+    assert!(
+        ended.is_some_and(|at| at < Duration::from_secs(5)),
+        "the end took too long during the flood: {seen}"
     );
 }
 
