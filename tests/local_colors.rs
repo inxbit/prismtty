@@ -70,6 +70,20 @@ while IFS= read -r line; do
 done
 "#;
 
+/// Experiment A of review 99's follow-up: a client that shows nothing it
+/// can be known by, with the laptop's prompt as its own.
+const QUIETHOST: &str = r#"#!/bin/sh
+if [ "$SHELL_KIND" = zsh ]; then prompt='laptop% '; else prompt='laptop$ '; fi
+echo $$ > "$CLIENT_PID_FILE"
+printf '%s' "$prompt"
+while IFS= read -r line; do
+  case "$line" in
+    exit) printf 'Connection to quiethost closed.\n'; exit 0 ;;
+    *) printf '%s\n' 'Hostname: quiet1'; printf '%s' "$prompt" ;;
+  esac
+done
+"#;
+
 /// A job that prints nothing and ends once the test opens its gate.
 const GATEJOB: &str =
     "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\nIFS= read -r _ < \"$JOB_GATE_FILE\"\n";
@@ -241,6 +255,7 @@ impl Session {
         for (name, body) in [
             ("ssh", FAKE_SSH),
             ("ciscohost", CISCOHOST),
+            ("quiethost", QUIETHOST),
             ("gatejob", GATEJOB),
             ("quickjob", QUICKJOB),
             ("bgline", BGLINE),
@@ -618,6 +633,20 @@ impl Session {
         let pid = self.wait_pid("job.pid");
         // SAFETY: kill only signals; the pid was written by this test's job.
         unsafe { libc::kill(pid, libc::SIGKILL) };
+    }
+
+    /// Waits until the last profile reported is `profiles`.
+    fn wait_report(&self, profiles: &str) {
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while self.reports().last().map(String::as_str) != Some(profiles) {
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for the report {profiles:?}: {:?}",
+                self.name(),
+                self.reports()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Waits until the job that wrote `job.pid` is gone and reaped.
@@ -1337,6 +1366,56 @@ fn a_job_that_ends_after_the_quiet_check_lets_the_first_key_restore() {
             session.reports(),
             session.tail()
         );
+    }
+}
+
+/// Known limit, accepted 2026-12-01 (review 99, experiment A): a client
+/// started at the prompt once the laptop's colors are back starts in them,
+/// as one started at the moment they come back does; it is colored once it
+/// identifies itself. 1.6.0 drew the first answer in Cisco only because
+/// the log's colors were never ended.
+#[test]
+fn known_limit_a_client_started_after_the_restore_is_colored_once_it_identifies_itself() {
+    for (kind, shell) in shells() {
+        let mut session = Session::start(kind, &shell, "single");
+        session.run_until("cat long.log; echo LOGGED", "LOGGED");
+        // Restored by the quiet check, with no key typed.
+        session.wait_report("generic");
+        let prompts = session.prompts();
+        session.type_keys(b"quiethost\r");
+        session.wait_pid("client.pid");
+        session.wait_for(session.prompt(), prompts + 1);
+        session.type_keys(b"show version\r");
+        session.wait_for("Hostname: quiet1", 1);
+        assert_eq!(
+            session.profile_before("Hostname: quiet1"),
+            "generic",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        let prompts = session.prompts();
+        session.type_keys(b"exit\r");
+        session.wait_for("Connection to quiethost closed.", 1);
+        session.wait_for(session.prompt(), prompts + 1);
+        // A client that identifies itself gets its own colors.
+        let prompts = session.prompts();
+        session.type_keys(b"ciscohost\r");
+        session.wait_for("Cisco IOS Software, C2960", 1);
+        session.wait_for(session.prompt(), prompts + 1);
+        session.type_keys(b"show version\r");
+        session.wait_for("Hostname: sw1", 1);
+        assert_eq!(
+            session.profile_before("Hostname: sw1"),
+            "generic, cisco",
+            "{}: {:?}",
+            session.name(),
+            session.reports()
+        );
+        let prompts = session.prompts();
+        session.type_keys(b"exit\r");
+        session.wait_for("Connection to ciscohost closed.", 1);
+        session.wait_for(session.prompt(), prompts + 1);
     }
 }
 
