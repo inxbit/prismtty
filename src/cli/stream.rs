@@ -5747,6 +5747,9 @@ mod watch_stream_tests {
     struct Probe {
         state: Mutex<(Foreground, bool)>,
         calls: std::sync::atomic::AtomicUsize,
+        /// A job of the shell runs: the child listing finds it.
+        job: std::sync::atomic::AtomicBool,
+        listings: std::sync::atomic::AtomicUsize,
     }
 
     impl TerminalProbe for Probe {
@@ -5769,7 +5772,9 @@ mod watch_stream_tests {
         }
 
         fn shell_alone(&self) -> bool {
-            true
+            self.listings
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            !self.job.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
 
@@ -5786,6 +5791,10 @@ mod watch_stream_tests {
         Quiet,
         /// Records how many times the terminal's owner was asked so far.
         Mark,
+        /// Whether a job of the shell runs from now on.
+        Job(bool),
+        /// Records how many child listings were made so far.
+        Listings,
     }
 
     /// The steps not yet taken, applied as the read loop reaches them: in
@@ -5795,6 +5804,7 @@ mod watch_stream_tests {
         probe: Arc<Probe>,
         keys: mpsc::Sender<Vec<u8>>,
         marks: Vec<usize>,
+        listings: Vec<usize>,
     }
 
     impl Script {
@@ -5810,6 +5820,15 @@ mod watch_stream_tests {
                     Step::Mark => self
                         .marks
                         .push(self.probe.calls.load(std::sync::atomic::Ordering::Relaxed)),
+                    Step::Job(running) => self
+                        .probe
+                        .job
+                        .store(running, std::sync::atomic::Ordering::Relaxed),
+                    Step::Listings => self.listings.push(
+                        self.probe
+                            .listings
+                            .load(std::sync::atomic::Ordering::Relaxed),
+                    ),
                 }
                 self.steps.pop_front();
             }
@@ -5866,6 +5885,20 @@ mod watch_stream_tests {
     /// holdback is one the steps name, so nothing depends on how fast a
     /// thread runs.
     fn run_marked(steps: &[Step]) -> (Vec<(String, String)>, usize, Vec<usize>) {
+        let ran = run_all(steps);
+        (ran.trace, ran.calls, ran.marks)
+    }
+
+    /// What a run gives back: the trace, the count of owner samples, and
+    /// the counts at each `Step::Mark` and each `Step::Listings`.
+    struct Ran {
+        trace: Vec<(String, String)>,
+        calls: usize,
+        marks: Vec<usize>,
+        listings: Vec<usize>,
+    }
+
+    fn run_all(steps: &[Step]) -> Ran {
         let probe = Arc::new(Probe::default());
         *probe.state.lock().expect("probe") = (Foreground::Shell, true);
         let (keys, keys_rx) = mpsc::channel();
@@ -5874,6 +5907,7 @@ mod watch_stream_tests {
             probe: Arc::clone(&probe),
             keys,
             marks: Vec::new(),
+            listings: Vec::new(),
         }));
 
         let mut config = tempfile::NamedTempFile::new().expect("temp config");
@@ -5913,6 +5947,7 @@ mod watch_stream_tests {
         .expect("stream runs");
 
         let marks = std::mem::take(&mut script.lock().expect("script").marks);
+        let listings = std::mem::take(&mut script.lock().expect("script").listings);
         let calls = probe.calls.load(std::sync::atomic::Ordering::Relaxed);
         let trace = std::fs::read_to_string(trace_file.path())
             .expect("read trace")
@@ -5928,7 +5963,12 @@ mod watch_stream_tests {
                     .then(|| (kind, String::from_utf8_lossy(&bytes).into_owned()))
             })
             .collect();
-        (trace, calls, marks)
+        Ran {
+            trace,
+            calls,
+            marks,
+            listings,
+        }
     }
 
     const PROMPT: &[u8] = b"laptop% ";
@@ -5988,6 +6028,44 @@ mod watch_stream_tests {
                     .unwrap(),
             "{trace:?}"
         );
+    }
+
+    #[test]
+    fn a_job_at_an_idle_prompt_is_listed_once_and_the_next_key_checks_again() {
+        // Review 99 asked whether the quiet check repeats every holdback
+        // while a job of the shell declines it at an idle prompt. It does
+        // not: after a check the loop waits for the next read. Once the job
+        // ends without a word, the colors come back at the next key, not by
+        // themselves.
+        let mut steps = command_switching_to_cisco();
+        steps.extend([
+            Step::Job(true),
+            Step::Owner(Foreground::Shell, true),
+            Step::Out(b"\r\nlaptop% "),
+        ]);
+        steps.extend(std::iter::repeat_n(Step::Quiet, 40));
+        steps.extend([Step::Listings, Step::Job(false)]);
+        steps.extend(std::iter::repeat_n(Step::Quiet, 40));
+        steps.extend([
+            Step::Listings,
+            Step::Keys(b"p"),
+            Step::Out(b"p"),
+            Step::Listings,
+        ]);
+        let Ran {
+            trace, listings, ..
+        } = run_all(&steps);
+        assert_eq!(listings, [1, 1, 2], "{trace:?}");
+        assert_eq!(profiles(&trace), ["generic, cisco", "generic"], "{trace:?}");
+        let restore = trace
+            .iter()
+            .rposition(|(k, t)| k == "PROFILE" && t == "generic")
+            .unwrap();
+        let echo = trace
+            .iter()
+            .rposition(|(k, t)| k == "OUT" && t == "p")
+            .unwrap();
+        assert_eq!(restore, echo + 1, "restored with the key's read: {trace:?}");
     }
 
     #[test]
