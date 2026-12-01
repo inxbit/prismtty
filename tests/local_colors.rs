@@ -158,6 +158,29 @@ enum Kind {
     Bash,
 }
 
+/// Where `marker` stands alone on a line of `text`, which holds no CR:
+/// the command's output, not the line typed to print it.
+fn marker_line(text: &str, marker: &str) -> Option<usize> {
+    text.find(&format!("\n{marker}\n"))
+}
+
+#[test]
+fn a_marker_line_is_found_also_after_bash_5_s_bare_cr() {
+    // As Linux CI's bash 5 wrote it (escapes removed), and as bash 3.2
+    // and zsh write it.
+    for raw in [
+        "laptop$ echo $$ > shell.pid; echo NOTED\r\n\rNOTED\r\nlaptop$ ",
+        "laptop$ echo $$ > shell.pid; echo NOTED\r\nNOTED\r\nlaptop$ ",
+        "laptop% echo NOTED\r\r\nNOTED\r\nlaptop% ",
+    ] {
+        let text = raw.replace('\r', "");
+        let at = marker_line(&text, "NOTED").expect("the marker's own line");
+        assert!(text[at..].contains("laptop"), "{raw:?}");
+    }
+    // The typed line that prints the marker is not the marker's line.
+    assert_eq!(marker_line("laptop$ echo NOTED\n", "NOTED"), None);
+}
+
 /// The shells installed here, each with its interactive arguments.
 fn shells() -> Vec<(Kind, PathBuf)> {
     let mut found = Vec::new();
@@ -369,6 +392,13 @@ impl Session {
         plain
     }
 
+    /// The output without escape sequences or carriage returns: bash 5
+    /// ends its bracketed paste mode and writes a bare CR before a
+    /// command's output (`\r\n ESC[?2004l \r`); bash 3.2 and zsh do not.
+    fn plain_lines(&self) -> String {
+        self.plain_text().replace('\r', "")
+    }
+
     /// Waits until `needle` has appeared `count` times in the output.
     fn wait_for(&self, needle: &str, count: usize) {
         let deadline = Instant::now() + WAIT_LIMIT;
@@ -505,14 +535,10 @@ impl Session {
     fn run_until(&mut self, line: &str, marker: &str) {
         self.type_keys(line.as_bytes());
         self.type_keys(b"\r");
-        let needle = format!("\n{marker}\r\n");
         let deadline = Instant::now() + WAIT_LIMIT;
         loop {
-            let text = self.plain_text();
-            if text
-                .find(&needle)
-                .is_some_and(|at| text[at..].contains(self.prompt()))
-            {
+            let text = self.plain_lines();
+            if marker_line(&text, marker).is_some_and(|at| text[at..].contains(self.prompt())) {
                 return;
             }
             assert!(
@@ -557,9 +583,8 @@ impl Session {
     /// terminal. Returns once the shell's prompt is back.
     fn run_seen(&mut self, word: &str) {
         self.type_keys(format!("sh -c 'echo {word}; read x'\r").as_bytes());
-        let needle = format!("\n{word}\r\n");
         let deadline = Instant::now() + WAIT_LIMIT;
-        while !self.plain_text().contains(&needle) {
+        while marker_line(&self.plain_lines(), word).is_none() {
             assert!(
                 Instant::now() < deadline,
                 "{}: timed out waiting for {word:?}: {:?}",
@@ -573,8 +598,8 @@ impl Session {
         // prompts could be met early by the shell's redraw after a job
         // notice, which zsh prints whenever a job ends.
         loop {
-            let text = self.plain_text();
-            let at = text.find(&needle).expect("the line was seen");
+            let text = self.plain_lines();
+            let at = marker_line(&text, word).expect("the line was seen");
             if text[at..].contains(self.prompt()) {
                 return;
             }
