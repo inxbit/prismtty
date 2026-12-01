@@ -1239,7 +1239,7 @@ fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
 #[test]
 fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
     for (kind, shell) in shells() {
-        let mut session = Session::start(kind, &shell, "single");
+        let mut session = Session::start_traced(kind, &shell);
         let prompts = session.prompts();
         session.type_keys(b"cat long.log; orphantalker &\r");
         session.wait_pid("orphan.pid");
@@ -1250,18 +1250,20 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
         assert_eq!(
             session.profile_before("STILL42"),
             "generic",
-            "{}: {:?}",
+            "{}: {:?}; output: {:?}",
             session.name(),
-            session.reports()
+            session.reports(),
+            session.tail()
         );
         session.open_gate("job.gate");
         session.wait_for("(left behind)", 1);
         assert_eq!(
             session.profile_before("(left behind)"),
             "generic",
-            "{}: {:?}",
+            "{}: {:?}; output: {:?}",
             session.name(),
-            session.reports()
+            session.reports(),
+            session.tail()
         );
     }
 }
