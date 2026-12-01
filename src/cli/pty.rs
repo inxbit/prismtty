@@ -6765,6 +6765,108 @@ mod tests {
         );
     }
 
+    /// Blocks or unblocks SIGWINCH in the calling thread, as `how` says.
+    fn mask_sigwinch_here(how: libc::c_int) {
+        // SAFETY: a stack-local signal set.
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGWINCH);
+            libc::pthread_sigmask(how, &set, std::ptr::null_mut());
+        }
+    }
+
+    /// Sets SIGWINCH to its default action, or to SIG_IGN in state
+    /// "ignored", as a caller can leave it. Then, for three seconds, starts
+    /// the resize watcher of a new PTY and stops it, over and over as
+    /// sessions do, while two threads flood a third, parked one with
+    /// SIGWINCH. That thread stands for any thread but the one that stops the
+    /// watcher: the kernel gives a resize to such a thread when the first
+    /// thread of the process has SIGWINCH masked (it is running the handler
+    /// for the resize before, in a burst), or when the session does not run
+    /// on the first thread. Prints how many watchers it stopped.
+    #[test]
+    fn resize_stop_probe() {
+        let Some(state) = probe_state("resize_stop_probe") else {
+            return;
+        };
+        let action = match state.as_str() {
+            "default" => libc::SIG_DFL,
+            "ignored" => libc::SIG_IGN,
+            other => panic!("unknown SIGWINCH state {other}"),
+        };
+        // SAFETY: a plain signal call, made before the probe starts any thread.
+        unsafe {
+            libc::signal(libc::SIGWINCH, action);
+        }
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            mask_sigwinch_here(libc::SIG_UNBLOCK);
+            // SAFETY: pthread_self has no preconditions.
+            let _ = sender.send(unsafe { libc::pthread_self() } as usize);
+            loop {
+                std::thread::park();
+            }
+        });
+        let taker = receiver.recv().expect("taker");
+        let stop = Arc::new(AtomicBool::new(false));
+        let senders: Vec<_> = (0..2)
+            .map(|_| {
+                let stop = Arc::clone(&stop);
+                std::thread::spawn(move || {
+                    mask_sigwinch_here(libc::SIG_BLOCK);
+                    let until = Instant::now() + Duration::from_secs(10);
+                    while !stop.load(Ordering::Relaxed) && Instant::now() < until {
+                        // SAFETY: the taker is parked for the life of the process.
+                        unsafe {
+                            libc::pthread_kill(taker as libc::pthread_t, libc::SIGWINCH);
+                        }
+                    }
+                })
+            })
+            .collect();
+        let until = Instant::now() + Duration::from_secs(3);
+        let mut stopped = 0_u64;
+        while Instant::now() < until {
+            let pair = portable_pty::native_pty_system()
+                .openpty(portable_pty::PtySize::default())
+                .expect("openpty");
+            let mut watcher = super::PtyResizeWatcher::start(pair.master).expect("resize watcher");
+            watcher.stop();
+            stopped += 1;
+        }
+        stop.store(true, Ordering::SeqCst);
+        for sender in senders {
+            sender.join().expect("sender");
+        }
+        println!("watchers stopped={stopped}");
+    }
+
+    // On macOS, a signal the kernel chose to deliver on one thread while
+    // another changed its action from a handler to SIG_DFL ends the process
+    // by that signal, and to SIG_IGN makes the kernel call address 1
+    // (SIGBUS). A window resized as the resize watcher stops, at the end of
+    // every session, must do neither. Linux reads the action under a lock:
+    // there the probes pass, each after its three seconds.
+    #[test]
+    fn a_resize_as_the_resize_watcher_stops_neither_kills_nor_crashes() {
+        use std::os::unix::process::ExitStatusExt;
+
+        for state in ["default", "ignored"] {
+            let (status, printed, timed_out) =
+                run_ending_probe_within("resize_stop_probe", state, Duration::from_secs(20));
+            assert_ne!(
+                status.signal(),
+                Some(libc::SIGWINCH),
+                "SIGWINCH {state}: the probe was killed by SIGWINCH: {printed}"
+            );
+            assert!(
+                !timed_out && status.success() && printed.contains("watchers stopped="),
+                "SIGWINCH {state}: the probe did not finish: {status:?} {printed}"
+            );
+        }
+    }
+
     // When the limit ends the process, the 1.4.0 SIGINT rule still holds: a
     // SIGINT that PrismTTY was sent and that killed the command ends PrismTTY
     // by SIGINT; with any other signal it exits with 128 plus that signal.
