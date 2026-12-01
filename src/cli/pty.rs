@@ -1541,7 +1541,7 @@ fn block_messages_on_return(context: *mut libc::c_void) {
 
 /// The mask that the thread a handler interrupted resumes with, in the
 /// context passed to an SA_SIGINFO handler.
-#[cfg(target_vendor = "apple")]
+#[cfg(target_os = "macos")]
 fn resumed_mask(context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
     /// The head of Darwin's `struct __darwin_ucontext`
     /// (`sys/_types/_ucontext.h`), the same on arm64 and x86_64; the libc
@@ -1572,7 +1572,7 @@ fn resumed_mask(context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
 /// layout has not been run here: the messages are then still not passed on
 /// after an End, but each one is taken.
 #[cfg(not(any(
-    target_vendor = "apple",
+    target_os = "macos",
     all(
         target_os = "linux",
         any(target_arch = "x86_64", target_arch = "aarch64")
@@ -6271,7 +6271,7 @@ mod tests {
         }
         // Where `resumed_mask` knows the context's layout.
         let blocks = cfg!(any(
-            target_vendor = "apple",
+            target_os = "macos",
             all(
                 target_os = "linux",
                 any(target_arch = "x86_64", target_arch = "aarch64")
@@ -6368,14 +6368,14 @@ mod tests {
                     // again past the gate, before the record.
                     pause.released.store(true, Ordering::SeqCst);
                     let gate_exit = &super::GATE_EXIT_PAUSE;
-                    holds_within(limit, || gate_exit.held.load(Ordering::SeqCst));
+                    let held = holds_within(limit, || gate_exit.held.load(Ordering::SeqCst));
                     // SAFETY: raise has no memory-safety preconditions.
                     unsafe {
                         libc::raise(libc::SIGUSR1);
                     }
                     std::thread::sleep(Duration::from_millis(50));
                     println!(
-                        "before the record: usr1 ignored={} usr1 passed on={}",
+                        "before the record: held={held} usr1 ignored={} usr1 passed on={}",
                         super::signal_is_ignored(libc::SIGUSR1),
                         super::USR1_PASSED_ON_FOR_TEST.load(Ordering::SeqCst)
                     );
@@ -6578,21 +6578,21 @@ mod tests {
                 false,
                 "held=true waited=false",
                 1,
-                Some("usr1 ignored=true usr1 passed on=0"),
+                Some("held=true usr1 ignored=true usr1 passed on=0"),
             ),
             (
                 "both ignored",
                 false,
                 "held=true waited=false",
                 0,
-                Some("usr1 ignored=true usr1 passed on=0"),
+                Some("held=true usr1 ignored=true usr1 passed on=0"),
             ),
             (
                 "usr1 blocked",
                 true,
                 "held=true waited=false",
                 2,
-                Some("usr1 ignored=false usr1 passed on=0"),
+                Some("held=true usr1 ignored=false usr1 passed on=0"),
             ),
         ] {
             let (status, printed, timed_out) =
