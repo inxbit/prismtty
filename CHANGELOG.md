@@ -2,6 +2,35 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- When PrismTTY records a signal that ends it, such as SIGTERM, SIGUSR1 and
+  SIGUSR2 sent after the record are no longer passed on, and each of
+  PrismTTY's threads that takes one of them after that now blocks both for
+  itself (on macOS, and on Linux on x86-64 and ARM64), so that a flood of them
+  no longer keeps a thread busy; elsewhere they are not passed on after the
+  record, but each one is still taken. Before, PrismTTY ran its handler for
+  every one, and a flood faster than that handler (seen on Linux at about a
+  million signals a second) kept PrismTTY's main thread in it: a command that
+  cleaned up and exited by itself then gave 128 plus the signal after about
+  four seconds instead of its own exit code. Versions 1.5.0 to 1.6.0 have the
+  bug. Known limit: when the command ends without such a signal, SIGUSR1 and
+  SIGUSR2 stay caught only until PrismTTY gives its signals back, when the
+  caller's previous actions resume, and a flood of them can delay the end
+  until then.
+- A signal that ends PrismTTY, arriving while PrismTTY gave its signals back
+  at the end of a session, could put SIGUSR1 or SIGUSR2 back to its earlier
+  action after that signal was recorded; one sent before PrismTTY caught them
+  again then ended PrismTTY by that signal instead of with the command's
+  status. SIGUSR1 and SIGUSR2 are now given back last and never once such a
+  signal is recorded, and when such a signal comes just after they were given
+  back, PrismTTY first catches again those of them it had caught, unless that
+  sigaction fails. Versions 1.5.0 to 1.6.0 have the bug. Known limit: a
+  SIGUSR1 or SIGUSR2 that is being delivered while PrismTTY gives them back,
+  or catches them again, can still take its previous action, as in 1.6.0.
+
 ## 1.6.0 - 2026-11-30
 
 ### Changed

@@ -10,7 +10,7 @@ use std::process::ExitCode;
 use std::sync::atomic::AtomicBool;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicI32, AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicI32, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     mpsc::{self, SyncSender},
 };
 use std::thread;
@@ -160,7 +160,9 @@ const END_LIMIT: Duration = Duration::from_secs(4);
 ///
 /// An End recorded before `stop`'s final check is taken by the watcher or by
 /// `stop`. Give-back and any reinstallation each use one `sigaction` per
-/// signal, so another signal can take its previous action in between. A
+/// signal, so another signal can take its previous action in between; but
+/// SIGUSR1 and SIGUSR2 are given back last, and never once an End is
+/// recorded (see `MessageGate`). A
 /// handler that records only after the final check has no taker; that End
 /// does not change the session's otherwise determined result.
 struct PendingEnd {
@@ -178,9 +180,13 @@ impl PendingEnd {
 
     /// Async-signal-safe: called from signal handlers.
     fn record(&self, signal: libc::c_int) {
-        let _ = self
+        let _recorded = self
             .signal
             .compare_exchange(0, signal, Ordering::SeqCst, Ordering::SeqCst);
+        #[cfg(test)]
+        if _recorded.is_ok() {
+            pause_after_the_record_for_test();
+        }
     }
 
     fn get(&self) -> Option<libc::c_int> {
@@ -205,21 +211,22 @@ impl PendingEnd {
 
 static PENDING_END: PendingEnd = PendingEnd::new();
 
-/// Test only: an ending signal to record at the watcher's stop byte, after
-/// its last check, as a handler can while the session stops.
+/// Test only: an ending signal whose handler runs at the watcher's stop
+/// byte, after its last check, as one can arrive while the session stops.
 #[cfg(test)]
 static END_TO_RECORD_AT_STOP: AtomicI32 = AtomicI32::new(0);
 
 #[cfg(test)]
-fn record_end_at_stop_for_test(pending_end: &PendingEnd) {
+fn record_end_at_stop_for_test() {
     let signal = END_TO_RECORD_AT_STOP.swap(0, Ordering::SeqCst);
     if signal != 0 {
-        pending_end.record(signal);
+        restore_raw_mode_for_signal(signal, std::ptr::null_mut(), std::ptr::null_mut());
     }
 }
 
-/// Test only: when armed, holds the next End at the entry of its path, as a
-/// slow step can, until released (for ten seconds at most).
+/// Test only: when armed, holds the next End at the entry of its path, before
+/// it does anything, as a slow step can, until released (for ten seconds at
+/// most).
 #[cfg(test)]
 struct EndEntryPause {
     armed: std::sync::atomic::AtomicBool,
@@ -233,6 +240,203 @@ static END_ENTRY_PAUSE: EndEntryPause = EndEntryPause {
     entered: std::sync::atomic::AtomicBool::new(false),
     released: std::sync::atomic::AtomicBool::new(false),
 };
+
+/// Test hook: while set, every run of the handler for SIGUSR1 or SIGUSR2
+/// lasts about 200 microseconds, so that any flood of them outruns it, as a
+/// fast enough flood does on a 4-CPU Linux runner.
+#[cfg(test)]
+static SLOW_MESSAGE_HANDLER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Test only, async-signal-safe: the monotonic clock in nanoseconds.
+#[cfg(test)]
+fn now_ns_for_test() -> i128 {
+    // SAFETY: timespec is a plain C struct that clock_gettime fills; clock_gettime is
+    // async-signal-safe.
+    let mut now = unsafe { mem::zeroed::<libc::timespec>() };
+    // SAFETY: `now` is valid for writes for the call.
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now);
+    }
+    i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec)
+}
+
+/// Async-signal-safe: it reads an atomic and the monotonic clock.
+#[cfg(test)]
+fn slow_message_handler_for_test(signal: libc::c_int) {
+    if is_message_signal(signal) && SLOW_MESSAGE_HANDLER.load(Ordering::Relaxed) {
+        let start = now_ns_for_test();
+        while now_ns_for_test() - start < 200_000 {}
+    }
+}
+
+/// Test only: the points in the handler of an End where a probe can hold it.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum EndHandlerPoint {
+    BeforeTheGate = 1,
+    AfterTheGate = 2,
+}
+
+/// Test only: when `at` names an `EndHandlerPoint`, holds the next handler
+/// of an End that reaches it until released (for ten seconds at most).
+/// `waited` tells that a handler waited at the gate.
+#[cfg(test)]
+struct EndHandlerPause {
+    at: AtomicU8,
+    held: AtomicBool,
+    released: AtomicBool,
+    waited: AtomicBool,
+}
+
+#[cfg(test)]
+static END_HANDLER_PAUSE: EndHandlerPause = EndHandlerPause {
+    at: AtomicU8::new(0),
+    held: AtomicBool::new(false),
+    released: AtomicBool::new(false),
+    waited: AtomicBool::new(false),
+};
+
+/// Async-signal-safe: atomics and the monotonic clock.
+#[cfg(test)]
+fn pause_end_handler_for_test(point: EndHandlerPoint) {
+    hold_for_test(&END_HANDLER_PAUSE, point as u8);
+}
+
+/// Test only: when `at` is 1, holds the next record of an End just after
+/// it, until released (for ten seconds at most).
+#[cfg(test)]
+static RECORD_PAUSE: EndHandlerPause = EndHandlerPause {
+    at: AtomicU8::new(0),
+    held: AtomicBool::new(false),
+    released: AtomicBool::new(false),
+    waited: AtomicBool::new(false),
+};
+
+#[cfg(test)]
+fn pause_after_the_record_for_test() {
+    hold_for_test(&RECORD_PAUSE, 1);
+}
+
+/// Test only: when `at` is 1, holds the next handler of an End just past
+/// the gate and any late catch, before the record, as `END_HANDLER_PAUSE`
+/// does at `AfterTheGate`, but armed apart from it, so that one handler can
+/// be held both before and after the gate.
+#[cfg(test)]
+static GATE_EXIT_PAUSE: EndHandlerPause = EndHandlerPause {
+    at: AtomicU8::new(0),
+    held: AtomicBool::new(false),
+    released: AtomicBool::new(false),
+    waited: AtomicBool::new(false),
+};
+
+/// Test only: how many actions `catch_the_messages_again` put back.
+#[cfg(test)]
+static LATE_CATCHES_FOR_TEST: AtomicUsize = AtomicUsize::new(0);
+
+/// Test only: how many SIGUSR1 the handler wrote to the self-pipe, to be
+/// passed on.
+#[cfg(test)]
+static USR1_PASSED_ON_FOR_TEST: AtomicUsize = AtomicUsize::new(0);
+
+/// Async-signal-safe: atomics and the monotonic clock.
+#[cfg(test)]
+fn hold_for_test(pause: &EndHandlerPause, at: u8) {
+    if pause
+        .at
+        .compare_exchange(at, 0, Ordering::SeqCst, Ordering::SeqCst)
+        .is_ok()
+    {
+        pause.held.store(true, Ordering::SeqCst);
+        let start = now_ns_for_test();
+        while !pause.released.load(Ordering::SeqCst) && now_ns_for_test() - start < 10_000_000_000 {
+            std::hint::spin_loop();
+        }
+    }
+}
+
+/// Keeps the give-back of SIGUSR1 and SIGUSR2 and the record of an End
+/// apart, so that the two are never given back to their earlier actions once
+/// an End is recorded. The first to pass the gate decides: the give-back,
+/// which then gives them back, or the handler of an End, after which they
+/// are not given back. A handler that comes while they are being given back
+/// waits for that (two `sigaction` calls); it, and one that comes after,
+/// puts prismtty's handler back on those the session caught before it
+/// records its End. The thread that gives them back keeps the session
+/// signals blocked meanwhile, so that no handler waits on that thread.
+struct MessageGate {
+    state: AtomicU8,
+}
+
+impl MessageGate {
+    const CAUGHT: u8 = 0;
+    const GIVING_BACK: u8 = 1;
+    const GIVEN_BACK: u8 = 2;
+    const ENDING: u8 = 3;
+
+    const fn new() -> Self {
+        Self {
+            state: AtomicU8::new(Self::CAUGHT),
+        }
+    }
+
+    fn reset(&self) {
+        self.state.store(Self::CAUGHT, Ordering::SeqCst);
+    }
+
+    /// In the handler, before it records an End. Returns whether the
+    /// messages were given back before this End came. Async-signal-safe.
+    fn pass_before_an_end(&self) -> bool {
+        if self
+            .state
+            .compare_exchange(
+                Self::CAUGHT,
+                Self::ENDING,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            return false;
+        }
+        loop {
+            let state = self.state.load(Ordering::SeqCst);
+            if state != Self::GIVING_BACK {
+                return state == Self::GIVEN_BACK;
+            }
+            #[cfg(test)]
+            END_HANDLER_PAUSE.waited.store(true, Ordering::SeqCst);
+            std::hint::spin_loop();
+        }
+    }
+
+    /// Runs `give_back` unless an End passed the gate first, and returns
+    /// whether it ran. The session signals must be blocked on this thread.
+    fn give_back_unless_an_end(&self, give_back: impl FnOnce()) -> bool {
+        let gate = self.state.compare_exchange(
+            Self::CAUGHT,
+            Self::GIVING_BACK,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        if gate.is_err() {
+            return false;
+        }
+        give_back();
+        self.state.store(Self::GIVEN_BACK, Ordering::SeqCst);
+        true
+    }
+}
+
+static MESSAGE_GATE: MessageGate = MessageGate::new();
+
+/// Whether this session caught SIGUSR1 (first) and SIGUSR2 (second) with
+/// prismtty's handler. The handler of a late End puts the handler back on
+/// those alone (`catch_the_messages_again`), never on one the caller had set
+/// to SIG_IGN, which the session left alone. Set by
+/// `SessionSignalWatcher::start` as it installs the handler, before any End
+/// of the session can be recorded; cleared only there, before that.
+static MESSAGES_CAUGHT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 #[cfg(test)]
 fn pause_at_end_entry_for_test() {
@@ -1305,6 +1509,77 @@ fn end_abruptly(outcome: &EndOutcome, sigint_left_default: bool) -> ! {
     // SAFETY: _exit never returns and skips destructors by design: the terminal was restored,
     // the child reaped or given up on, and the pid file removed above.
     unsafe { libc::_exit(128 + outcome.signal) }
+}
+
+/// Once an End is recorded, SIGUSR1 and SIGUSR2 are no longer passed on,
+/// and a thread that runs the handler for one of them blocks both for itself
+/// from then on, through the mask it resumes with: it takes no more of them
+/// unless it puts back a mask it saved earlier (`restore_terminal_attrs`,
+/// `SessionSignalMask`), and then one more of each. Without this, a flood of
+/// them that outran the handler kept the thread it landed on (the main
+/// thread, which finishes the session) running the handler, so the normal
+/// end never went on and the limit ended it with 128 plus the signal; and the
+/// watcher could not take the End while it waited for the reap lock that
+/// thread held.
+///
+/// Their actions are not changed for this: on macOS, an action changed while
+/// one of them is being delivered on another thread can be read by the kernel
+/// after it chose to deliver it, and SIG_IGN read there makes it call address
+/// 1, a crash. Blocked, they stay pending until the process exits; they are
+/// never given back once an End is recorded (see `MessageGate`).
+/// Async-signal-safe: `sigaddset` on the context the kernel gave the handler.
+fn block_messages_on_return(context: *mut libc::c_void) {
+    if let Some(mask) = resumed_mask(context) {
+        // SAFETY: `mask` points into the context the kernel passed to this handler, valid until
+        // the handler returns; sigaddset is async-signal-safe.
+        unsafe {
+            libc::sigaddset(mask, libc::SIGUSR1);
+            libc::sigaddset(mask, libc::SIGUSR2);
+        }
+    }
+}
+
+/// The mask that the thread a handler interrupted resumes with, in the
+/// context passed to an SA_SIGINFO handler.
+#[cfg(target_os = "macos")]
+fn resumed_mask(context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
+    /// The head of Darwin's `struct __darwin_ucontext`
+    /// (`sys/_types/_ucontext.h`), the same on arm64 and x86_64; the libc
+    /// crate has no `ucontext_t` for Apple targets.
+    #[repr(C)]
+    struct UcontextHead {
+        _onstack: libc::c_int,
+        uc_sigmask: libc::sigset_t,
+    }
+    let head = context.cast::<UcontextHead>();
+    // SAFETY: a non-null context from the kernel starts with this head.
+    (!head.is_null()).then(|| unsafe { std::ptr::addr_of_mut!((*head).uc_sigmask) })
+}
+
+/// The mask that the thread a handler interrupted resumes with, in the
+/// context passed to an SA_SIGINFO handler.
+#[cfg(all(
+    target_os = "linux",
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn resumed_mask(context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
+    let context = context.cast::<libc::ucontext_t>();
+    // SAFETY: a non-null context from the kernel is a ucontext_t.
+    (!context.is_null()).then(|| unsafe { std::ptr::addr_of_mut!((*context).uc_sigmask) })
+}
+
+/// Elsewhere (Linux on other architectures, Android, other systems) the
+/// layout has not been run here: the messages are then still not passed on
+/// after an End, but each one is taken.
+#[cfg(not(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+fn resumed_mask(_context: *mut libc::c_void) -> Option<*mut libc::sigset_t> {
+    None
 }
 
 /// The watcher's side of an ending signal. The limit is armed first, before
@@ -2845,11 +3120,65 @@ impl Drop for RawModeGuard {
     }
 }
 
-extern "C" fn restore_raw_mode_for_signal(signal: libc::c_int) {
-    if is_end_signal(signal) {
-        PENDING_END.record(signal);
+extern "C" fn restore_raw_mode_for_signal(
+    signal: libc::c_int,
+    _info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) {
+    // Put back on return: the code this signal interrupted may read errno
+    // next, and the write below can set it.
+    let errno = nix::errno::Errno::last_raw();
+    #[cfg(test)]
+    slow_message_handler_for_test(signal);
+    if is_message_signal(signal) && PENDING_END.get().is_some() {
+        // Not passed on once an End is recorded; and this thread takes no
+        // more of them, whichever thread takes the End.
+        block_messages_on_return(context);
+    } else {
+        if is_end_signal(signal) {
+            #[cfg(test)]
+            pause_end_handler_for_test(EndHandlerPoint::BeforeTheGate);
+            if MESSAGE_GATE.pass_before_an_end() {
+                // Given back just before this End: those the session caught
+                // are caught again first, so that from the record on none of
+                // them has its earlier action (unless that sigaction fails).
+                catch_the_messages_again();
+            }
+            #[cfg(test)]
+            pause_end_handler_for_test(EndHandlerPoint::AfterTheGate);
+            #[cfg(test)]
+            hold_for_test(&GATE_EXIT_PAUSE, 1);
+            PENDING_END.record(signal);
+        }
+        #[cfg(test)]
+        if signal == libc::SIGUSR1 {
+            USR1_PASSED_ON_FOR_TEST.fetch_add(1, Ordering::SeqCst);
+        }
+        RAW_MODE_SIGNAL_PIPE.notify(signal as u8);
     }
-    RAW_MODE_SIGNAL_PIPE.notify(signal as u8);
+    nix::errno::Errno::set_raw(errno);
+}
+
+/// Puts prismtty's handler back on SIGUSR1 and SIGUSR2, from the handler of
+/// an End that came just after they were given back: on those the session
+/// caught (`MESSAGES_CAUGHT`), never on one the caller had set to SIG_IGN. A
+/// handler, never SIG_IGN or SIG_DFL: a delivery the kernel chose before this
+/// write takes either the earlier action or this handler, never address 1
+/// (see `block_messages_on_return`). A write that fails leaves that message
+/// its earlier action. Async-signal-safe: atomic loads, and one sigaction
+/// each with the struct built on the stack.
+fn catch_the_messages_again() {
+    for (signal, caught) in [libc::SIGUSR1, libc::SIGUSR2]
+        .into_iter()
+        .zip(&MESSAGES_CAUGHT)
+    {
+        if !caught.load(Ordering::SeqCst) {
+            continue;
+        }
+        let _ = install_session_handler(signal);
+        #[cfg(test)]
+        LATE_CATCHES_FOR_TEST.fetch_add(1, Ordering::SeqCst);
+    }
 }
 
 fn terminate_raw_mode_from_signal_state(state: &Mutex<RawModeLifecycle>) -> io::Result<()> {
@@ -2995,6 +3324,10 @@ impl SessionSignalWatcher {
     fn start(raw_mode_state: SharedRawModeState, sigint_left_default: bool) -> io::Result<Self> {
         ensure_child_is_reapable()?;
         PENDING_END.clear();
+        MESSAGE_GATE.reset();
+        for caught in &MESSAGES_CAUGHT {
+            caught.store(false, Ordering::SeqCst);
+        }
         let (read_fd, write_fd) = pipe_fds()?;
         if let Err(error) = set_fd_nonblocking(write_fd) {
             close_fd(read_fd);
@@ -3013,10 +3346,16 @@ impl SessionSignalWatcher {
                 // non-interactive shell) instead of acting on the signal.
                 continue;
             }
-            match install_signal_handler(signal, restore_raw_mode_for_signal, libc::SA_RESTART) {
-                Ok(previous) => previous_signal_handlers.push((signal, previous)),
+            match install_session_handler(signal) {
+                Ok(previous) => {
+                    if is_message_signal(signal) {
+                        MESSAGES_CAUGHT[usize::from(signal == libc::SIGUSR2)]
+                            .store(true, Ordering::SeqCst);
+                    }
+                    previous_signal_handlers.push((signal, previous));
+                }
                 Err(error) => {
-                    restore_signal_handlers(&previous_signal_handlers);
+                    give_back_signal_handlers(&previous_signal_handlers);
                     close_fd(read_fd);
                     if RAW_MODE_SIGNAL_PIPE.disarm() {
                         close_fd(write_fd);
@@ -3046,18 +3385,18 @@ impl SessionSignalWatcher {
         }
         // See `PendingEnd` for the handoff. With an End recorded (taken or
         // not, published or not) the process is on its way out: its signals
-        // stay caught, with nothing left to act on them, so a second SIGTERM
-        // or a late SIGUSR1 cannot kill it by signal before it has removed
-        // its pid file and returned its status. With none, the signals are
-        // given back first, as in 1.4.1.
+        // stay caught, SIGUSR1 and SIGUSR2 no longer passed on (see
+        // `block_messages_on_return`), so a second SIGTERM or a late SIGUSR1
+        // cannot kill it by signal before it has removed its pid file and
+        // returned its status. With none, the signals are given back first,
+        // as in 1.4.1.
         let handlers = mem::take(&mut self.previous_signal_handlers);
         let mut given_back = false;
         if PENDING_END.get().is_none() {
-            restore_signal_handlers(&handlers);
-            given_back = true;
-            if PENDING_END.get().is_some() {
-                // Recorded while they were being given back.
-                catch_signals_again(&handlers);
+            given_back = give_back_signal_handlers(&handlers);
+            if !given_back || PENDING_END.get().is_some() {
+                // An End came while they were being given back.
+                catch_signals_again(&handlers, given_back);
                 given_back = false;
             }
         }
@@ -3081,7 +3420,7 @@ impl SessionSignalWatcher {
         // up on, and that decides the status as for any end.
         if PENDING_END.get().is_some() {
             if given_back {
-                catch_signals_again(&handlers);
+                catch_signals_again(&handlers, true);
             }
             if let Some(signal) = PENDING_END.take() {
                 end_session_after_signal(signal, &self.raw_mode_state, self.sigint_left_default);
@@ -3097,11 +3436,17 @@ impl Drop for SessionSignalWatcher {
 }
 
 /// Puts prismtty's handler back on the signals in `handlers`, once an End
-/// was recorded after they were given back. The self-pipe is disarmed by
-/// then, so the handler only records, and the End is already recorded.
-fn catch_signals_again(handlers: &[(libc::c_int, libc::sigaction)]) {
+/// came while they were being given back (it is recorded, or its handler
+/// passed `MESSAGE_GATE` first). SIGUSR1 and SIGUSR2 too only when
+/// `messages_given_back`: an End that came after they were given back would
+/// otherwise leave them at their earlier actions, a default one ending the
+/// process. When they were not given back, their actions are left alone.
+/// This puts a handler on them, never SIG_IGN or SIG_DFL.
+fn catch_signals_again(handlers: &[(libc::c_int, libc::sigaction)], messages_given_back: bool) {
     for (signal, _) in handlers {
-        let _ = install_signal_handler(*signal, restore_raw_mode_for_signal, libc::SA_RESTART);
+        if messages_given_back || !is_message_signal(*signal) {
+            let _ = install_session_handler(*signal);
+        }
     }
 }
 
@@ -3213,7 +3558,7 @@ fn handle_session_signals_with(
         };
         if signal == RAW_SIGNAL_STOP_BYTE {
             #[cfg(test)]
-            record_end_at_stop_for_test(pending_end);
+            record_end_at_stop_for_test();
             break;
         }
         let signal = libc::c_int::from(signal);
@@ -3343,9 +3688,10 @@ impl PtyResizeWatcher {
             return Err(error);
         }
         RESIZE_SIGNAL_PIPE.arm(write_fd);
+        let notify: extern "C" fn(libc::c_int) = notify_resize_for_signal;
         let previous_signal_handler = match install_signal_handler(
             libc::SIGWINCH,
-            notify_resize_for_signal,
+            notify as libc::sighandler_t,
             libc::SA_RESTART,
         ) {
             Ok(previous) => previous,
@@ -3632,23 +3978,39 @@ fn signal_is_ignored(signal: libc::c_int) -> bool {
     queried && current.sa_sigaction == libc::SIG_IGN
 }
 
+/// Puts prismtty's handler for the session signals on `signal`, with the
+/// context it needs (SA_SIGINFO, see `block_messages_on_return`), and
+/// returns the action it replaced.
+fn install_session_handler(signal: libc::c_int) -> io::Result<libc::sigaction> {
+    let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+        restore_raw_mode_for_signal;
+    install_signal_handler(
+        signal,
+        handler as libc::sighandler_t,
+        libc::SA_RESTART | libc::SA_SIGINFO,
+    )
+}
+
+/// `handler` is the address of an `extern "C"` function that lives for the
+/// whole process and takes the arguments `flags` asks for (SA_SIGINFO or
+/// not).
 fn install_signal_handler(
     signal: libc::c_int,
-    handler: extern "C" fn(libc::c_int),
+    handler: libc::sighandler_t,
     flags: libc::c_int,
 ) -> io::Result<libc::sigaction> {
     // SAFETY: sigaction is a plain C struct; the fields used are set below and the rest stay zero.
     let mut action = unsafe { mem::zeroed::<libc::sigaction>() };
     // SAFETY: sigaction is a plain C struct; the sigaction call fills it before it is returned.
     let mut previous = unsafe { mem::zeroed::<libc::sigaction>() };
-    action.sa_sigaction = handler as libc::sighandler_t;
+    action.sa_sigaction = handler;
     action.sa_flags = flags;
     // SAFETY: `action.sa_mask` is a valid, exclusively borrowed sigset_t.
     unsafe {
         libc::sigemptyset(&mut action.sa_mask);
     }
-    // SAFETY: `handler` is an `extern "C" fn(c_int)` that lives for the whole process; `action` and
-    // `previous` are valid for the call.
+    // SAFETY: `handler` is an `extern "C"` function for these `flags` that lives for the whole
+    // process; `action` and `previous` are valid for the call.
     if unsafe { libc::sigaction(signal, &action, &mut previous) } == 0 {
         Ok(previous)
     } else {
@@ -3656,9 +4018,68 @@ fn install_signal_handler(
     }
 }
 
-fn restore_signal_handlers(handlers: &[(libc::c_int, libc::sigaction)]) {
-    for (signal, previous) in handlers {
-        restore_signal_handler(*signal, previous);
+/// Gives the signals in `handlers` back to their earlier actions, SIGUSR1
+/// and SIGUSR2 last and only if no End passed `MESSAGE_GATE` first. Returns
+/// whether all of them were given back.
+fn give_back_signal_handlers(handlers: &[(libc::c_int, libc::sigaction)]) -> bool {
+    #[cfg(test)]
+    give_back_step_for_test(GiveBackStep::Begin);
+    let (messages, others): (Vec<_>, Vec<_>) = handlers
+        .iter()
+        .partition(|(signal, _)| is_message_signal(*signal));
+    let give_back = |handlers: Vec<&(libc::c_int, libc::sigaction)>| {
+        for (signal, previous) in handlers {
+            restore_signal_handler(*signal, previous);
+            #[cfg(test)]
+            give_back_step_for_test(GiveBackStep::GivenBack(*signal));
+        }
+    };
+    give_back(others);
+    // None to give back: the caller did not catch them, or this is a
+    // second stop.
+    let given_back = messages.is_empty()
+        || match SessionSignalMask::block() {
+            Ok(_blocked) => MESSAGE_GATE.give_back_unless_an_end(|| {
+                #[cfg(test)]
+                give_back_step_for_test(GiveBackStep::Gated);
+                give_back(messages);
+            }),
+            Err(error) => {
+                warn(format_args!(
+                    "prismtty: could not give SIGUSR1 and SIGUSR2 back: {error}"
+                ));
+                false
+            }
+        };
+    #[cfg(test)]
+    give_back_step_for_test(GiveBackStep::Done);
+    given_back
+}
+
+/// Test only: the points of a give-back where a probe can act.
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum GiveBackStep {
+    /// Before the first signal is given back.
+    Begin,
+    /// Once the gate let SIGUSR1 and SIGUSR2 be given back, before they are.
+    Gated,
+    /// Just after this signal was given back.
+    GivenBack(libc::c_int),
+    /// After the give-back.
+    Done,
+}
+
+#[cfg(test)]
+static GIVE_BACK_HOOK: Mutex<Option<fn(GiveBackStep)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn give_back_step_for_test(step: GiveBackStep) {
+    let hook = *GIVE_BACK_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hook) = hook {
+        hook(step);
     }
 }
 
@@ -5136,10 +5557,35 @@ mod tests {
             .env(PROBE, format!("{probe}:{state}"))
             .output()
             .expect("run the probe");
-        (
-            output.status,
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-        )
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        fail_on_a_crash(probe, state, output.status, &printed);
+        (output.status, printed)
+    }
+
+    /// A probe that died by a fault (SIGBUS, SIGSEGV and the like) or dumped
+    /// core crashed: that is never an outcome any test looks for, so it
+    /// fails the test at once, whatever the test then checks.
+    fn fail_on_a_crash(probe: &str, state: &str, status: std::process::ExitStatus, printed: &str) {
+        use std::os::unix::process::ExitStatusExt;
+
+        let faults = [
+            libc::SIGBUS,
+            libc::SIGSEGV,
+            libc::SIGILL,
+            libc::SIGFPE,
+            libc::SIGTRAP,
+            libc::SIGABRT,
+            libc::SIGSYS,
+        ];
+        assert!(
+            !status.core_dumped()
+                && !status
+                    .signal()
+                    .is_some_and(|signal| faults.contains(&signal)),
+            "probe {probe} for {state} crashed (signal {:?}, core dumped {}): {printed}",
+            status.signal(),
+            status.core_dumped()
+        );
     }
 
     /// Publishes the watcher's outcome for a command that SIGINT killed, the
@@ -5195,9 +5641,10 @@ mod tests {
 
     /// Starts the signal watcher as a session does, publishes that the main
     /// thread reaped the command (`exit 0`, or `killed` by SIGKILL), and stops
-    /// the watcher while a SIGTERM is recorded at its stop byte: after the
-    /// watcher's last check, as a handler can record one while the session
-    /// stops. Prints the outcome published then.
+    /// the watcher while the handler runs for a SIGTERM at its stop byte:
+    /// after the watcher's last check, as one can arrive while the session
+    /// stops. Prints the outcome published then, and whether SIGUSR1 and
+    /// SIGUSR2 are caught by prismtty's handler.
     #[test]
     fn end_at_stop_probe() {
         let Some(state) = probe_state("end_at_stop_probe") else {
@@ -5210,7 +5657,11 @@ mod tests {
         *super::forward_child_lock() = super::ReapState::Reaped(status);
         super::END_TO_RECORD_AT_STOP.store(libc::SIGTERM, Ordering::SeqCst);
         watcher.stop();
-        println!("outcome={:?}", super::published_end_outcome());
+        println!(
+            "outcome={:?} caught={}",
+            super::published_end_outcome(),
+            messages_caught()
+        );
     }
 
     // An ending signal that a handler records while the session stops, after
@@ -5226,7 +5677,8 @@ mod tests {
         assert!(
             printed.contains("signal: 15")
                 && printed.contains("leader_status: Some(0)")
-                && printed.contains("NormalEnd"),
+                && printed.contains("NormalEnd")
+                && printed.contains("caught=true"),
             "{printed}"
         );
         let (status, printed) = run_ending_probe("end_at_stop_probe", "killed");
@@ -5306,9 +5758,10 @@ mod tests {
     }
 
     // While an End is in progress (taken, not yet published), stopping the
-    // session keeps the signals caught: a SIGUSR1 with a default action
-    // could otherwise kill PrismTTY before its pid file is removed and its
-    // status returned. The End then ends the process with 128 plus SIGTERM.
+    // session keeps the signals from their earlier actions: a SIGUSR1 with a
+    // default action could otherwise kill PrismTTY before its pid file is
+    // removed and its status returned. The End then ends the process with
+    // 128 plus SIGTERM.
     #[test]
     fn signals_stay_caught_while_an_end_is_in_progress() {
         use std::os::unix::process::ExitStatusExt;
@@ -5322,6 +5775,993 @@ mod tests {
             (status.signal(), status.code()),
             (None, Some(128 + libc::SIGTERM)),
             "{printed}"
+        );
+    }
+
+    /// As `run_ending_probe`, but the probe is killed if it has not ended
+    /// within `limit`; the last value says whether it had to be.
+    fn run_ending_probe_within(
+        probe: &str,
+        state: &str,
+        limit: Duration,
+    ) -> (std::process::ExitStatus, String, bool) {
+        use std::io::Read;
+
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                &format!("{module}::{probe}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, format!("{probe}:{state}"))
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("run the probe");
+        let until = Instant::now() + limit;
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the probe") {
+                break status;
+            }
+            if Instant::now() >= until {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait().expect("reap the probe");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut printed = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut printed);
+        }
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut printed);
+        }
+        fail_on_a_crash(probe, state, status, &printed);
+        (status, printed, timed_out)
+    }
+
+    /// In a probe: SIGTERM, SIGUSR1 and SIGUSR2 at their default and
+    /// unblocked in this thread, whatever the runner left, before the
+    /// watcher catches them.
+    fn probe_signals_at_default() {
+        // SAFETY: plain signal calls on a stack-local signal set; only the probe runs in this
+        // process.
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            for signal in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+                libc::sigaddset(&mut set, signal);
+                libc::signal(signal, libc::SIG_DFL);
+            }
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+        }
+    }
+
+    /// Blocks SIGUSR1 and SIGUSR2 in the calling thread, so that a flood
+    /// sent to another thread stays there.
+    fn block_messages_here() {
+        // SAFETY: a stack-local signal set.
+        unsafe {
+            let mut set = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGUSR1);
+            libc::sigaddset(&mut set, libc::SIGUSR2);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        }
+    }
+
+    /// Whether SIGUSR1 and SIGUSR2 are both caught by prismtty's handler.
+    fn messages_caught() -> bool {
+        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            super::restore_raw_mode_for_signal;
+        message_actions() == [handler as libc::sighandler_t; 2]
+    }
+
+    /// The probes' flood: two threads, each blocking the messages itself,
+    /// send SIGUSR1 or SIGUSR2 to one thread alone as fast as they can,
+    /// until it is stopped or gives up. Each run of the message handler is
+    /// made to last about 200 microseconds, so the flood outruns it whatever
+    /// the machine, and a thread it lands on can do nothing else: so every
+    /// thread a probe needs is started before the flood. The senders keep
+    /// the count of sends up to date.
+    #[derive(Clone)]
+    struct Flood {
+        stop: Arc<AtomicBool>,
+        sent: Arc<std::sync::atomic::AtomicU64>,
+        /// When the senders give up, in milliseconds after `start`.
+        give_up_ms: Arc<std::sync::atomic::AtomicU64>,
+        start: Instant,
+    }
+
+    impl Flood {
+        /// A flood not yet aimed, which gives up ten seconds after it is
+        /// made unless told otherwise.
+        fn new() -> Self {
+            Self {
+                stop: Arc::new(AtomicBool::new(false)),
+                sent: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                give_up_ms: Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
+                start: Instant::now(),
+            }
+        }
+
+        /// Starts the senders, aimed at the calling thread.
+        fn aim_at_this_thread(&self) {
+            super::SLOW_MESSAGE_HANDLER.store(true, Ordering::SeqCst);
+            // SAFETY: pthread_self has no preconditions.
+            let target = unsafe { libc::pthread_self() } as usize;
+            for kind in [libc::SIGUSR1, libc::SIGUSR2] {
+                let flood = self.clone();
+                std::thread::spawn(move || {
+                    block_messages_here();
+                    while !flood.stop.load(Ordering::Relaxed)
+                        && flood.start.elapsed().as_millis()
+                            < u128::from(flood.give_up_ms.load(Ordering::Relaxed))
+                    {
+                        // SAFETY: `target` is the probe's thread, which lives until the process
+                        // exits.
+                        unsafe {
+                            libc::pthread_kill(target as libc::pthread_t, kind);
+                        }
+                        flood.sent.fetch_add(1, Ordering::Relaxed);
+                    }
+                });
+            }
+        }
+
+        fn sent(&self) -> u64 {
+            self.sent.load(Ordering::Relaxed)
+        }
+
+        /// Keeps the flood on for `time` from now, unless it is stopped.
+        fn go_on_for(&self, time: Duration) {
+            let until = (self.start.elapsed() + time).as_millis();
+            self.give_up_ms
+                .store(u64::try_from(until).unwrap_or(u64::MAX), Ordering::SeqCst);
+        }
+
+        fn stop(&self) {
+            self.stop.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// The reporter thread of the flood probes: waits for 10,000 sends (five
+    /// seconds at most) and then for `settle`, keeps the flood on for eight
+    /// more seconds, twice the four-second limit, so that a flood that holds
+    /// a thread is still on when the limit ends the process instead of
+    /// letting go first, and takes SIGTERM. Returns the count of sends
+    /// before SIGTERM. Blocks the messages itself, so the flood never lands
+    /// on it.
+    fn send_sigterm_into(flood: &Flood, settle: Duration) -> u64 {
+        block_messages_here();
+        let until = Instant::now() + Duration::from_secs(5);
+        while flood.sent() < 10_000 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        std::thread::sleep(settle);
+        flood.go_on_for(Duration::from_secs(8));
+        let before = flood.sent();
+        // SAFETY: raise has no memory-safety preconditions; SIGTERM is caught by the
+        // watcher's handler.
+        unsafe {
+            libc::raise(libc::SIGTERM);
+        }
+        before
+    }
+
+    /// Starts the signal watcher with a command registered that exits 7 on
+    /// SIGTERM, floods this thread (see `Flood`), and once 10,000 messages
+    /// are sent has another thread, started before the flood, take SIGTERM
+    /// (see `send_sigterm_into`). That thread prints how many were sent
+    /// before SIGTERM and in the 200 ms after it. This thread does what the
+    /// main thread does at a normal end: it waits for the watcher's outcome,
+    /// works for 100 ms, and claims the exit with the command's 7, then
+    /// waits for that report (five seconds at most) and exits. A thread the
+    /// flood still holds in the handler cannot, and the limit ends the
+    /// process with 128 plus SIGTERM at four seconds. Its state is a folder
+    /// the parent owns, for the command's marker.
+    ///
+    /// Timing: a runner too slow for 10,000 sends in five seconds fails the
+    /// run on its counts. Without the fix, only a stall of the limit's own
+    /// thread past the flood's eight seconds after SIGTERM could let the
+    /// held thread recover and the run pass.
+    #[test]
+    fn end_under_flood_probe() {
+        let Some(folder) = probe_state("end_under_flood_probe") else {
+            return;
+        };
+        probe_signals_at_default();
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
+        let ready_path = std::path::Path::new(&folder).join("ready");
+        // Nothing goes to the command's terminal, which nobody reads: on macOS
+        // the exit of a session leader waits for its unread output (here the
+        // shell's report of its sleep killed by SIGTERM). The loop ends by
+        // itself after 200 sleeps of 0.05 s, about ten seconds, more under
+        // load; a probe the parent kills can leave it running until then.
+        let script = format!(
+            "exec > /dev/null 2>&1; trap '' USR1 USR2; trap 'exit 7' TERM; echo > '{}'; \
+             i=0; while [ $i -lt 200 ]; do sleep 0.05; i=$((i+1)); done",
+            ready_path.display()
+        );
+        let (child, _pty) = spawn_command("sh", &["-c", &script]);
+        let pid = child.process_id().expect("command pid") as libc::pid_t;
+        super::set_forward_child_pid(pid);
+        let until = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if !ready_path.exists() {
+            println!("the command never set its traps");
+            std::process::exit(3);
+        }
+
+        let flood = Flood::new();
+        let reported = Arc::new(AtomicBool::new(false));
+        {
+            let (flood, reported) = (flood.clone(), Arc::clone(&reported));
+            std::thread::spawn(move || {
+                let before = send_sigterm_into(&flood, Duration::ZERO);
+                std::thread::sleep(Duration::from_millis(200));
+                println!(
+                    "flood: {before} messages sent before SIGTERM, {} in the 200 ms after",
+                    flood.sent() - before
+                );
+                reported.store(true, Ordering::SeqCst);
+            });
+        }
+        flood.aim_at_this_thread();
+        let started = Instant::now();
+        let outcome = loop {
+            if let Some(outcome) = super::published_end_outcome() {
+                break outcome;
+            }
+            if started.elapsed() > Duration::from_secs(8) {
+                println!("no outcome was published");
+                std::process::exit(3);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        };
+        for _ in 0..50 {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        flood.stop();
+        if outcome.owner == super::EndOwner::NormalEnd
+            && super::claim_exit(super::EXIT_AFTER_NORMAL_END)
+        {
+            let done = started.elapsed();
+            // The exit is claimed, so the limit no longer ends the process.
+            holds_within(Duration::from_secs(5), || reported.load(Ordering::SeqCst));
+            println!("normal end done {done:?} after the flood began");
+            std::process::exit(7);
+        }
+        println!("outcome {outcome:?}");
+        super::wait_for_the_claimed_exit();
+    }
+
+    // An End cannot be held up by a flood of messages that outruns their
+    // handler on the thread that finishes the session: once the End is
+    // recorded they are no longer handled, so the normal end goes on and the
+    // command's code is returned, not the limit's 128 plus the signal. The
+    // flood must have run on across SIGTERM for the run to say so.
+    #[test]
+    fn a_flood_of_messages_cannot_hold_up_the_normal_end() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let folder = tempfile::tempdir().expect("probe folder");
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "end_under_flood_probe",
+            folder.path().to_str().expect("UTF-8 path"),
+            Duration::from_secs(15),
+        );
+        assert!(!timed_out, "the probe did not end within 15 s: {printed}");
+        let counts: Vec<u64> = printed
+            .lines()
+            .find_map(|line| line.split_once("flood: "))
+            .map(|(_, rest)| {
+                rest.split_whitespace()
+                    .filter_map(|word| word.trim_end_matches(',').parse().ok())
+                    .collect()
+            })
+            .unwrap_or_default();
+        assert!(
+            counts.len() >= 2 && counts[0] >= 10_000 && counts[1] > 0,
+            "the flood did not run on across SIGTERM (sent before, after): {counts:?} {printed}"
+        );
+        assert_eq!(
+            (status.signal(), status.code()),
+            (None, Some(7)),
+            "the normal end did not finish under the flood: {printed}"
+        );
+        assert!(printed.contains("normal end done"), "{printed}");
+    }
+
+    /// Starts the signal watcher and holds the reap lock on this thread, as
+    /// the main thread does while it reaps the command or cleans up after a
+    /// failure, while this thread is flooded (see `Flood`). The watcher,
+    /// passing a queued message on, waits for that lock. Another thread,
+    /// started before the flood, then takes SIGTERM (see `send_sigterm_into`)
+    /// and prints, 300 ms later, whether the End was recorded, whether the
+    /// watcher could take it, and whether this thread ran again by then while
+    /// the flood was still on (`freed`). It then stops the flood and lets
+    /// this thread release the lock; with no command registered, the End then
+    /// ends the process with 128 plus SIGTERM.
+    #[test]
+    fn end_recorded_while_the_reap_lock_is_held_probe() {
+        if probe_state("end_recorded_while_the_reap_lock_is_held_probe").is_none() {
+            return;
+        }
+        probe_signals_at_default();
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let _watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
+        let release = Arc::new(AtomicBool::new(false));
+        let freed = Arc::new(AtomicBool::new(false));
+        let reap_lock = super::forward_child_lock();
+        let flood = Flood::new();
+        {
+            let (flood, release, freed) = (flood.clone(), Arc::clone(&release), Arc::clone(&freed));
+            std::thread::spawn(move || {
+                // The watcher has bytes to pass on 300 ms after 10,000 sends
+                // and waits for the lock. One that has not reached it by then
+                // takes the End, and the run fails on `taken` rather than
+                // passing.
+                send_sigterm_into(&flood, Duration::from_millis(300));
+                std::thread::sleep(Duration::from_millis(300));
+                println!(
+                    "recorded end={:?} taken={} freed={}",
+                    super::PENDING_END.get(),
+                    super::PENDING_END.taken.load(Ordering::SeqCst),
+                    freed.load(Ordering::SeqCst)
+                );
+                flood.stop();
+                release.store(true, Ordering::SeqCst);
+            });
+        }
+        flood.aim_at_this_thread();
+        holds_within(Duration::from_secs(8), || {
+            if super::PENDING_END.get().is_some() && !flood.stop.load(Ordering::SeqCst) {
+                freed.store(true, Ordering::SeqCst);
+            }
+            release.load(Ordering::SeqCst)
+        });
+        drop(reap_lock);
+        std::thread::sleep(Duration::from_secs(6));
+        println!("the End did not end the process");
+    }
+
+    // An End recorded while the watcher waits for the reap lock, which the
+    // flooded thread holds, already lets go of that thread: it runs again
+    // while the flood goes on, before the watcher can take the End.
+    #[test]
+    fn an_end_recorded_while_the_watcher_waits_for_the_reap_lock_frees_the_flooded_thread() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "end_recorded_while_the_reap_lock_is_held_probe",
+            "held",
+            Duration::from_secs(20),
+        );
+        assert!(!timed_out, "the probe did not end within 20 s: {printed}");
+        assert!(
+            printed.contains("recorded end=Some(15) taken=false"),
+            "the watcher took the End while the lock was held, so this run says nothing: \
+             {status:?} {printed}"
+        );
+        assert!(
+            printed.contains("freed=true"),
+            "the End was recorded and the flood still held the thread: {status:?} {printed}"
+        );
+    }
+
+    /// Catches SIGTERM, SIGUSR1 and SIGUSR2 with prismtty's handler, as a
+    /// session does, gives all three back to their default actions, runs
+    /// `catch_signals_again` on them as `stop` does when an End came while
+    /// they were being given back, with the messages given back too in state
+    /// "given back" and not in state "kept", and prints what each is set to
+    /// then.
+    #[test]
+    fn catch_again_probe() {
+        let Some(state) = probe_state("catch_again_probe") else {
+            return;
+        };
+        let handlers: Vec<_> = [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2]
+            .into_iter()
+            .map(|signal| {
+                let previous = super::install_session_handler(signal).expect("catch");
+                (signal, previous)
+            })
+            .collect();
+        for signal in [libc::SIGTERM, libc::SIGUSR1, libc::SIGUSR2] {
+            // SAFETY: plain signal call; only this probe runs in this process.
+            unsafe {
+                libc::signal(signal, libc::SIG_DFL);
+            }
+        }
+        super::catch_signals_again(&handlers, state == "given back");
+        let state = |signal| {
+            // SAFETY: sigaction is a plain C struct that the query fills.
+            let mut current = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            // SAFETY: a null new action only queries; `current` is valid for the call.
+            unsafe {
+                libc::sigaction(signal, std::ptr::null(), &mut current);
+            }
+            if current.sa_sigaction == libc::SIG_IGN {
+                "ignored"
+            } else if current.sa_sigaction == libc::SIG_DFL {
+                "default"
+            } else {
+                "caught"
+            }
+        };
+        println!(
+            "term={} usr1={} usr2={}",
+            state(libc::SIGTERM),
+            state(libc::SIGUSR1),
+            state(libc::SIGUSR2)
+        );
+    }
+
+    // An End that came while the session gave its signals back puts
+    // prismtty's handler back on the ending signals, and on SIGUSR1 and
+    // SIGUSR2 only when they were given back too, so that a default action
+    // cannot end the process by a message after the End. Their actions are
+    // otherwise left alone: an action changed while one is being delivered
+    // can crash the process on macOS. Never SIG_IGN.
+    #[test]
+    fn catching_the_signals_again_catches_the_messages_only_when_given_back() {
+        let printed = run_probe("catch_again_probe", "given back");
+        assert!(
+            printed.contains("term=caught usr1=caught usr2=caught"),
+            "{printed}"
+        );
+        let printed = run_probe("catch_again_probe", "kept");
+        assert!(
+            printed.contains("term=caught usr1=default usr2=default"),
+            "{printed}"
+        );
+    }
+
+    /// Arms the handler's self-pipe with a descriptor that cannot be
+    /// written, and for SIGUSR2, then SIGTERM (which records an End), then
+    /// SIGUSR2 again sets errno, runs the handler as the kernel would, with
+    /// a zeroed context, and prints errno before and after; then whether the
+    /// last run blocked both messages in that context.
+    #[test]
+    fn handler_errno_probe() {
+        use std::os::fd::AsRawFd;
+
+        if probe_state("handler_errno_probe").is_none() {
+            return;
+        }
+        let read_only = std::fs::File::open("/dev/null").expect("open /dev/null");
+        super::RAW_MODE_SIGNAL_PIPE.arm(read_only.as_raw_fd());
+        // Larger than any ucontext_t, and aligned for one.
+        let mut context = [0u64; 512];
+        let context = context.as_mut_ptr().cast::<libc::c_void>();
+        for (step, signal) in [libc::SIGUSR2, libc::SIGTERM, libc::SIGUSR2]
+            .into_iter()
+            .enumerate()
+        {
+            nix::errno::Errno::set_raw(libc::EDOM);
+            super::restore_raw_mode_for_signal(signal, std::ptr::null_mut(), context);
+            let after = nix::errno::Errno::last_raw();
+            println!(
+                "step {step} signal {signal}: errno before={} after={after}",
+                libc::EDOM
+            );
+        }
+        let _ = super::RAW_MODE_SIGNAL_PIPE.disarm();
+        let blocked = super::resumed_mask(context).is_some_and(|mask| {
+            // SAFETY: `mask` points into `context`, which lives here.
+            unsafe {
+                libc::sigismember(mask, libc::SIGUSR1) == 1
+                    && libc::sigismember(mask, libc::SIGUSR2) == 1
+            }
+        });
+        println!("messages blocked in the context={blocked}");
+    }
+
+    // The signal handler leaves errno as it found it: the code it interrupts
+    // may read errno next, and a failed write to the self-pipe would
+    // otherwise have changed it. After an End, a message is not written to
+    // the pipe, and the handler blocks both messages in the context of the
+    // thread it interrupted.
+    #[test]
+    fn the_signal_handler_leaves_errno_as_it_found_it() {
+        let printed = run_probe("handler_errno_probe", "unwritable pipe");
+        for (step, signal) in [libc::SIGUSR2, libc::SIGTERM, libc::SIGUSR2]
+            .into_iter()
+            .enumerate()
+        {
+            assert!(
+                printed.contains(&format!(
+                    "step {step} signal {signal}: errno before={0} after={0}",
+                    libc::EDOM
+                )),
+                "{printed}"
+            );
+        }
+        // Where `resumed_mask` knows the context's layout.
+        let blocks = cfg!(any(
+            target_os = "macos",
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ));
+        assert!(
+            printed.contains(&format!("messages blocked in the context={blocks}")),
+            "{printed}"
+        );
+    }
+
+    /// The thread that takes the signals `give_back_probe` sends, a parked
+    /// one that is neither the watcher nor the one that stops the session.
+    static TAKER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    static GIVE_BACK_STATE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    static GIVE_BACK_DONE: AtomicBool = AtomicBool::new(false);
+
+    fn send_to_taker(signal: libc::c_int) {
+        // SAFETY: the taker is parked for the life of the process.
+        unsafe {
+            libc::pthread_kill(TAKER.load(Ordering::SeqCst) as libc::pthread_t, signal);
+        }
+    }
+
+    /// Whether `done` held within `limit`.
+    fn holds_within(limit: Duration, done: impl Fn() -> bool) -> bool {
+        let until = Instant::now() + limit;
+        while !done() && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        done()
+    }
+
+    fn end_recorded() -> bool {
+        super::PENDING_END.get().is_some()
+    }
+
+    /// The give-back probe's states in which the End comes after the
+    /// give-back: SIGUSR1 inherited ignored with SIGUSR2 caught ("mixed"),
+    /// both inherited ignored, and SIGUSR1 inherited blocked.
+    const LATE_STATES: [&str; 3] = ["mixed", "both ignored", "usr1 blocked"];
+
+    /// The actions SIGUSR1 and SIGUSR2 must have once an End is recorded in
+    /// `give_back_probe`: prismtty's handler, or SIG_IGN for one inherited
+    /// ignored.
+    fn expected_message_actions() -> [usize; 2] {
+        let handler: extern "C" fn(libc::c_int, *mut libc::siginfo_t, *mut libc::c_void) =
+            super::restore_raw_mode_for_signal;
+        let ours = handler as libc::sighandler_t;
+        match GIVE_BACK_STATE.get().map_or("", String::as_str) {
+            "mixed" => [libc::SIG_IGN, ours],
+            "both ignored" => [libc::SIG_IGN, libc::SIG_IGN],
+            _ => [ours, ours],
+        }
+    }
+
+    /// What `give_back_probe` does at each step of the give-back.
+    fn act_at_give_back_step(step: super::GiveBackStep) {
+        let state = GIVE_BACK_STATE.get().map_or("", String::as_str);
+        let pause = &super::END_HANDLER_PAUSE;
+        let limit = Duration::from_secs(5);
+        match step {
+            super::GiveBackStep::Begin if state == "before" => {
+                send_to_taker(libc::SIGTERM);
+                holds_within(limit, end_recorded);
+            }
+            super::GiveBackStep::Begin if state != "none" => {
+                send_to_taker(libc::SIGTERM);
+                holds_within(limit, || pause.held.load(Ordering::SeqCst));
+            }
+            super::GiveBackStep::Gated if state.starts_with("waiting") => {
+                pause.released.store(true, Ordering::SeqCst);
+                holds_within(limit, || {
+                    pause.waited.load(Ordering::SeqCst) || end_recorded()
+                });
+            }
+            super::GiveBackStep::Gated if state == "in flight" => {
+                pause.released.store(true, Ordering::SeqCst);
+                holds_within(limit, end_recorded);
+            }
+            super::GiveBackStep::GivenBack(signal)
+                if super::is_message_signal(signal) && end_recorded() =>
+            {
+                println!(
+                    "signal {signal} given back after the End {:?} was recorded; sending one",
+                    super::PENDING_END.get()
+                );
+                send_to_taker(signal);
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            super::GiveBackStep::Done => {
+                if LATE_STATES.contains(&state) {
+                    // The End comes now, after the give-back; it is held
+                    // again past the gate, before the record.
+                    pause.released.store(true, Ordering::SeqCst);
+                    let gate_exit = &super::GATE_EXIT_PAUSE;
+                    let held = holds_within(limit, || gate_exit.held.load(Ordering::SeqCst));
+                    // SAFETY: raise has no memory-safety preconditions.
+                    unsafe {
+                        libc::raise(libc::SIGUSR1);
+                    }
+                    std::thread::sleep(Duration::from_millis(50));
+                    println!(
+                        "before the record: held={held} usr1 ignored={} usr1 passed on={}",
+                        super::signal_is_ignored(libc::SIGUSR1),
+                        super::USR1_PASSED_ON_FOR_TEST.load(Ordering::SeqCst)
+                    );
+                    gate_exit.released.store(true, Ordering::SeqCst);
+                }
+                if state == "waiting, held at the record" {
+                    let record = &super::RECORD_PAUSE;
+                    holds_within(limit, || record.held.load(Ordering::SeqCst));
+                    println!(
+                        "held just after the record={} with the messages caught={}",
+                        record.held.load(Ordering::SeqCst),
+                        messages_caught()
+                    );
+                    record.released.store(true, Ordering::SeqCst);
+                }
+                if state != "none" {
+                    pause.released.store(true, Ordering::SeqCst);
+                    holds_within(limit, end_recorded);
+                    // Before `stop` catches anything again.
+                    send_to_taker(libc::SIGUSR1);
+                    std::thread::sleep(Duration::from_millis(100));
+                    println!("a SIGUSR1 right after the record did not end the process");
+                }
+                GIVE_BACK_DONE.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+
+    /// Starts the signal watcher as a session does, with no command
+    /// registered, holds the End it takes at the entry of its path, and stops
+    /// the session on another thread. A third thread takes an End (SIGTERM)
+    /// after `stop`'s first check and before the first signal is given back.
+    /// Its handler goes on at once in state "before"; in state "waiting" it
+    /// is held before the gate and let go once the give-back passed the gate;
+    /// state "waiting, held at the record" also holds it just after it
+    /// records the End, prints whether the messages are caught then, and
+    /// lets it go; in state "in flight" it is held just past the gate and let
+    /// go once the give-back is done, or, should the give-back pass the gate
+    /// all the same, then. In states "mixed" (SIGUSR1 inherited ignored),
+    /// "both ignored" and "usr1 blocked" (SIGUSR1 inherited blocked in every
+    /// thread), it is held before the gate until the give-back is done and
+    /// again past the gate, where a SIGUSR1 is raised and what it met is
+    /// printed. In state "none", no End comes. A message given back after
+    /// an End was recorded is printed, and one is sent, which kills the probe
+    /// at its default action; so is one sent right after the record, at the
+    /// end of the give-back, before `stop` catches anything again. A thread
+    /// samples the actions of SIGUSR1 and SIGUSR2 without a pause once the
+    /// End is recorded. After the give-back, prints the End recorded, whether
+    /// both are caught by prismtty's handler and whether the sampler saw any
+    /// other action after the record, sends a SIGUSR1 and says so if the
+    /// probe is still there, then lets the End go on, which ends the process
+    /// with 128 plus SIGTERM.
+    #[test]
+    fn give_back_probe() {
+        let Some(state) = probe_state("give_back_probe") else {
+            return;
+        };
+        probe_signals_at_default();
+        if state == "waiting, held at the record" {
+            super::RECORD_PAUSE.at.store(1, Ordering::SeqCst);
+        }
+        if LATE_STATES.contains(&state.as_str()) {
+            super::GATE_EXIT_PAUSE.at.store(1, Ordering::SeqCst);
+        }
+        // SAFETY: plain signal calls on a stack-local set; only this probe runs in this process,
+        // and no other thread is started yet.
+        unsafe {
+            if state == "mixed" || state == "both ignored" {
+                libc::signal(libc::SIGUSR1, libc::SIG_IGN);
+            }
+            if state == "both ignored" {
+                libc::signal(libc::SIGUSR2, libc::SIG_IGN);
+            }
+            if state == "usr1 blocked" {
+                let mut set = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut set);
+                libc::sigaddset(&mut set, libc::SIGUSR1);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+            }
+        }
+        let point = match state.as_str() {
+            "waiting"
+            | "waiting, held at the record"
+            | "mixed"
+            | "both ignored"
+            | "usr1 blocked" => Some(super::EndHandlerPoint::BeforeTheGate),
+            "in flight" => Some(super::EndHandlerPoint::AfterTheGate),
+            _ => None,
+        };
+        if let Some(point) = point {
+            super::END_HANDLER_PAUSE
+                .at
+                .store(point as u8, Ordering::SeqCst);
+        }
+        let _ = GIVE_BACK_STATE.set(state);
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: pthread_self has no preconditions.
+            let _ = sender.send(unsafe { libc::pthread_self() } as usize);
+            loop {
+                std::thread::park();
+            }
+        });
+        TAKER.store(receiver.recv().expect("taker"), Ordering::SeqCst);
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
+        super::END_ENTRY_PAUSE.armed.store(true, Ordering::SeqCst);
+        *super::GIVE_BACK_HOOK.lock().expect("hook") = Some(act_at_give_back_step);
+        let sampling = Arc::new(AtomicBool::new(true));
+        let sampler = {
+            let sampling = Arc::clone(&sampling);
+            std::thread::spawn(move || {
+                block_messages_here();
+                let until = Instant::now() + Duration::from_secs(10);
+                while sampling.load(Ordering::SeqCst) && Instant::now() < until {
+                    if end_recorded() && message_actions() != expected_message_actions() {
+                        return false;
+                    }
+                }
+                true
+            })
+        };
+        let stopper = std::thread::spawn(move || {
+            let mut watcher = watcher;
+            watcher.stop();
+        });
+        if !holds_within(Duration::from_secs(5), || {
+            GIVE_BACK_DONE.load(Ordering::SeqCst)
+        }) {
+            println!("the give-back did not finish");
+            std::process::exit(3);
+        }
+        sampling.store(false, Ordering::SeqCst);
+        let only_ours = sampler.join().expect("sampler");
+        println!(
+            "recorded={:?} caught={} held={} waited={}",
+            super::PENDING_END.get(),
+            messages_caught(),
+            super::END_HANDLER_PAUSE.held.load(Ordering::SeqCst),
+            super::END_HANDLER_PAUSE.waited.load(Ordering::SeqCst)
+        );
+        println!("after the record, only the expected actions on the messages={only_ours}");
+        println!(
+            "late catches={}",
+            super::LATE_CATCHES_FOR_TEST.load(Ordering::SeqCst)
+        );
+        send_to_taker(libc::SIGUSR1);
+        std::thread::sleep(Duration::from_millis(100));
+        println!("a SIGUSR1 sent then did not end the process");
+        super::END_ENTRY_PAUSE
+            .released
+            .store(true, Ordering::SeqCst);
+        let _ = stopper.join();
+        std::thread::sleep(Duration::from_secs(6));
+        println!("the End did not end the process");
+    }
+
+    // SIGUSR1 and SIGUSR2 are never given back to their earlier actions
+    // once an End is recorded, wherever the End lands in the give-back: a
+    // message at its default action would otherwise kill PrismTTY instead
+    // of the End returning its status. An End whose handler reaches the gate
+    // while they are being given back waits for that and catches them again
+    // before it records the End, so that from the record on they are only
+    // ever caught by prismtty's handler; one whose handler passed the gate
+    // first keeps them from being given back. With no End, they are given
+    // back.
+    #[test]
+    fn the_messages_are_not_given_back_once_an_end_is_recorded() {
+        use std::os::unix::process::ExitStatusExt;
+
+        let (status, printed, timed_out) =
+            run_ending_probe_within("give_back_probe", "none", Duration::from_secs(15));
+        assert!(
+            !timed_out
+                && printed.contains("recorded=None caught=false")
+                && status.signal() == Some(libc::SIGUSR1),
+            "with no End, the messages were not given back: {status:?} {printed}"
+        );
+        // Whether the messages are both caught at the end, whether the
+        // handler was held and whether it waited at the gate (the
+        // interleaving each state is for), how many actions the handler of
+        // the End put back on the messages, and for the states where the End
+        // comes after the give-back, what a SIGUSR1 raised between that and
+        // the record met: one inherited ignored must stay ignored and never
+        // be passed on.
+        for (state, caught, interleaving, late_catches, before_the_record) in [
+            ("before", true, "held=false waited=false", 0, None),
+            ("waiting", true, "held=true waited=true", 2, None),
+            (
+                "waiting, held at the record",
+                true,
+                "held=true waited=true",
+                2,
+                None,
+            ),
+            ("in flight", true, "held=true waited=false", 0, None),
+            (
+                "mixed",
+                false,
+                "held=true waited=false",
+                1,
+                Some("held=true usr1 ignored=true usr1 passed on=0"),
+            ),
+            (
+                "both ignored",
+                false,
+                "held=true waited=false",
+                0,
+                Some("held=true usr1 ignored=true usr1 passed on=0"),
+            ),
+            (
+                "usr1 blocked",
+                true,
+                "held=true waited=false",
+                2,
+                Some("held=true usr1 ignored=false usr1 passed on=0"),
+            ),
+        ] {
+            let (status, printed, timed_out) =
+                run_ending_probe_within("give_back_probe", state, Duration::from_secs(15));
+            assert!(
+                !timed_out,
+                "{state}: the probe did not end within 15 s: {printed}"
+            );
+            assert!(
+                !printed.contains("given back after the End"),
+                "{state}: {status:?} {printed}"
+            );
+            assert!(
+                printed.contains(&format!("recorded=Some(15) caught={caught} {interleaving}"))
+                    && printed.contains("a SIGUSR1 right after the record did not end the process")
+                    && printed.contains(
+                        "after the record, only the expected actions on the messages=true"
+                    )
+                    && printed.contains("a SIGUSR1 sent then did not end the process"),
+                "{state}: {status:?} {printed}"
+            );
+            assert!(
+                printed.contains(&format!("late catches={late_catches}")),
+                "{state}: the handler of the End put back other actions: {printed}"
+            );
+            assert!(
+                before_the_record
+                    .is_none_or(|line| { printed.contains(&format!("before the record: {line}")) }),
+                "{state}: a message inherited ignored was caught again: {printed}"
+            );
+            assert!(
+                state != "waiting, held at the record"
+                    || printed
+                        .contains("held just after the record=true with the messages caught=true"),
+                "{state}: an End was recorded while a message kept its earlier action: {printed}"
+            );
+            assert_eq!(
+                (status.signal(), status.code()),
+                (None, Some(128 + libc::SIGTERM)),
+                "{state}: {printed}"
+            );
+        }
+    }
+
+    /// The actions of SIGUSR1 and SIGUSR2, as handler addresses.
+    fn message_actions() -> [usize; 2] {
+        [libc::SIGUSR1, libc::SIGUSR2].map(|signal| {
+            // SAFETY: sigaction is a plain C struct that the query fills.
+            let mut current = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            // SAFETY: a null new action only queries; `current` is valid for the call.
+            unsafe {
+                libc::sigaction(signal, std::ptr::null(), &mut current);
+            }
+            current.sa_sigaction
+        })
+    }
+
+    /// Starts the signal watcher as a session does, with the command
+    /// published as reaped (exit 0), so that an End takes the normal end and
+    /// returns. A thread samples the actions of SIGUSR1 and SIGUSR2 without
+    /// a pause while a parked thread takes SIGTERM, the watcher ends the
+    /// session, that thread takes a SIGUSR1 and a SIGUSR2, and the session
+    /// stops. Prints the actions before, the first other action sampled, if
+    /// any, and the actions after.
+    #[test]
+    fn end_keeps_message_actions_probe() {
+        if probe_state("end_keeps_message_actions_probe").is_none() {
+            return;
+        }
+        probe_signals_at_default();
+        let (sender, receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            // SAFETY: pthread_self has no preconditions.
+            let _ = sender.send(unsafe { libc::pthread_self() } as usize);
+            loop {
+                std::thread::park();
+            }
+        });
+        TAKER.store(receiver.recv().expect("taker"), Ordering::SeqCst);
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let mut watcher =
+            super::SessionSignalWatcher::start(Arc::clone(&raw_mode), true).expect("watcher");
+        *super::forward_child_lock() = super::ReapState::Reaped(0);
+        let before = message_actions();
+        let ours = messages_caught();
+        let stop = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let stop = Arc::clone(&stop);
+            std::thread::spawn(move || {
+                block_messages_here();
+                let until = Instant::now() + Duration::from_secs(10);
+                while !stop.load(Ordering::SeqCst) && Instant::now() < until {
+                    let now = message_actions();
+                    if now != before {
+                        return Some(now);
+                    }
+                }
+                None
+            })
+        };
+        send_to_taker(libc::SIGTERM);
+        if !holds_within(Duration::from_secs(5), || {
+            super::published_end_outcome().is_some()
+        }) {
+            println!("no outcome was published");
+            std::process::exit(3);
+        }
+        send_to_taker(libc::SIGUSR1);
+        send_to_taker(libc::SIGUSR2);
+        std::thread::sleep(Duration::from_millis(100));
+        watcher.stop();
+        stop.store(true, Ordering::SeqCst);
+        let changed = sampler.join().expect("sampler");
+        let fmt = |actions: [usize; 2]| format!("{:#x},{:#x}", actions[0], actions[1]);
+        println!("prismtty's handler before the End={ours}");
+        println!(
+            "actions before={} changed to={} after={}",
+            fmt(before),
+            changed.map_or_else(|| "none".to_owned(), fmt),
+            fmt(message_actions())
+        );
+    }
+
+    // Once an End is recorded, the actions of SIGUSR1 and SIGUSR2 are never
+    // changed: on macOS the kernel can deliver a signal whose action another
+    // thread is changing with the new action read after the old one decided
+    // to deliver it, and with SIG_IGN that calls address 1 and the process
+    // dies by SIGBUS. Messages sent after the End do not end the process.
+    #[test]
+    fn an_end_never_changes_the_message_actions() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "end_keeps_message_actions_probe",
+            "an End during the session",
+            Duration::from_secs(20),
+        );
+        assert!(
+            !timed_out && status.success(),
+            "the probe did not finish: {status:?} {printed}"
+        );
+        let before = printed
+            .lines()
+            .find_map(|line| line.split_once("actions before="))
+            .and_then(|(_, rest)| rest.split(' ').next())
+            .unwrap_or("no actions printed");
+        assert!(
+            printed.contains(&format!(
+                "actions before={before} changed to=none after={before}"
+            )),
+            "the End changed the message actions: {printed}"
+        );
+        assert!(
+            printed.contains("prismtty's handler before the End=true"),
+            "the messages were not caught by prismtty's handler: {printed}"
         );
     }
 
