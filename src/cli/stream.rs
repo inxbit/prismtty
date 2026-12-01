@@ -370,8 +370,13 @@ fn proc_relations(
             let (parent, group, session) = (number()?, number()?, number()?);
             Some((!matches!(state, "Z" | "X")).then_some((parent, group, session)))
         }
-        // Gone since the listing.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(None),
+        // Gone since the listing, or ending while it is read (ESRCH).
+        Err(error)
+            if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ESRCH) =>
+        {
+            Some(None)
+        }
         // Unreadable: the listing is not complete.
         Err(_) => None,
     }
