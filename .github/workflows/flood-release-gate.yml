@@ -1,0 +1,67 @@
+# Throwaway release gate for 1.6.1 on the branch probe/flood-ci, which is
+# never merged. A push that changes .github/probe/release-run-id runs
+# hx_flood2.py against the Linux binary of that release.yml run (every trial
+# must end with the command's code 7) and against the released 1.6.0 binary
+# (which must lose the code under the flood, or this gate proves nothing).
+name: Flood release gate
+
+on:
+  push:
+    branches:
+      - probe/flood-ci
+    paths:
+      - .github/probe/release-run-id
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  gate:
+    name: Flood release gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Fetch the two binaries
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(tr -d '[:space:]' < .github/probe/release-run-id)"
+          mkdir -p "$RUNNER_TEMP/new" "$RUNNER_TEMP/old" "$RUNNER_TEMP/dl"
+          gh run download "$run_id" --repo "$GITHUB_REPOSITORY" -n prismtty-linux-x86_64 -D "$RUNNER_TEMP/dl"
+          tar -xzf "$RUNNER_TEMP"/dl/*.tar.gz -C "$RUNNER_TEMP/new"
+          gh release download v1.6.0 --repo "$GITHUB_REPOSITORY" -p 'prismtty-1.6.0-linux-x86_64.tar.gz' -D "$RUNNER_TEMP/dl160"
+          tar -xzf "$RUNNER_TEMP"/dl160/*.tar.gz -C "$RUNNER_TEMP/old"
+          new="$(find "$RUNNER_TEMP/new" -type f -name prismtty | head -1)"
+          old="$(find "$RUNNER_TEMP/old" -type f -name prismtty | head -1)"
+          "$new" --version
+          "$old" --version
+          sha256sum "$new" "$old" "$RUNNER_TEMP"/dl/*.tar.gz
+          echo "NEW=$new" >> "$GITHUB_ENV"
+          echo "OLD=$old" >> "$GITHUB_ENV"
+      - name: The flood against both
+        run: |
+          set +e
+          status=0
+          for name in new old; do
+            if [ "$name" = new ]; then bin="$NEW"; else bin="$OLD"; fi
+            for variant in plain peak; do
+              extra=""
+              [ "$variant" = peak ] && extra="--term-after 0.02"
+              out="$RUNNER_TEMP/out-$name-$variant"
+              mkdir -p "$out"
+              # shellcheck disable=SC2086
+              python3 -I .github/probe/hx_flood2.py "$bin" "$out" --runs 30 $extra > "$out/stdout.txt" 2>&1
+              echo "== $name $variant: rc=$?"
+              grep -E '^  |processes left' "$out/stdout.txt"
+              seven=$(grep -E '^  code 7 ' "$out/stdout.txt" | sed -E 's/.*: ([0-9]+) trials.*/\1/' | paste -sd+ | bc)
+              seven=${seven:-0}
+              echo "$name $variant: $seven of 30 trials ended with the command's code 7"
+              if [ "$name" = new ] && [ "$seven" != 30 ]; then status=1; fi
+              if [ "$name" = old ] && [ "$seven" -gt 15 ]; then status=1; fi
+            done
+          done
+          exit $status
