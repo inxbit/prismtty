@@ -1758,6 +1758,73 @@ fn pty_strings_are_judged_as_a_utf8_terminal_reads_them_review_82() {
     }
 }
 
+/// A stray raw C1 byte earlier in the session keeps a later read that would
+/// be promoted on the bypass, in either locale: in an 8-bit one the byte is
+/// a control off the table, in a UTF-8 one it is text that is not UTF-8.
+/// Either way the reads are written as they came, as 1.5.3 writes them.
+/// Without the byte the same read is colored.
+#[test]
+fn pty_reads_after_a_stray_raw_c1_byte_stay_on_the_bypass_in_either_locale() {
+    let read: &[u8] = b"error\r\n\x1b[1GR1# ";
+    for lang in ["en_US.UTF-8", "C"] {
+        let bypassed: [(&str, &[&[u8]]); 2] = [
+            ("a raw 9B", &[b"x\x9b1m y\r\n", read]),
+            ("a raw 90 in front of text", &[b"\x90text\x9c\r\n", read]),
+        ];
+        for (name, reads) in bypassed {
+            let run = pty_reads_in(lang, 5, 40, &[], reads);
+            assert_eq!(
+                run.renders,
+                reads.concat(),
+                "{name}, {lang}: {:?}",
+                String::from_utf8_lossy(&run.renders)
+            );
+        }
+        let run = pty_reads_in(lang, 5, 40, &[], &[b"x y\r\n", read]);
+        assert!(
+            contains(&run.renders, b"\x1b[38;2;255;0;0merror"),
+            "no stray byte, {lang}: {:?}",
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
+}
+
+/// With `--sanitize` a stray raw C1 byte goes the way of the locale: in an
+/// 8-bit one `90 text 9C` is a string the filter removes, so a later read
+/// that redraws a prompt is colored, as in 1.5.3; in a UTF-8 one the bytes
+/// are text that is not valid UTF-8, kept, and the read is written as it
+/// came, where 1.5.3 removed the string and colored it. A lone `C2` in a
+/// UTF-8 locale is dropped by the filter, so the read is colored, where
+/// 1.5.3 kept the `C2` and wrote it as it came.
+#[test]
+fn pty_reads_after_a_stray_byte_under_sanitize_follow_the_locale() {
+    let read: &[u8] = b"error\r\n\x1b[1GR1# ";
+    let raw_90: &[&[u8]] = &[b"\x90text\x9c\r\n", read];
+    let run = pty_reads_in("en_US.UTF-8", 5, 40, &["--sanitize"], raw_90);
+    assert_eq!(
+        run.renders,
+        raw_90.concat(),
+        "raw 90, UTF-8: {:?}",
+        String::from_utf8_lossy(&run.renders)
+    );
+    for (name, lang, reads, kept) in [
+        ("raw 90, C", "C", raw_90, &b"\r\n"[..]),
+        (
+            "lone C2, UTF-8",
+            "en_US.UTF-8",
+            &[b"x\xc2A y\r\n", read][..],
+            b"xA y\r\n",
+        ),
+    ] {
+        let run = pty_reads_in(lang, 5, 40, &["--sanitize"], reads);
+        assert!(
+            run.renders.starts_with(kept) && contains(&run.renders, b"\x1b[38;2;255;0;0merror"),
+            "{name}: {:?}",
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
+}
+
 /// With `--local-echo` PrismTTY writes typed bytes to the terminal outside
 /// the highlighter, where the guard does not see them, so no read is
 /// promoted in that session.

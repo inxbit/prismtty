@@ -70,9 +70,13 @@ turns it back on, RIS included:
   (`CSI ? 3 h` and `l`), rows of double width or height (`ESC # 3`, `4` and
   `6`), window resizes, status lines, newline mode (`CSI 20 h`), a soft reset
   (DECSTR), any character set designation but ASCII as G0, shift out, every C1
-  control in its 8-bit or UTF-8 form, every DCS, SOS, PM and APC string but
-  vim's probe, a decoding switch other than `ESC % @` and `ESC % G`, and a
-  restore of saved modes (XTRESTORE).
+  control in its UTF-8 form (`C2 80` to `C2 9F`), and in its 8-bit form (a
+  raw byte from 80 to 9F) under a locale that is not UTF-8, every DCS, SOS,
+  PM and APC string but vim's probe, a decoding switch other than `ESC % @`
+  and `ESC % G`, and a restore of saved modes (XTRESTORE). Under a UTF-8
+  locale a raw byte from 80 to 9F outside a character is no control but
+  text that is not valid UTF-8, which turns coloring off by the rule for
+  such text below.
 - A C0 control in the text that is not on the table.
 - Text past ASCII while the terminal is not known to read UTF-8: any byte
   from 80 to FF. To a terminal that reads 8-bit bytes, a byte from 80 to 9F
@@ -80,9 +84,10 @@ turns it back on, RIS included:
   is U+201B in UTF-8 and a CSI to such a terminal. Under the C locale on
   macOS, vim writes a byte past ASCII (`BD`) when it starts, so opening vim
   there turns coloring off.
-- Text that is not valid UTF-8 under a UTF-8 locale, such as a lone `FF` or a
-  lead byte with no continuation. A character cut off by the end of a read is
-  judged whole when the rest of it arrives.
+- Text that is not valid UTF-8 under a UTF-8 locale, such as a lone `FF`, a
+  lead byte with no continuation, or a raw byte from 80 to 9F outside a
+  character. A character cut off by the end of a read is judged whole when
+  the rest of it arrives.
 - A title, directory or other string on the table whose text holds a C0
   control (ESC among them), DEL or a byte from 80 to 9F; any byte past ASCII
   while the terminal is not known to read UTF-8; or, under a UTF-8 locale,
