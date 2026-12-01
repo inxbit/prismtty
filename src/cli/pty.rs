@@ -3713,10 +3713,23 @@ impl PtyResizeWatcher {
         })
     }
 
+    /// Gives SIGWINCH back to its earlier action, except on macOS when that
+    /// action is SIG_DFL or SIG_IGN. There the kernel can act on an action
+    /// written while a SIGWINCH is being delivered on another thread, after
+    /// it chose to deliver it: SIG_DFL read then ends the process by
+    /// SIGWINCH, and SIG_IGN makes it call address 1. So prismtty's handler
+    /// stays; once its pipe is disarmed below it writes nothing, and does
+    /// what SIGWINCH's default does. An earlier handler is written back:
+    /// a handler replacing a handler is safe.
     fn stop(&mut self) {
-        restore_signal_handler(libc::SIGWINCH, &self.previous_signal_handler);
-        // Handler restored, so no new one starts; wait out any that is
-        // mid-write before the descriptor is closed (or leak it if one stalls).
+        let previous = self.previous_signal_handler.sa_sigaction;
+        if !cfg!(target_os = "macos") || (previous != libc::SIG_DFL && previous != libc::SIG_IGN) {
+            restore_signal_handler(libc::SIGWINCH, &self.previous_signal_handler);
+        }
+        // From the disarm on, a run of the handler that starts writes
+        // nothing, whether the earlier action was given back or the handler
+        // stays; wait out any run that is mid-write before the descriptor is
+        // closed (or leak it if one stalls).
         let closable = RESIZE_SIGNAL_PIPE.disarm();
         if self.write_fd >= 0 {
             write_signal_byte(self.write_fd, RESIZE_STOP_BYTE);
