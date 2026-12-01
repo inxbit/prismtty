@@ -6299,6 +6299,37 @@ mod tests {
         );
     }
 
+    /// Arms the resize handler's self-pipe with a descriptor that cannot be
+    /// written, sets errno, runs the SIGWINCH handler as the kernel would,
+    /// and prints errno before and after.
+    #[test]
+    fn resize_handler_errno_probe() {
+        use std::os::fd::AsRawFd;
+
+        if probe_state("resize_handler_errno_probe").is_none() {
+            return;
+        }
+        let read_only = std::fs::File::open("/dev/null").expect("open /dev/null");
+        super::RESIZE_SIGNAL_PIPE.arm(read_only.as_raw_fd());
+        nix::errno::Errno::set_raw(libc::EDOM);
+        super::notify_resize_for_signal(libc::SIGWINCH);
+        let after = nix::errno::Errno::last_raw();
+        let _ = super::RESIZE_SIGNAL_PIPE.disarm();
+        println!("errno before={} after={after}", libc::EDOM);
+    }
+
+    // The SIGWINCH handler leaves errno as it found it too: a failed write
+    // to its self-pipe (full, under a burst of resizes) would otherwise
+    // change errno under the code it interrupted.
+    #[test]
+    fn the_resize_handler_leaves_errno_as_it_found_it() {
+        let printed = run_probe("resize_handler_errno_probe", "unwritable pipe");
+        assert!(
+            printed.contains(&format!("errno before={0} after={0}", libc::EDOM)),
+            "{printed}"
+        );
+    }
+
     /// The thread that takes the signals `give_back_probe` sends, a parked
     /// one that is neither the watcher nor the one that stops the session.
     static TAKER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
