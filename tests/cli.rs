@@ -2740,14 +2740,31 @@ fn broken_profile_detected_in_first_chunk_keeps_last_good_rules() {
 }
 
 /// An output stream whose reader is already gone, so every write fails with
-/// EPIPE at once instead of racing a `head` that exits. A socket pair is used
-/// rather than a pipe because std creates it close-on-exec, so no concurrently
-/// spawned test child can inherit the read end and keep it open.
+/// EPIPE at once instead of racing a `head` that exits.
 #[cfg(unix)]
 fn output_with_no_reader() -> Stdio {
-    let (writer, reader) = std::os::unix::net::UnixStream::pair().expect("socket pair");
-    drop(reader);
-    Stdio::from(std::os::fd::OwnedFd::from(writer))
+    Stdio::from(std::os::fd::OwnedFd::from(writer_with_no_reader()))
+}
+
+/// The write end of a socket pair whose read end is closed everywhere. On
+/// Linux std creates the pair close-on-exec at once; on macOS it sets
+/// close-on-exec only after socketpair() returns, so a child that another
+/// test spawns in between inherits the read end and holds it open, and a
+/// write then succeeds. A probe byte that fails with EPIPE shows that no
+/// read end is left anywhere: a pair whose probe is taken is dropped and
+/// another made.
+#[cfg(unix)]
+fn writer_with_no_reader() -> std::os::unix::net::UnixStream {
+    for _ in 0..100 {
+        let (mut writer, reader) = std::os::unix::net::UnixStream::pair().expect("socket pair");
+        drop(reader);
+        match writer.write(b"x") {
+            Err(error) if error.kind() == std::io::ErrorKind::BrokenPipe => return writer,
+            Err(error) => panic!("probe write to a socket pair: {error}"),
+            Ok(_) => {}
+        }
+    }
+    panic!("100 socket pairs in a row kept a read end in another process");
 }
 
 #[cfg(unix)]
