@@ -6409,11 +6409,25 @@ sys.stdin.readline()
             super::proc_relations(Err(std::io::ErrorKind::NotFound.into())),
             Some(None)
         );
+        // A process that is just ending answers ESRCH to the read: gone, as
+        // NotFound is. Rust gives ESRCH no kind of its own (Uncategorized,
+        // 1.85 included), so the raw code decides.
+        assert_eq!(
+            super::proc_relations(Err(std::io::Error::from_raw_os_error(libc::ESRCH))),
+            Some(None)
+        );
         // Unreadable, or not a stat line: unknown.
         assert_eq!(
             super::proc_relations(Err(std::io::ErrorKind::PermissionDenied.into())),
             None
         );
+        for errno in [libc::EACCES, libc::EIO] {
+            assert_eq!(
+                super::proc_relations(Err(std::io::Error::from_raw_os_error(errno))),
+                None,
+                "errno {errno}"
+            );
+        }
         assert_eq!(super::proc_relations(Ok("garbage".to_string())), None);
         assert_eq!(
             super::proc_relations(Ok("4700 (sh) S 4242 4700 x".to_string())),
