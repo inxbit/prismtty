@@ -239,29 +239,29 @@ except that with `--show-profile` and an unread stderr, the confirming read, and
 terminal output with it, waits until stderr drains.
 
 After a command you run at the local shell switches the colors, such as `cat` of
-a saved device log or a console wrapper script, the laptop's colors come back at
-the shell's next prompt once that command's own job has ended and the shell has
-no other job left. PrismTTY checks this 250 ms after the prompt or at your next
-key; anything it cannot find out counts as no, and the changelog lists each
-check. A prompt's helpers, such as powerlevel10k's gitstatusd, and a worker a
-prompt keeps on a terminal of its own (zsh-async, the pure prompt) are not the
-shell's jobs and do not hold the colors back. The colors stay as before while
-the shell has any job in the background or stopped (also disowned or under
-`nohup`), for commands that run no job of their own (job control off, builtins,
-sourced scripts that run no other program), after a line that starts with
-`exec`, and for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`,
-`cu`, `minicom` or `picocom`. A line you start typing after other output has
-followed the prompt, such as a background job's output, or zsh's notice that a
-job ended before zsh draws the prompt again, is not checked; the colors come
-back when the next command that runs a program, typed at a drawn prompt, ends. A
-connection started in the background after the colors came back is colored once
-it identifies itself. PrismTTY cannot tell which program wrote a line: a program
-that is no longer the shell's job (it left the shell's session, or the process
-that started it has ended) and keeps writing to the terminal is drawn in the
-laptop's colors once the prompt is back, even while it is still connected. In
-normal foreground use `ssh`, `telnet`, `screen` and the serial clients stay in
-the job you start; `ssh -f` and `screen -dm` leave it on purpose. Only colors
-change, with the same `--show-profile` exception.
+a saved device log, the laptop's colors may come back after the shell's next
+prompt, if these checks pass: that command's own job has ended and the shell
+has no other job left. PrismTTY checks once the prompt has been quiet for 250
+ms, or at your next key, and the check can decline; anything it cannot find
+out counts as no, and the changelog lists each check. A prompt's helpers, such
+as powerlevel10k's gitstatusd, do not hold the colors back. The colors stay as
+before while the shell has any job in the background or stopped, for commands
+that run no job of their own (builtins, job control off), after a line that
+starts with `exec`,
+and for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`,
+`minicom` or `picocom`. When a job that held them back ends, the next check
+comes with your next key or a prompt the shell draws again, not by itself. A
+line you start typing after other output has followed the prompt is not
+checked; the colors can come back when the next command that runs a program,
+typed at a drawn prompt, ends, if the checks pass. A program started at the
+moment the colors come back (its line entered while the check runs, or pasted
+with its Enter) can start in the laptop's colors, as one started just after,
+and is colored once it identifies itself. PrismTTY cannot tell which program
+wrote a line: a program that is no longer the shell's job (it left the shell's
+session, or the process that started it has ended) and keeps writing to the
+terminal is drawn in the laptop's colors once the prompt is back, even while it
+is still connected; `ssh -f` and `screen -dm` leave the job on purpose. Only
+colors change, with the same `--show-profile` exception.
 
 Interactive mode is designed to preserve shell line editing and typed command
 echo, including zsh prompts that use decorative Unicode prompt markers such as

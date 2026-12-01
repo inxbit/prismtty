@@ -6,86 +6,81 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
-- After a command you run at the local shell switches the colors, for example
-  `cat` of a saved device log, a script that prints one, or a console wrapper
-  you start by another name than the console client's, the laptop's colors now
-  come back at the shell's next prompt once that command's own job is gone.
-  PrismTTY used to keep the device's colors for the rest of the session. The
-  colors come back only when all of these hold at one check, made once the
+- After a command you run at the local shell switches the colors, such as
+  `cat` of a saved device log, the laptop's colors may now come back after the
+  shell's next prompt, if these checks pass. PrismTTY used to keep the
+  device's colors for the rest of the session. The check runs once the
   terminal has been quiet for 250 ms after the prompt, or with the next key
-  you type:
+  you type, and it can decline. The colors come back only when all of these
+  hold:
 
-  - the shell owns the terminal (the terminal's foreground process group is
-    the shell's);
-  - the output that brought the prompt was read while the shell owned the
-    terminal, and its last line ends with the prompt the command was typed at;
-  - the command was seen running as a job of its own, a process group other
-    than the shell's;
-  - every such job seen since the laptop's colors were last active has ended,
-    none stopped or in the background;
-  - every color switch to undo was made while such a job owned the terminal;
+  - the terminal's foreground process group, sampled at the check, is the
+    shell's;
+  - the foreground group sampled after the read that brought the prompt was
+    the shell's, and the output's last line ends with the prompt the command
+    was typed at;
+  - a foreground group other than the shell's, a job of its own, was sampled
+    while the command ran;
+  - every such job sampled since the laptop's colors were last active has no
+    process left;
+  - the foreground group sampled after each read that switched the colors
+    was such a job's;
   - the shell's process runs the same executable, with the same arguments,
     as at its first output (an `exec` of the same program with the same
     arguments is not seen);
   - the shell has no living child process in its session and no other
     process is in its own process group: no job in the background or
     stopped, also none disowned or under `nohup`, no process of a pipeline
-    still running, and no program run with job control off. A process whose
-    parent has ended, such as a prompt's helper (powerlevel10k's gitstatusd),
-    is not the shell's job and does not count; nor does a child that has
-    ended, or a child on a terminal of its own, such as the worker a prompt
-    keeps with zsh-async (the pure prompt).
+    still running, no program run with job control off. A process whose
+    parent has ended (powerlevel10k's gitstatusd), a child that has ended,
+    and a child on a terminal of its own (zsh-async's worker) do not count.
 
   Anything PrismTTY cannot find out counts as no. It asks the terminal only
   while a command you typed at the local shell is watched.
 
-  The colors stay as before for a command that runs no job of its own (with job
-  control off, a builtin, a function or sourced script that runs no other
-  program); a command whose whole output and the next prompt arrive in one
-  read; a switch made while the shell itself, or its own process group, owned
-  the terminal; a line you type that starts with `exec` and, once the shell's
-  process runs another executable or the same one with other arguments,
-  everything after it while PrismTTY runs (also a startup file that prints
-  something and then runs `exec zsh`); while the shell has any job in the
-  background or stopped (if it ends while the prompt waits, the first key you
-  type at that prompt checks again; once you have entered another line, one
-  more command must be seen running as a job of its own and end, and a builtin
-  such as `kill %1` is not one); output of a background job; a session you open
-  by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`, `minicom` or `picocom`,
-  which the close messages and the rules above for leaving a device handle; a
-  prompt that changes between the command and the next prompt (a clock, a
-  history number, a job count, an exit status, a continuation prompt); more
-  than 8 such jobs; and, on Linux, a `/proc` entry that cannot be read or a
-  `/proc` mounted with `hidepid`. Other systems than macOS and Linux never
-  restore.
+  So the colors stay as before for a command that runs no job of its own (a
+  builtin, a function that runs no other program, job control off); a command
+  whose whole output and the next prompt arrive in one read; a line that starts with `exec`, and
+  everything after the shell's process runs another program or the same one
+  with other arguments; while the shell has any job in the background or
+  stopped; output of a background job; a prompt that changes between the
+  command and the next prompt (a clock, an exit status); more than 8 such
+  jobs; and, on Linux, a `/proc` entry that cannot be read or a `/proc`
+  mounted with `hidepid`. Sessions you open by typing `ssh`, `mosh`, `telnet`,
+  `screen`, `cu`, `minicom` or `picocom` are left to the close messages and
+  the rules for leaving a device, not to this check. Other systems than macOS
+  and Linux never restore.
 
-  So while the shell has any job in the background or stopped, the colors
-  stay as earlier releases leave them.
+  Known limits:
 
-  A line whose first key comes when other output has followed the prompt, such
-  as a background job's output or zsh's notice that a job ended when your key
-  comes before zsh draws the prompt again, is not checked: the colors stay as
-  earlier releases leave them, also through builtins you type after it, and
-  come back when the next command that runs a job of its own, typed at a prompt
-  the shell has drawn, ends.
+  - After a job of the shell declined the check, the colors do not come back
+    when it ends while nothing more is drawn: the next key you type at that
+    prompt checks again, as does the prompt drawn again after the job's end
+    (zsh draws it by default). If they have not come back when you enter
+    another line, one more command must be seen running as a job of its own
+    and end; `kill %1` is not one.
+  - A line whose first key comes when other output has followed the prompt
+    (a background job's output, or zsh's notice that a job ended) is not
+    checked: the colors stay, also through builtins typed after it, and can
+    come back when the next command that runs a job of its own, typed at a
+    prompt the shell has drawn, ends, if the checks pass.
+  - A program started at the moment the colors come back, its line entered
+    while the check runs or pasted with its Enter, can start in the laptop's
+    colors, as a program started just after them does; it is colored once it
+    identifies itself, for example with its banner. The same holds for a
+    connection started in the background after the colors came back, also
+    after `fg`.
+  - PrismTTY cannot tell which program wrote a line. A program that is no
+    longer the shell's job, because it left the shell's session or because
+    the process that started it has ended (`(ssh host &)`), and goes on
+    writing device output is drawn in the laptop's colors once the prompt is
+    back, even while it is still connected. `ssh`, `telnet`, `screen` and the
+    serial clients stay in the job you start unless told to leave it, as
+    with `ssh -f` or `screen -dm`.
 
-  A connection started in the background after the colors came back is
-  colored once it identifies itself, for example with its banner; until then
-  its lines are drawn in the laptop's colors, also after `fg`.
-
-  PrismTTY cannot tell which program wrote a line. A program that is no longer
-  the shell's job, because it left the shell's session (it starts a session of
-  its own, also as the shell's own child) or because the process that started
-  it has ended (`(ssh host &)`, a client that puts itself in the background),
-  and goes on writing device output to the terminal is drawn in the laptop's
-  colors once the shell's prompt is back, even while it is still connected; the
-  shell cannot bring it to the foreground, and one that left the session can
-  also still read keys from the terminal. In normal foreground use `ssh`,
-  `telnet`, `screen` and the serial clients stay in the job you start and in
-  the shell's session; options such as `ssh -f` or `screen -dm` put them in the
-  background or detach them on purpose. No promise is made that a connected
-  device always keeps its colors. Only colors change, with the same
-  `--show-profile` exception as above.
+  No promise is made that a connected device always keeps its colors. Only
+  colors change, except that with `--show-profile` and an unread stderr,
+  terminal output waits until stderr drains.
 
 ## 1.6.1 - 2026-12-01
 
