@@ -3738,7 +3738,11 @@ impl Drop for PtyResizeWatcher {
 }
 
 extern "C" fn notify_resize_for_signal(_signal: libc::c_int) {
+    // Put back on return: the code this signal interrupted may read errno
+    // next, and the write below can set it.
+    let errno = nix::errno::Errno::last_raw();
     RESIZE_SIGNAL_PIPE.notify(RESIZE_WAKE_BYTE);
+    nix::errno::Errno::set_raw(errno);
 }
 
 fn resize_pty_on_signals(master: Box<dyn portable_pty::MasterPty + Send>, read_fd: RawFd) {
