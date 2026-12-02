@@ -691,6 +691,34 @@ impl Session {
         unsafe { libc::kill(pid, libc::SIGKILL) };
     }
 
+    /// Ends the leader of the process group that the process that wrote
+    /// `file` is in, and waits until it is gone and reaped. A group's id is
+    /// its leader's pid, and no other process gets that pid while the group
+    /// has a member, so this signals nothing the test did not start.
+    fn end_group_leader(&self, file: &str) {
+        let member = self.wait_pid(file);
+        // SAFETY: getpgid has no memory-safety preconditions.
+        let leader = unsafe { libc::getpgid(member) };
+        assert!(
+            leader > 1 && leader != member,
+            "{}: pid {member} leads its group or is gone ({leader})",
+            self.name()
+        );
+        // SAFETY: kill only signals; the group is this test's job.
+        unsafe { libc::kill(leader, libc::SIGKILL) };
+        let deadline = Instant::now() + WAIT_LIMIT;
+        // SAFETY: signal 0 delivers nothing.
+        while unsafe { libc::kill(leader, 0) } == 0 {
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for the group's leader to end: {:?}",
+                self.name(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Waits until the last profile reported is `profiles`.
     fn wait_report(&self, profiles: &str) {
         let deadline = Instant::now() + WAIT_LIMIT;
@@ -1305,9 +1333,9 @@ fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
         session.wait_for("Cisco IOS Software, C2960", 1);
         session.wait_stopped("client.pid");
         // The stop on terminal input stopped the whole group: the leader is
-        // killed, as it cannot end on its own.
-        session.kill_job();
-        session.wait_job_gone();
+        // killed, as it cannot end on its own. It is found by the client's
+        // group, not by `job.pid`: the stop can come before it wrote that.
+        session.end_group_leader("client.pid");
         session.run_seen("ONE");
         session.type_keys(b"echo STILL$((40+2))\r");
         session.wait_for("STILL42", 1);
