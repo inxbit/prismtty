@@ -675,7 +675,7 @@ fn strip_string_escapes_drops_the_screen_title_string() {
 #[test]
 fn generic_profile_colors_an_ipv6_zone_with_punctuation_as_one_address() {
     // Built from parts: the privacy scan refuses a scoped address literal.
-    for zone in ["eth-0", "bond0.100", "br_lan"] {
+    for zone in ["eth-0", "bond0.100", "br_lan", "eth0", "en0", "vlan.10"] {
         let address = format!("{}%{zone}", "fe80::1");
         let output = highlight_with_builtin("generic", &format!("{address}\n"));
         assert_eq!(
@@ -683,6 +683,57 @@ fn generic_profile_colors_an_ipv6_zone_with_punctuation_as_one_address() {
             format!("\x1b[38;2;0;255;255m{address}\x1b[0m\n"),
             "{address}"
         );
+    }
+    // `-0-` in this zone reads as a syslog severity, and that rule colors
+    // `%gigabitethernet0-0-1` over the address.
+    let output = highlight_with_builtin(
+        "generic",
+        &format!("{}%gigabitethernet0-0-1.100\n", "fe80::1"),
+    );
+    assert_eq!(
+        output,
+        format!(
+            "\x1b[38;2;0;255;255m{}\x1b[0m\x1b[1;38;2;255;51;51m%gigabitethernet0-0-1\x1b[0m\
+             \x1b[38;2;0;255;255m.100\x1b[0m\n",
+            "fe80::1"
+        )
+    );
+}
+
+// A zone of many `.a` groups behind an IPv6 address made the IPv6 rule run
+// out of its match budget: with JIT from 817 groups (a line of 1,643 bytes),
+// without JIT from 331 groups (671 bytes). A rule that runs out is switched
+// off for the session, and the addresses on later lines lost their color.
+// `(*NO_JIT)` in front of each rule makes it run without JIT. A read is at
+// most 8 KiB, and `profiles test` hands the rules 64 KiB at a time.
+#[test]
+fn generic_profile_ipv6_rule_stays_on_after_a_line_with_a_long_zone() {
+    let store = ProfileStore::builtin();
+    let stock = PrismConfig::from_profiles(&store, &["generic"]).expect("generic loads");
+    let mut no_jit = stock.clone();
+    for rule in &mut no_jit.rules {
+        rule.regex = format!("(*NO_JIT){}", rule.regex);
+    }
+    // Built from parts: the privacy scan refuses a scoped address literal.
+    let scoped = format!("{}%a", "fe80::1");
+    for (mode, config, groups) in [("without JIT", no_jit, 4000), ("with JIT", stock, 32_000)] {
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        for separator in [".", "-", "_"] {
+            let line = format!("{scoped}{}\n", format!("{separator}a").repeat(groups));
+            if let Err(error) = highlighter.try_highlight_bytes(line.as_bytes()) {
+                panic!(
+                    "{mode}, {groups} {separator:?} groups: rule {:?}: {}",
+                    error.description, error.message
+                );
+            }
+            let mut streaming = StreamingHighlighter::new(highlighter.clone());
+            streaming.push_str(&line);
+            let output = streaming.push_str("peer 2001:db8::1\n");
+            assert_eq!(
+                output, "peer \x1b[38;2;0;255;255m2001:db8::1\x1b[0m\n",
+                "{mode}, after {groups} {separator:?} groups"
+            );
+        }
     }
 }
 
