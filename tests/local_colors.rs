@@ -20,6 +20,8 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 /// Only a hang should reach it; a loaded runner can stall for seconds.
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 const REPORT: &str = "prismtty: profiles selected: ";
+/// How zsh tells that a job stopped on terminal input.
+const STOP_NOTICE: &str = "suspended (tty input)";
 
 /// How long, in seconds, a fake that leaves the shell's jobs lives at most
 /// (the orphan, the helper's process, the Python clients), so a test that
@@ -588,8 +590,20 @@ impl Session {
         }
     }
 
-    /// Stopped in the background on terminal input.
-    fn wait_stopped(&self, file: &str) {
+    /// Stopped in the background on terminal input, and told: zsh tells of
+    /// the stop at once, and draws its prompt again when it was already
+    /// drawn, so this also waits, after `from` bytes of the output without
+    /// escapes (taken before the line or key that started or resumed the
+    /// job), for that notice and the prompt after it. Keys typed next are
+    /// then typed at a drawn prompt (see `wait_redrawn_after`).
+    fn wait_stopped(&self, file: &str, from: usize) {
+        self.wait_stop(file);
+        self.wait_redrawn_after(from, STOP_NOTICE);
+    }
+
+    /// Stopped (ps state T) in the background on terminal input; the shell
+    /// may not have told of it yet.
+    fn wait_stop(&self, file: &str) {
         self.wait_stat(file, "to stop", |stat| stat.starts_with('T'));
     }
 
@@ -1137,6 +1151,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
             let name = format!("{} {form}", session.name());
             let line = if kind == Kind::Zsh { zsh } else { bash };
             let mut prompts = session.prompts();
+            let starting = session.plain_text().len();
             if form == "function" {
                 session.run(line, prompts + 1);
                 prompts += 1;
@@ -1148,7 +1163,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
             // own prompt, and the client stopped on terminal input.
             session.wait_for("Cisco IOS Software, C2960", 1);
             session.wait_for(session.prompt(), prompts + 2);
-            session.wait_stopped("client.pid");
+            session.wait_stopped("client.pid", starting);
             session.type_keys(b"fg\r");
             session.wait_foreground("client.pid");
             session.type_keys(b"show version\r");
@@ -1276,9 +1291,10 @@ fn a_client_put_in_the_background_after_the_restore_gets_its_colors() {
             session.name()
         );
         session.run_until("alias sw='ssh match'; echo ALIASED", "ALIASED");
+        let starting = session.plain_text().len();
         session.type_keys(b"sw &\r");
         session.wait_for("Cisco IOS Software, C2960", 1);
-        session.wait_stopped("client.pid");
+        session.wait_stopped("client.pid", starting);
         session.type_keys(b"fg\r");
         session.wait_foreground("client.pid");
         session.type_keys(b"show version\r");
@@ -1334,13 +1350,18 @@ fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
         } else {
             "cat long.log; gatejob | sh -c 'exec ssh match </dev/tty' &"
         };
+        let starting = session.plain_text().len();
         session.type_keys(format!("{line}\r").as_bytes());
         session.wait_for("Cisco IOS Software, C2960", 1);
-        session.wait_stopped("client.pid");
+        session.wait_stop("client.pid");
         // The stop on terminal input stopped the whole group: the leader is
         // killed, as it cannot end on its own. It is found by the client's
         // group, not by `job.pid`: the stop can come before it wrote that.
         session.end_group_leader("client.pid");
+        // zsh tells of the stop once no process of the job runs: waited for
+        // after the leader is gone, it comes also if the leader never
+        // stopped.
+        session.wait_redrawn_after(starting, STOP_NOTICE);
         session.run_seen("ONE");
         session.type_keys(b"echo STILL$((40+2))\r");
         session.wait_for("STILL42", 1);
@@ -1533,8 +1554,9 @@ fn a_quiet_client_started_in_the_background_after_the_restore_answers_in_the_lap
             "{}",
             session.name()
         );
+        let starting = session.plain_text().len();
         session.type_keys(b"ssh match &\r");
-        session.wait_stopped("client.pid");
+        session.wait_stopped("client.pid", starting);
         session.type_keys(b"fg\r");
         session.wait_foreground("client.pid");
         session.type_keys(b"show version\r");
@@ -1565,9 +1587,10 @@ fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
             } else {
                 "cat long.log; ssh match &"
             };
+            let starting = session.plain_text().len();
             session.type_keys(format!("{line}\r").as_bytes());
             session.wait_for("Cisco IOS Software, C2960", 1);
-            session.wait_stopped("client.pid");
+            session.wait_stopped("client.pid", starting);
             session.run_seen("ONE");
             session.type_keys(b"echo STILL$((40+2))\r");
             session.wait_for("STILL42", 1);
@@ -1594,9 +1617,10 @@ fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
                     "ssh match &"
                 };
                 let before = session.text().matches(told).count();
+                let resuming = session.plain_text().len();
                 session.type_keys(b"bg\r");
                 session.wait_for(told, before + 1);
-                session.wait_stopped("client.pid");
+                session.wait_stopped("client.pid", resuming);
                 session.type_keys(b"fg\r");
             } else {
                 session.type_keys(format!("{}\r", form.replace('N', &job)).as_bytes());
