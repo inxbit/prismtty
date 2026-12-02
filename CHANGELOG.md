@@ -54,12 +54,16 @@ All notable changes to PrismTTY are documented here.
 
   Known limits:
 
-  - After a job of the shell declined the check, the colors do not come back
-    when it ends while nothing more is drawn: the next key you type at that
-    prompt checks again, as does the prompt drawn again after the job's end
-    (zsh draws it by default). If they have not come back when you enter
-    another line, one more command must be seen running as a job of its own
-    and end; `kill %1` is not one.
+  - After a job declined the check, the colors do not come back by themselves
+    when it ends while nothing more is drawn. A prompt drawn again checks
+    again (zsh draws one when a job ends, by default), and so does the end of
+    a later command typed at the prompt. The next key you type at that
+    prompt checks again only when the listing of the shell's processes alone
+    found the job (one started in the background, for example), not for a
+    job a watched command ran in the foreground (one stopped with Ctrl-Z,
+    for example). If the colors have not come back when you enter another
+    line, one more command must be seen running as a job of its own and end;
+    `kill %1` is not one.
   - A line whose first key comes when other output has followed the prompt
     (a background job's output, or zsh's notice that a job ended) is not
     checked: the colors stay, also through builtins typed after it, and can
