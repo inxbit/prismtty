@@ -501,12 +501,21 @@ prismtty --reload
 The next output chunk in each running PrismTTY session reloads the active config.
 Only sessions watching the same runtime directory see the reload request.
 Set `PRISMTTY_RUNTIME_DIR` to override the runtime directory, which is useful for
-tests or isolated sessions. An existing directory keeps its mode; one that
-other users can write to is refused, which only disables live reload for that
-session. PrismTTY owns `pids.d` and `reload` inside that directory: each
-session sets `pids.d` to mode 0700 and deletes every regular file in it whose
-name is not the number of a running process. Do not point the variable at a
-directory that has a `pids.d` or a `reload` of your own.
+tests or isolated sessions. A missing override and any missing parents are
+created; the override is opened and set to mode 0700 before it is used. An
+existing override keeps its mode. A symbolic-link override, or one that group
+or others can write to, is refused, which only disables live reload for that
+session. Before use, PrismTTY opens its default runtime directory and tightens
+it to mode 0700. It checks the runtime directory once, then accesses `pids.d`
+and `reload` through that directory descriptor.
+Replacing the pathname does not redirect a running session. PrismTTY owns those
+entries: it creates `pids.d` if needed, sets it to mode 0700, and deletes every
+regular file in it whose name is not the number of a running process. Do not
+point the variable at a directory that has a `pids.d` or a `reload` of your own.
+A restrictive umask that removes owner read permission can leave a newly
+created runtime directory or `pids.d` unusable. PrismTTY refuses it instead of
+repairing it by pathname. Give the owner read and search permission, or remove
+the unusable entry before retrying.
 
 The name `prismtty-<uid>` is easy to predict. In a temporary directory that
 other users can write to, such as `/tmp` on Linux without `TMPDIR` or a shared

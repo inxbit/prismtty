@@ -2,6 +2,22 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Security
+
+- Since 1.0.0, another local process able to rename entries in the runtime
+  directory or one of its writable parents could redirect PID registration
+  and pruning to a substituted `pids.d`. Session startup or
+  `prismtty --reload` could then remove regular files there, or truncate a
+  hard-linked file named for a registering process. Since 0.2.1, replacing
+  the runtime directory could also redirect a running session to another
+  `reload` marker. PrismTTY now opens and validates the runtime and PID
+  directories once, keeps their descriptors for the session, and performs
+  PID and reload operations relative to them. It checks a file's type, owner,
+  and link count before truncating it. A directory made unreadable by a
+  restrictive umask is refused instead of repaired by pathname.
+
 ## 1.6.2 - 2026-12-02
 
 ### Fixed
