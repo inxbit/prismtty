@@ -4910,6 +4910,186 @@ mod tests {
         assert!(fresh.slow_rule_warning().is_none());
     }
 
+    /// A rule file where a line of `a` and a line of `b` each make one rule
+    /// hit its match limit, for a session to load and reload.
+    fn pathological_rules_config() -> tempfile::NamedTempFile {
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(
+            config.path(),
+            "rules:\n  - description: first pathological rule\n    regex: '^(a+)+$'\n    \
+             color: f#ff0000\n  - description: second pathological rule\n    \
+             regex: '^(b+)+$'\n    color: f#00ff00\n",
+        )
+        .expect("config writes");
+        config
+    }
+
+    fn pathological_rules_session(
+        options: &crate::cli::args::Options,
+    ) -> super::HighlightSession<'_> {
+        super::HighlightSession::new(
+            options,
+            crate::profiles::ProfileStore::builtin(),
+            false,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds")
+    }
+
+    /// 8 KiB of `letter`, then `!`: one of the pathological rules runs out
+    /// of its match limit on it.
+    fn pathological_line(letter: u8) -> crate::highlight::AnsiChunk {
+        let mut line = vec![letter; 8 * 1024];
+        line.extend_from_slice(b"!\n");
+        crate::highlight::AnsiChunk::new(line)
+    }
+
+    /// Every rule warning the session gives now, with the slow-rule
+    /// threshold at `threshold`.
+    fn rule_warnings(
+        session: &mut super::HighlightSession<'_>,
+        threshold: std::time::Duration,
+    ) -> Vec<String> {
+        std::iter::from_fn(|| session.slow_rule_warning_at(threshold)).collect()
+    }
+
+    // A rule that a match error switches off is named once, and each such
+    // rule is named. The warning about a slow rule is a message of its own:
+    // a match error does not silence it.
+    #[test]
+    fn a_match_error_does_not_silence_another_rule_or_the_slow_rule_warning() {
+        let config = pathological_rules_config();
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let mut session = pathological_rules_session(&options);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut writer = Vec::new();
+        let never = std::time::Duration::MAX;
+
+        session
+            .push(&mut writer, &trace, &pathological_line(b'a'))
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, never);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "prismtty: rule 'first pathological rule' stopped after a bounded regex match error: "
+            ),
+            "{warnings:?}"
+        );
+        // The rule is off now, and the same line again names nothing.
+        session
+            .push(&mut writer, &trace, &pathological_line(b'a'))
+            .expect("push succeeds");
+        assert_eq!(rule_warnings(&mut session, never), Vec::<String>::new());
+
+        session
+            .push(&mut writer, &trace, &pathological_line(b'b'))
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, never);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "prismtty: rule 'second pathological rule' stopped after a bounded regex match error: "
+            ),
+            "{warnings:?}"
+        );
+
+        let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("matching; a slow regex is degrading throughput"),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            rule_warnings(&mut session, std::time::Duration::ZERO),
+            Vec::<String>::new(),
+            "the slow-rule warning fires once"
+        );
+    }
+
+    // The other order: a slow-rule warning given first does not silence a
+    // match error that comes after it.
+    #[test]
+    fn the_slow_rule_warning_does_not_silence_a_match_error() {
+        let config = pathological_rules_config();
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let mut session = pathological_rules_session(&options);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut writer = Vec::new();
+
+        session
+            .push(
+                &mut writer,
+                &trace,
+                &crate::highlight::AnsiChunk::from_slice(b"status up\n"),
+            )
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("matching; a slow regex is degrading throughput"),
+            "{warnings:?}"
+        );
+
+        session
+            .push(&mut writer, &trace, &pathological_line(b'a'))
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "prismtty: rule 'first pathological rule' stopped after a bounded regex match error: "
+            ),
+            "{warnings:?}"
+        );
+    }
+
+    // One read can give both messages, the match error first. A reload
+    // starts a new generation, whose rules are tried, named and timed anew.
+    #[test]
+    fn one_read_can_give_a_match_error_and_the_slow_rule_warning() {
+        let config = pathological_rules_config();
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let mut session = pathological_rules_session(&options);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut writer = Vec::new();
+
+        for generation in ["first", "reloaded"] {
+            session
+                .push(&mut writer, &trace, &pathological_line(b'a'))
+                .expect("push succeeds");
+            let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+            assert_eq!(warnings.len(), 2, "{generation}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with(
+                    "prismtty: rule 'first pathological rule' stopped after a bounded regex match error: "
+                ),
+                "{generation}: {warnings:?}"
+            );
+            assert!(
+                warnings[1].contains("matching; a slow regex is degrading throughput"),
+                "{generation}: {warnings:?}"
+            );
+            session
+                .reload_with_store(
+                    &mut writer,
+                    &trace,
+                    crate::profiles::ProfileStore::builtin(),
+                    &[],
+                )
+                .expect("reload succeeds");
+        }
+    }
+
     #[test]
     fn dynamic_profile_observation_reuses_prepared_visible_chunk() {
         let source = include_str!("stream.rs");
