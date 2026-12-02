@@ -21,15 +21,23 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 const REPORT: &str = "prismtty: profiles selected: ";
 
-/// How long a fake waits for a line or a gate before it ends itself: past
-/// any test, so a test that stopped early leaves nothing running for long.
-/// The fakes are bash scripts for `read -t` (dash has none).
-const FAKE_LIFE: &str = "300";
+/// How long a fake lives at most, in seconds: past any test, so a test
+/// that stopped early leaves nothing running for long.
+const FAKE_LIFE: &str = "120";
+
+/// Put after a shell fake's first line: the fake ends itself after
+/// `FAKE_LIFE`. The alarm is set before the script runs, survives `exec` and
+/// keeps the pid. A plain `read` of the terminal stops a fake in the
+/// background as a client stops; bash 5's `read -t` waits in select, where
+/// SIGTTIN never stops it. Children do not inherit the mark.
+const FAKE_ALARM: &str = r#"[ -n "$FAKE_ALARMED" ] || { FAKE_ALARMED=1; export FAKE_ALARMED; exec perl -e 'alarm shift; exec @ARGV or exit 127' "$FAKE_LIFE" "$0" "$@"; }
+unset FAKE_ALARMED
+"#;
 
 /// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set, none with
 /// `FAKE_SSH_QUIET` set), then a prompt (`match` gives the laptop's own
 /// prompt). `pause` stops the client itself.
-const FAKE_SSH: &str = r#"#!/bin/bash
+const FAKE_SSH: &str = r#"#!/bin/sh
 case "$1" in
   match) if [ "$SHELL_KIND" = zsh ]; then prompt='laptop% '; else prompt='laptop$ '; fi ;;
   *) prompt='lab@sw1> ' ;;
@@ -43,13 +51,13 @@ else
   printf '%s\n' '--- JUNOS 22.4R3 Kernel 64-bit'
 fi
 printf '%s' "$prompt"
-while IFS= read -r -t "$FAKE_LIFE" line; do
+while IFS= read -r line; do
   case "$line" in
     exit)
       # With CLOSE_GATE set, the close waits until the test opens that FIFO.
       if [ -n "$CLOSE_GATE" ]; then
         exec 4<>"$CLOSE_GATE_FILE"
-        IFS= read -r -t "$FAKE_LIFE" _ <&4
+        IFS= read -r _ <&4
       fi
       # With SAME_READ_CLOSE set, the close line and the laptop's prompt in
       # one write, as one read may bring both.
@@ -65,12 +73,12 @@ done
 "#;
 
 /// Design review 88's client: a Cisco banner and the laptop's prompt.
-const CISCOHOST: &str = r#"#!/bin/bash
+const CISCOHOST: &str = r#"#!/bin/sh
 if [ "$SHELL_KIND" = zsh ]; then prompt='laptop% '; else prompt='laptop$ '; fi
 echo $$ > "$CLIENT_PID_FILE"
 printf '%s\n' 'Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE11'
 printf '%s' "$prompt"
-while IFS= read -r -t "$FAKE_LIFE" line; do
+while IFS= read -r line; do
   case "$line" in
     exit) printf 'Connection to ciscohost closed.\n'; exit 0 ;;
     *) printf '%s\n' 'Hostname: sw1'; printf '%s' "$prompt" ;;
@@ -80,11 +88,11 @@ done
 
 /// Experiment A of review 99's follow-up: a client that shows nothing it
 /// can be known by, with the laptop's prompt as its own.
-const QUIETHOST: &str = r#"#!/bin/bash
+const QUIETHOST: &str = r#"#!/bin/sh
 if [ "$SHELL_KIND" = zsh ]; then prompt='laptop% '; else prompt='laptop$ '; fi
 echo $$ > "$CLIENT_PID_FILE"
 printf '%s' "$prompt"
-while IFS= read -r -t "$FAKE_LIFE" line; do
+while IFS= read -r line; do
   case "$line" in
     exit) printf 'Connection to quiethost closed.\n'; exit 0 ;;
     *) printf '%s\n' 'Hostname: quiet1'; printf '%s' "$prompt" ;;
@@ -94,18 +102,18 @@ done
 
 /// A job that prints nothing and ends once the test opens its gate. It
 /// opens the FIFO for reading and writing, which does not wait for a
-/// writer, so its wait for the line is bounded.
-const GATEJOB: &str = r#"#!/bin/bash
+/// writer, so the session's end can open the gate too.
+const GATEJOB: &str = r#"#!/bin/sh
 echo $$ > "$JOB_PID_FILE"
 exec 3<>"$JOB_GATE_FILE"
-IFS= read -r -t "$FAKE_LIFE" _ <&3
+IFS= read -r _ <&3
 "#;
 
 /// A job that prints a line once the test opens its gate.
-const BGLINE: &str = r#"#!/bin/bash
+const BGLINE: &str = r#"#!/bin/sh
 echo $$ > "$JOB_PID_FILE"
 exec 3<>"$JOB_GATE_FILE"
-IFS= read -r -t "$FAKE_LIFE" _ <&3
+IFS= read -r _ <&3
 echo BGLINE
 "#;
 
@@ -114,16 +122,19 @@ const QUICKJOB: &str = "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\n";
 
 /// Like powerlevel10k's helpers: a process whose parent has exited, in a
 /// group of its own, holding the terminal open, never in the foreground.
-/// It writes the pid of that process, which outlives the script.
-const HELPER: &str =
-    "#!/bin/sh\n( exec 3</dev/tty; exec sleep \"$FAKE_LIFE\" ) &\necho $! > \"$HELPER_PID_FILE\"\n";
+/// It writes the pid of that process, which outlives the script and waits
+/// at `helper.gate` for the session's end, `FAKE_LIFE` at most.
+const HELPER: &str = r#"#!/bin/sh
+( exec 3</dev/tty; exec perl -e 'alarm shift; exec @ARGV or exit 127' "$FAKE_LIFE" sh -c 'exec 4<>"$HELPER_GATE_FILE"; IFS= read -r _ <&4' ) &
+echo $! > "$HELPER_PID_FILE"
+"#;
 
 /// Leaves a process whose parent has exited, as `(ssh host &)` or a client
 /// that puts itself in the background does: it prints a device line once
 /// the test opens `job.gate`.
 const ORPHANTALKER: &str = r#"#!/bin/sh
 echo $$ > "$JOB_PID_FILE"
-( exec bash -c 'echo $$ > "$ORPHAN_PID_FILE"; exec 3<>"$JOB_GATE_FILE"; IFS= read -r -t "$FAKE_LIFE" _ <&3 && printf "%s\n" "Gi0/1 is up, line protocol is up (left behind)"' ) &
+( exec perl -e 'alarm shift; exec @ARGV or exit 127' "$FAKE_LIFE" sh -c 'echo $$ > "$ORPHAN_PID_FILE"; exec 3<>"$JOB_GATE_FILE"; IFS= read -r _ <&3 && printf "%s\n" "Gi0/1 is up, line protocol is up (left behind)"' ) &
 "#;
 
 /// Design review 85's client: it leaves its job (fork and setsid, or a
@@ -167,7 +178,8 @@ if select.select([input_fd], [], [], float(os.environ['FAKE_LIFE']))[0]:
 os.close(input_fd)
 "#;
 
-/// A worker for `zpty`, as zsh-async keeps one: it says its pid and waits.
+/// A worker for `zpty`, as zsh-async keeps one: it says its pid and waits
+/// for its terminal to end, `FAKE_LIFE` at most.
 const ZPTYWORKER: &str = "#!/bin/sh\necho $$ > \"$ORPHAN_PID_FILE\"\nexec cat\n";
 
 /// A process of a pipeline (not its group's leader) that starts a session
@@ -273,20 +285,28 @@ impl Session {
         let dir = tempfile::tempdir().expect("scratch");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
-        for (name, body) in [
-            ("ssh", FAKE_SSH),
-            ("ciscohost", CISCOHOST),
-            ("quiethost", QUIETHOST),
-            ("gatejob", GATEJOB),
-            ("quickjob", QUICKJOB),
-            ("bgline", BGLINE),
-            ("detached-client", DETACHED_CLIENT),
-            ("helper", HELPER),
-            ("orphantalker", ORPHANTALKER),
-            ("setsidtalker", SETSIDTALKER),
-            ("zptyworker", ZPTYWORKER),
+        // The shell fakes that wait end themselves by `FAKE_ALARM`; the
+        // Python ones bound their waits; the rest end at once, leaving a
+        // process that bounds its own life.
+        for (name, body, alarmed) in [
+            ("ssh", FAKE_SSH, true),
+            ("ciscohost", CISCOHOST, true),
+            ("quiethost", QUIETHOST, true),
+            ("gatejob", GATEJOB, true),
+            ("quickjob", QUICKJOB, false),
+            ("bgline", BGLINE, true),
+            ("detached-client", DETACHED_CLIENT, false),
+            ("helper", HELPER, false),
+            ("orphantalker", ORPHANTALKER, false),
+            ("setsidtalker", SETSIDTALKER, false),
+            ("zptyworker", ZPTYWORKER, true),
         ] {
             let path = bin.join(name);
+            let body = if alarmed {
+                body.replacen('\n', &format!("\n{FAKE_ALARM}"), 1)
+            } else {
+                body.to_string()
+            };
             std::fs::write(&path, body).expect("fake writes");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("fake is executable");
@@ -329,6 +349,7 @@ impl Session {
         builder.env("DETACHED_PID_FILE", dir.path().join("detached.pid"));
         builder.env("DETACHED_MODE", detached_mode);
         builder.env("CLOSE_GATE_FILE", fifo(dir.path(), "close.gate"));
+        builder.env("HELPER_GATE_FILE", fifo(dir.path(), "helper.gate"));
         builder.env("JOB_GATE_FILE", fifo(dir.path(), "job.gate"));
         builder.env("JOB_PID_FILE", dir.path().join("job.pid"));
         builder.env("CLIENT_PID_FILE", dir.path().join("client.pid"));
@@ -803,21 +824,18 @@ impl Drop for Session {
                 }
             }
         }
-        // Every fake ends itself; end here, also after a failed assertion,
-        // each one still running that this test started: a client, a job,
-        // the detached client, the orphan and the helper.
-        let mut ended = Vec::new();
-        for file in [
-            "client.pid",
-            "job.pid",
-            "detached.pid",
-            "orphan.pid",
-            "helper.pid",
-        ] {
-            if let Some(pid) = self.own_pid(file) {
-                // SAFETY: kill only signals; the pid is this test's fake.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
-                ended.push(pid);
+        // Every fake ends itself within FAKE_LIFE. Sooner: each gate this
+        // test made is opened, so a fake waiting there goes on and ends, and
+        // the wrapper's end hangs up the shell's terminal, which ends the
+        // fakes that read it. Nothing is signalled by a pid it wrote: only
+        // the wrapper, through this test's own handle.
+        for gate in ["job.gate", "close.gate", "helper.gate", "detached.fifo"] {
+            if let Ok(mut opened) = std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(self.dir.path().join(gate))
+            {
+                let _ = opened.write_all(b"go\ngo\ngo\ngo\n");
             }
         }
         let _ = self.child.kill();
@@ -828,7 +846,7 @@ impl Drop for Session {
         if matches!(self.child.try_wait(), Ok(None)) {
             if let Some(pid) = self.child.process_id() {
                 // SAFETY: kill only signals; the pid is this test's wrapper,
-                // not yet reaped.
+                // its child and not yet reaped, so it cannot name another.
                 unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
             }
             let deadline = Instant::now() + Duration::from_secs(2);
@@ -836,60 +854,7 @@ impl Drop for Session {
                 thread::sleep(Duration::from_millis(20));
             }
         }
-        // The fakes are not this test's children: their parents or init
-        // reap them. Wait, bounded, until each is gone.
-        let deadline = Instant::now() + Duration::from_secs(5);
-        for pid in ended {
-            // SAFETY: signal 0 delivers nothing.
-            while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(20));
-            }
-        }
     }
-}
-
-impl Session {
-    /// The pid a fake wrote to `file`, if that process still runs and is
-    /// the one that wrote it: it is not younger than the file. `ps` shows
-    /// how long a process has run, to the second.
-    fn own_pid(&self, file: &str) -> Option<libc::pid_t> {
-        let path = self.dir.path().join(file);
-        let pid = std::fs::read_to_string(&path)
-            .ok()?
-            .trim()
-            .parse::<libc::pid_t>()
-            .ok()
-            .filter(|pid| *pid > 1)?;
-        let written = std::fs::metadata(&path).ok()?.modified().ok()?;
-        let age = written.elapsed().unwrap_or_default();
-        let shown = std::process::Command::new("ps")
-            .args(["-o", "etime=", "-p", &pid.to_string()])
-            .output()
-            .ok()?;
-        let running = elapsed_seconds(String::from_utf8_lossy(&shown.stdout).trim())?;
-        (running + 2 >= age.as_secs()).then_some(pid)
-    }
-}
-
-/// `ps`'s elapsed time, `[[dd-]hh:]mm:ss`, in seconds.
-fn elapsed_seconds(text: &str) -> Option<u64> {
-    let (days, clock) = match text.split_once('-') {
-        Some((days, clock)) => (days.parse::<u64>().ok()?, clock),
-        None => (0, text),
-    };
-    let mut seconds = 0;
-    for part in clock.split(':') {
-        seconds = seconds * 60 + part.parse::<u64>().ok()?;
-    }
-    Some(days * 86_400 + seconds)
-}
-
-#[test]
-fn ps_elapsed_times_read_as_seconds() {
-    assert_eq!(elapsed_seconds("00:05"), Some(5));
-    assert_eq!(elapsed_seconds("01:02:03"), Some(3723));
-    assert_eq!(elapsed_seconds("2-00:00:01"), Some(172_801));
-    assert_eq!(elapsed_seconds(""), None);
 }
 
 /// `cat long.log` at the shell's prompt: the log switches to Cisco.
