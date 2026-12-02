@@ -1388,10 +1388,14 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
     for (kind, shell) in shells() {
         let mut session = Session::start_traced(kind, &shell);
         let prompts = session.prompts();
+        let starting = session.plain_text().len();
         session.type_keys(b"cat long.log; orphantalker &\r");
         session.wait_pid("orphan.pid");
         session.wait_job_gone();
         session.wait_for(session.prompt(), prompts + 1);
+        // The job can end after the prompt, and zsh then tells of it and
+        // draws the prompt again.
+        session.wait_redrawn_after(starting, "done");
         session.type_keys(b"echo STILL$((40+2))\r");
         session.wait_for("STILL42", 1);
         assert_eq!(
