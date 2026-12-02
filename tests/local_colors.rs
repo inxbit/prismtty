@@ -22,6 +22,19 @@ const WAIT_LIMIT: Duration = Duration::from_secs(60);
 const REPORT: &str = "prismtty: profiles selected: ";
 /// How zsh tells that a job stopped on terminal input.
 const STOP_NOTICE: &str = "suspended (tty input)";
+/// How long, on macOS, a background client may take to stop on terminal
+/// input, from the moment its pid is known, before
+/// `Session::wait_stop_repairing` takes its stop for lost. Measured on a
+/// loaded Mac (990 stops in 45 runs of this file, three at a time, load
+/// averages 13.7 to 27.5): at most 350 ms, 153 ms at the 99th percentile,
+/// so no stop that is only slow is nudged. A nudge sent while a stop is
+/// under way could itself be the SIGCONT that loses it; the next nudge
+/// repairs that.
+#[cfg(target_os = "macos")]
+const NUDGE_AFTER: Duration = Duration::from_secs(5);
+/// The spacing of the nudges after `NUDGE_AFTER`.
+#[cfg(target_os = "macos")]
+const NUDGE_EVERY: Duration = Duration::from_secs(1);
 
 /// How long, in seconds, a fake that leaves the shell's jobs lives at most
 /// (the orphan, the helper's process, the Python clients), so a test that
@@ -33,14 +46,13 @@ const STOP_NOTICE: &str = "suspended (tty input)";
 /// The shell's own jobs set no alarm. They read with a plain `read` and are
 /// run once, as a client is: bash 5's `read -t` waits in select, where
 /// SIGTTIN never stops a background reader, and a fake that ran itself
-/// again to set an alarm was, on macOS, found asleep in its read and not
-/// stopped, after the shell had reported it stopped on terminal input, in
-/// about 2 of 100 runs of one test (1 of 600 when run once). They
-/// normally end when the session ends: a reader of the terminal by its
-/// hangup, a job at a gate when the gate is opened. That is no guarantee: a
-/// reader left in that macOS state stayed asleep after its terminal was
-/// revoked, and a gate job a failing test leaves before it opened its gate
-/// can miss the opening.
+/// again to set an alarm was, on macOS, found with its stop lost (see
+/// `Session::wait_stop_repairing`) in about 2 of 100 runs of one test (1
+/// of 600 when run once). They normally end when the session ends: a
+/// reader of the terminal by its hangup, a job at a gate when the gate is
+/// opened. That is no guarantee: a reader left with its stop lost stayed
+/// so after its terminal was revoked, and a gate job a failing test leaves
+/// before it opened its gate can miss the opening.
 const FAKE_LIFE: &str = "3600";
 
 /// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set, none with
@@ -564,30 +576,27 @@ impl Session {
         let pid = self.wait_pid(file);
         let deadline = Instant::now() + WAIT_LIMIT;
         loop {
-            let stat = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .expect("ps");
-            let stat = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+            let stat = ps_row(pid, "stat=");
             if ready(&stat) {
                 return;
             }
             if Instant::now() >= deadline {
-                // What the process is and where it stands, for the report.
-                let seen = std::process::Command::new("ps")
-                    .args(["-o", "pid=,ppid=,pgid=,tpgid=,stat=,args=", "-p"])
-                    .arg(pid.to_string())
-                    .output()
-                    .expect("ps");
-                panic!(
-                    "{}: timed out waiting for pid {pid} {what} ({stat:?}; {}): {:?}",
-                    self.name(),
-                    String::from_utf8_lossy(&seen.stdout).trim(),
-                    self.text()
-                );
+                self.stat_timed_out(pid, what, &stat, "");
             }
             thread::sleep(Duration::from_millis(20));
         }
+    }
+
+    /// Fails the test: `pid` was not seen `what` in time, last in state
+    /// `stat`; `tried` tells what was done about it, if anything.
+    fn stat_timed_out(&self, pid: libc::pid_t, what: &str, stat: &str, tried: &str) -> ! {
+        // What the process is and where it stands, for the report.
+        let seen = ps_row(pid, "pid=,ppid=,pgid=,tpgid=,stat=,args=");
+        panic!(
+            "{}: timed out waiting for pid {pid} {what} ({stat:?}; {seen}){tried}: {:?}",
+            self.name(),
+            self.text()
+        );
     }
 
     /// Stopped in the background on terminal input, and told: zsh tells of
@@ -602,9 +611,149 @@ impl Session {
     }
 
     /// Stopped (ps state T) in the background on terminal input; the shell
-    /// may not have told of it yet.
+    /// may not have told of it yet. On macOS a lost stop is repaired first
+    /// (see `wait_stop_repairing`).
     fn wait_stop(&self, file: &str) {
+        #[cfg(target_os = "macos")]
+        self.wait_stop_repairing(file);
+        #[cfg(not(target_os = "macos"))]
         self.wait_stat(file, "to stop", |stat| stat.starts_with('T'));
+    }
+
+    /// macOS can lose a background reader's stop, with or without
+    /// PrismTTY (a plain shell on a terminal of its own shows it too). In
+    /// the kernel's stop path (`psignal_internal`, and the same shape where
+    /// a held stop signal is taken on the way back to user mode) the
+    /// process is marked stopped (`p_stat = SSTOP`) and the signal lock is
+    /// released (`proc_signalend`) before `stop()` suspends its task
+    /// (`task_suspend_internal`). A SIGCONT handled in that gap finds no
+    /// suspension to undo (`task_resume_internal`) and marks the process
+    /// running; the suspension that follows stays. The process then counts
+    /// as running (ps state S) while its task stays suspended. The shell may
+    /// never be told of the stop, or may have been told of an earlier one
+    /// and believe it still stopped, and nothing in the kernel repairs it:
+    /// `orphanpg` skips it, as it is not marked stopped, and the terminal's
+    /// hangup does not wake it. One more SIGCONT does: the reader reads
+    /// again, gets SIGTTIN and stops as it should.
+    ///
+    /// So a client that is not stopped `NUDGE_AFTER` after its pid is known
+    /// is sent SIGCONT, about once a second, while it is still a background
+    /// job of this test's shell and not stopped; each nudge writes one line
+    /// to stderr, which the test harness does not capture. A SIGCONT does
+    /// nothing to a process that runs or sleeps, so a client that never
+    /// reaches its read still fails here after `WAIT_LIMIT`, with what was
+    /// tried.
+    ///
+    /// Established for the kernel from its public source (the newest public
+    /// XNU tag, older than the kernel measured) and by forcing it: SIGCONT
+    /// bursts timed into a reader's SIGTTIN stops left it in exactly that
+    /// state, and one more SIGCONT freed it. The sender on a developer Mac
+    /// can be a security tool that continues processes moments after they
+    /// stop: on the Mac measured one did, for processes that stopped
+    /// themselves with kill(2). Not shown: who sends the SIGCONT when a
+    /// plain reader is stopped by the kernel's own SIGTTIN, as here. Not run
+    /// on Linux, which keeps the plain wait.
+    #[cfg(target_os = "macos")]
+    fn wait_stop_repairing(&self, file: &str) {
+        let pid = self.wait_pid(file);
+        let start = Instant::now();
+        let mut next = start + NUDGE_AFTER;
+        let mut sent = 0;
+        let mut states: Vec<String> = Vec::new();
+        let mut refused = String::new();
+        loop {
+            let stat = ps_row(pid, "stat=");
+            if stat.starts_with('T') {
+                return;
+            }
+            if start.elapsed() >= WAIT_LIMIT {
+                let tried = if sent == 0 {
+                    format!("; not nudged: {refused}")
+                } else {
+                    format!(
+                        "; sent SIGCONT {sent} times from {NUDGE_AFTER:?} on, in states {}{}",
+                        states.join(", "),
+                        if refused.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; then not nudged: {refused}")
+                        }
+                    )
+                };
+                self.stat_timed_out(pid, "to stop", &stat, &tried);
+            }
+            if Instant::now() >= next {
+                next = Instant::now() + NUDGE_EVERY;
+                match self.nudge(pid, start.elapsed()) {
+                    Ok(seen) => {
+                        sent += 1;
+                        if !states.contains(&seen) {
+                            states.push(seen);
+                        }
+                    }
+                    Err(why) => refused = why,
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Sends `pid` one SIGCONT if it is a background job of this test's
+    /// shell and not stopped, and writes that to stderr: Ok with the state
+    /// it was in, or Err with why it was not sent.
+    #[cfg(target_os = "macos")]
+    fn nudge(&self, pid: libc::pid_t, waited: Duration) -> Result<String, String> {
+        let numbers = |row: &str| -> Vec<libc::pid_t> {
+            row.split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect()
+        };
+        let wrapper = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .ok_or("the wrapper's pid is unknown")?;
+        let [shell] = numbers(&ps_row(pid, "ppid="))[..] else {
+            return Err(format!("pid {pid} is gone"));
+        };
+        let [shell_parent, shell_group] = numbers(&ps_row(shell, "ppid=,pgid="))[..] else {
+            return Err(format!("its parent {shell} is gone"));
+        };
+        if shell_parent != wrapper {
+            return Err(format!(
+                "its parent {shell} is not the shell (parent {shell_parent}, wrapper {wrapper})"
+            ));
+        }
+        // Its state again, and where it stands, right before the signal.
+        let row = ps_row(pid, "stat=,ppid=,pgid=,tpgid=");
+        let stat = row.split_whitespace().next().unwrap_or("").to_string();
+        let [parent, group, terminal] = numbers(&row)[..] else {
+            return Err(format!("pid {pid} is gone"));
+        };
+        if parent != shell || group <= 1 || group == shell_group || group == terminal {
+            return Err(format!(
+                "pid {pid} is not a background job of the shell {shell} \
+                 (parent {parent}, group {group}, the shell's {shell_group}, \
+                 the terminal's {terminal})"
+            ));
+        }
+        if stat.starts_with('T') || stat.starts_with('Z') {
+            return Err(format!("pid {pid} is in state {stat:?}"));
+        }
+        // SAFETY: kill only signals. `pid` is, just now, a child of the
+        // shell, whose parent is this test's wrapper (its own child, not
+        // reaped, so that pid names it), in a background group of its own:
+        // a job this test started. SIGCONT changes nothing for a process
+        // that is not stopped.
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}: {}: pid {pid} not stopped after {waited:.1?} (state {stat:?}); \
+             sent it SIGCONT (see Session::wait_stop_repairing)",
+            thread::current().name().unwrap_or("local_colors"),
+            self.name()
+        );
+        Ok(format!("{stat:?}"))
     }
 
     /// In the foreground of the shell's terminal and running: keys typed
@@ -762,6 +911,16 @@ impl Session {
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// What `ps` shows for `pid` in the columns `fields`, trimmed: empty once
+/// the process is gone.
+fn ps_row(pid: libc::pid_t, fields: &str) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", fields, "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 /// Makes the FIFO `name` in `dir` for a fake to wait at.
