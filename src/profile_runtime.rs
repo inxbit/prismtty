@@ -2567,14 +2567,22 @@ fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
         .collect()
 }
 
+/// The host an ssh close line names. Through a shared connection (OpenSSH's
+/// ControlMaster) the client says `Shared connection to X closed.` instead.
 fn ssh_close_target(line: &str) -> Option<&str> {
-    let remainder = line.strip_prefix("connection to ")?;
-    for suffix in [
-        " closed by remote host.",
-        " closed by remote host",
-        " closed.",
-        " closed",
-    ] {
+    let (remainder, suffixes): (&str, &[&str]) = match line.strip_prefix("shared connection to ") {
+        Some(remainder) => (remainder, &[" closed.", " closed"]),
+        None => (
+            line.strip_prefix("connection to ")?,
+            &[
+                " closed by remote host.",
+                " closed by remote host",
+                " closed.",
+                " closed",
+            ],
+        ),
+    };
+    for suffix in suffixes {
         if let Some(target) = remainder.strip_suffix(suffix) {
             return (!target.is_empty()).then_some(target);
         }
