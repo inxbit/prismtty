@@ -1,4 +1,4 @@
-use std::fs::{File, OpenOptions};
+use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -174,13 +174,29 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
     };
     // O_NONBLOCK keeps a FIFO with no reader from blocking the open forever:
     // it fails with ENXIO instead, and one with a reader is rejected below.
-    let file = match OpenOptions::new()
-        .create(true)
-        .append(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-    {
+    let options = || {
+        let mut options = OpenOptions::new();
+        options
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+        options
+    };
+    // The umask takes bits off the mode a new file is created with, so a file
+    // created here is set to 0600 on its descriptor. A path that already
+    // exists, a symbolic link included, fails the exclusive create. It is
+    // opened as it is, never changed, and the checks below decide on it.
+    let opened = match options().create_new(true).open(path) {
+        Ok(file) => {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+            Ok(file)
+        }
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
+            options().create(true).open(path)
+        }
+        Err(error) => Err(error),
+    };
+    let file = match opened {
         Ok(file) => file,
         Err(error) if error.raw_os_error() == Some(libc::ENXIO) => {
             return Err(not_regular_file());
