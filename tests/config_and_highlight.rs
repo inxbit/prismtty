@@ -3367,6 +3367,19 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
         ("(*LIMIT_HEAP=4097)x", "LIMIT_HEAP", "4096"),
         ("(*LIMIT_MATCH=10x)x", "LIMIT_MATCH", "100000"),
         ("(*LIMIT_MATCH=)x", "LIMIT_MATCH", "100000"),
+        ("(*LIMIT_MATCH=100001)x", "LIMIT_MATCH", "100000"),
+        (
+            "(*LIMIT_MATCH=99999999999999999999999999999999)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        // A lower setting first does not open the way for a higher one.
+        (
+            "(*LIMIT_MATCH=10)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        ("(*LIMIT_DEPTH=10)(*LIMIT_HEAP=4097)x", "LIMIT_HEAP", "4096"),
     ];
 
     for (regex, directive, ceiling) in cases {
@@ -3382,6 +3395,44 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
         assert!(message.contains(directive), "{regex}: {message}");
         assert!(message.contains(ceiling), "{regex}: {message}");
         assert!(!message.contains("failed to compile"), "{regex}: {message}");
+    }
+}
+
+// A later PCRE2 may add a limit under a new name. One this code cannot check
+// is refused, not passed through.
+#[test]
+fn a_leading_limit_setting_prismtty_does_not_know_is_refused() {
+    let config = PrismConfig::from_chromaterm_yaml(
+        "rules:\n  - description: guarded rule\n    regex: '(*LIMIT_FUTURE=5)x'\n    color: bold\n",
+    )
+    .expect("yaml parses");
+    let message = Highlighter::from_config(config)
+        .expect_err("the unknown limit setting is refused")
+        .to_string();
+
+    assert!(message.contains("guarded rule"), "{message}");
+    assert!(message.contains("LIMIT_FUTURE"), "{message}");
+    assert!(!message.contains("failed to compile"), "{message}");
+}
+
+#[test]
+fn leading_limit_settings_at_or_below_prismtty_s_limits_load() {
+    for regex in [
+        "(*LIMIT_MATCH=100000)x",
+        "(*LIMIT_MATCH=000100000)x",
+        "(*LIMIT_MATCH=0)x",
+        "(*LIMIT_DEPTH=1000)x",
+        "(*LIMIT_RECURSION=1000)x",
+        "(*LIMIT_HEAP=4096)x",
+        "(*LIMIT_DEPTH=10)(*LIMIT_HEAP=64)(*NO_JIT)x",
+    ] {
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: lowered rule\n    regex: '{regex}'\n    color: bold\n"
+        ))
+        .expect("yaml parses");
+
+        Highlighter::from_config(config)
+            .unwrap_or_else(|error| panic!("{regex} should load: {error}"));
     }
 }
 
@@ -3441,6 +3492,11 @@ fn valid_leading_pcre2_items_still_compile() {
         "(*NUL)",
         "(*BSR_ANYCRLF)",
         "(*BSR_UNICODE)",
+        "(*NOTEMPTY)",
+        "(*NOTEMPTY_ATSTART)",
+        "(*NO_AUTO_POSSESS)",
+        "(*NO_DOTSTAR_ANCHOR)",
+        "(*NO_START_OPT)",
     ] {
         let config = PrismConfig::from_chromaterm_yaml(&format!(
             "rules:\n  - description: valid leading item\n    regex: '{item}x'\n    color: bold\n"

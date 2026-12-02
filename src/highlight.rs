@@ -2797,6 +2797,14 @@ fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<(), HighlightError> 
             "LIMIT_MATCH" => Some(PCRE2_MATCH_LIMIT),
             "LIMIT_DEPTH" | "LIMIT_RECURSION" => Some(PCRE2_DEPTH_LIMIT),
             "LIMIT_HEAP" => Some(PCRE2_HEAP_LIMIT_KIB),
+            // A later PCRE2 may add a limit under a new name. One this code
+            // cannot check is refused, not passed through.
+            _ if name.starts_with("LIMIT_") => {
+                return Err(configuration_validation_error(format!(
+                    "rule '{}': the pattern's {name} setting is not a limit PrismTTY can check",
+                    rule.description,
+                )));
+            }
             _ => None,
         };
         if let Some(ceiling) = ceiling {
