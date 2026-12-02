@@ -238,6 +238,33 @@ exact parent prompt and then exactly the bytes you type. Only colors change,
 except that with `--show-profile` and an unread stderr, the confirming read, and
 terminal output with it, waits until stderr drains.
 
+After a command you run at the local shell switches the colors, such as `cat` of
+a saved device log, the laptop's colors may come back after the shell's next
+prompt, if these checks pass: that command's own job has ended and the shell has
+no other job left. PrismTTY checks once the prompt has been quiet for 250 ms, or
+at your next key, and the check can decline; anything it cannot find out counts
+as no, and the changelog lists each check. A prompt's helper whose parent has
+ended and that is not in the shell's own process group, such as powerlevel10k's
+gitstatusd, does not hold the colors back. The colors stay as before while the
+shell has any job in the background or stopped, for commands that run no job of
+their own (builtins, job control off), after a line that starts with `exec`, and
+for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`, `minicom`
+or `picocom`. When a job has made a check decline and then ends, the colors do
+not come back while nothing more is drawn: the next check comes with the same
+prompt drawn again, with the end of a later command, or with your next key if it
+was the listing of the shell's processes that did not prove the shell alone. A
+line you start typing after other output has followed the prompt is not checked;
+the colors can come back when the next command that runs a program, typed at a
+drawn prompt, ends, if the checks pass. A program started at the moment the
+colors come back (its line entered while the check runs, or pasted with its
+Enter) can start in the laptop's colors, as one started just after, and is
+colored once it identifies itself. PrismTTY cannot tell which program wrote a
+line: a program that is no longer the shell's job (it left the shell's session,
+or the process that started it has ended) and keeps writing to the terminal is
+drawn in the laptop's colors once the prompt is back, even while it is still
+connected; `ssh -f` and `screen -dm` leave the job on purpose. Only colors
+change, with the same `--show-profile` exception.
+
 Interactive mode is designed to preserve shell line editing and typed command
 echo, including zsh prompts that use decorative Unicode prompt markers such as
 `╰─○`, `❯`, or `➜`. Output that stops on a byte that could begin a UTF-8

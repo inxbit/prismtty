@@ -1079,6 +1079,15 @@ impl ProfileStore {
             .cloned()
     }
 
+    /// A profile that is not a local baseline accepts `text` as its prompt.
+    pub(crate) fn matches_device_prompt(&self, text: &str) -> bool {
+        self.profiles.iter().any(|(name, profile)| {
+            name != "generic"
+                && !profile.runtime.local_baseline
+                && profile.matches_runtime_prompt(text)
+        })
+    }
+
     pub(crate) fn matches_runtime_prompt(&self, profile_name: &str, text: &str) -> bool {
         self.profiles
             .get(profile_name)

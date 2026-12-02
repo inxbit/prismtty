@@ -350,6 +350,8 @@ fn run_stdin(options: Options) -> Result<ExitCode, CliError> {
             // of it sees everything not yet read.
             idle_fd: interactive.then(|| stdin.as_raw_fd()),
             recent_input: None,
+            terminal: None,
+            holdback: None,
         },
         reload_watcher,
         trace,
