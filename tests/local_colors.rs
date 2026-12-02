@@ -1240,17 +1240,22 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
 fn a_background_job_that_has_ended_does_not_keep_the_colors() {
     for (kind, shell) in shells() {
         let mut session = Session::start(kind, &shell, "single");
+        let starting = session.plain_text().len();
         session.run_until("quickjob & cat long.log; echo LOGGED", "LOGGED");
         session.wait_job_gone();
+        // Under load the job can end after the prompt, and zsh then tells
+        // of it and draws the prompt again.
+        session.wait_redrawn_after(starting, "done");
         session.run_seen("ONE");
         session.type_keys(b"echo NEXT$((40+2))\r");
         session.wait_for("NEXT42", 1);
         assert_eq!(
             session.profile_before("NEXT42"),
             "generic",
-            "{}: {:?}",
+            "{}: {:?}; output: {:?}",
             session.name(),
-            session.reports()
+            session.reports(),
+            session.tail()
         );
     }
 }
