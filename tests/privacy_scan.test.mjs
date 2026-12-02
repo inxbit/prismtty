@@ -375,6 +375,34 @@ test('privacy scan reports a host next to a Unicode line separator', () => {
   assert.doesNotMatch(result.stderr, /Traceback/);
 });
 
+// Host names ignore case, and devices print a domain as it was typed: a
+// Kerberos realm or a directory domain is often in capitals.
+for (const [label, path, contents, where] of [
+  ['a host in lower case', 'fixtures/cisco/brief.txt', `krb realm ${['acme', 'local'].join('.')}\n`, 'brief.txt:1:'],
+  ['a host in capitals', 'fixtures/cisco/brief.txt', `krb realm ${['ACME', 'LOCAL'].join('.')}\n`, 'brief.txt:1:'],
+  ['a host in mixed case', 'fixtures/cisco/brief.txt', `ssh admin@${['core1', 'CORP'].join('.')}\n`, 'brief.txt:1:'],
+  [
+    'a path in capitals',
+    'fixtures/cisco/brief.txt',
+    `saved to ${['', 'USERS', 'example', 'DOCUMENTS', 'x.log'].join('/')}\n`,
+    'brief.txt:1:',
+  ],
+  [
+    'a host in capitals in a PNG text chunk',
+    'shot.png',
+    png(pngCompressedText(`ssh ${labHost.toUpperCase()}`)),
+    'shot.png:embedded:',
+  ],
+]) {
+  test(`privacy scan finds ${label}`, () => {
+    const result = scanFiles({ [path]: contents });
+
+    assert.notEqual(result.status, 0, `${label} passed the scan`);
+    assert.match(result.stdout, markerFound);
+    assert.ok(result.stdout.includes(where), result.stdout);
+  });
+}
+
 test('privacy scan reads text inside PNG files that are not staged yet', () => {
   const result = scanFiles({ 'shot.png': png(pngText(`router ${privateAddress}`)) }, { tracked: false });
 
@@ -416,6 +444,14 @@ test('privacy scan does not read binary files of other kinds', () => {
     'font.woff2': Buffer.concat([latin1('wOF2'), Buffer.alloc(44), addressLikeNoise]),
     'font.ttf': Buffer.concat([Buffer.from([0, 1, 0, 0, 0, 12]), addressLikeNoise, latin1(`\0${privateAddress}\0`)]),
     'archive.bin': Buffer.concat([Buffer.from([0x50, 0x4b, 3, 4, 0]), addressLikeNoise]),
+    'font.woff': Buffer.concat([latin1('wOFF'), Buffer.alloc(44), latin1(privateAddress)]),
+    'font.otf': Buffer.concat([latin1('OTTO\0\x0c'), latin1(`\0${privateAddress}\0`)]),
+    'fonts.ttc': Buffer.concat([latin1('ttcf\0\x01\0\0'), latin1(`\0${privateAddress}\0`)]),
+    'font.dfont': Buffer.concat([latin1('true\0\x0c'), latin1(`\0${privateAddress}\0`)]),
+    'notes.gz': Buffer.concat([Buffer.from([0x1f, 0x8b, 8, 0]), latin1(privateAddress)]),
+    'notes.xz': Buffer.concat([Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0]), latin1(privateAddress)]),
+    'notes.zst': Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0]), latin1(privateAddress)]),
+    'notes.bz2': Buffer.concat([latin1('BZh9\0'), latin1(privateAddress)]),
   });
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
@@ -450,6 +486,50 @@ test(
     assert.equal(result.status, 0, result.stderr || result.stdout);
   },
 );
+
+// Git reads a file as binary when its first 8000 bytes hold a NUL byte, as a
+// telnet capture does after a bare carriage return, or when .gitattributes
+// says so, and the address checks skip it. A file git reads as binary that is
+// not an image, a video, a font or an archive fails the scan.
+for (const [label, files, options] of [
+  [
+    'a private IPv4 address behind a telnet CR NUL',
+    { 'fixtures/replay/router.txt': latin1(`Router#show ip interface brief\r\0\nGi0/1  ${privateAddress}  up\n`) },
+  ],
+  [
+    'a private IPv6 address behind a NUL byte',
+    { 'fixtures/replay/router.txt': latin1(`\0ipv6 address ${uniqueLocalAddress}/64\n`) },
+  ],
+  [
+    'a NUL byte just inside the first 8000 bytes',
+    { 'fixtures/replay/router.txt': latin1(`${'synthetic notes\n'.repeat(499)}\0router ${privateAddress}\n`) },
+  ],
+  ['text in UTF-16', { 'fixtures/replay/router.txt': Buffer.from(`router ${privateAddress}\n`, 'utf16le') }],
+  [
+    'a NUL byte in a file that is not staged yet',
+    { 'fixtures/replay/router.txt': latin1(`\r\0router ${privateAddress}\n`) },
+    { tracked: false },
+  ],
+  ...['-diff', 'binary'].map((attribute) => [
+    `text marked ${attribute} in .gitattributes`,
+    { '.gitattributes': `fixtures/replay/*.txt ${attribute}\n`, 'fixtures/replay/router.txt': `router ${privateAddress}\n` },
+  ]),
+]) {
+  test(`privacy scan refuses ${label}`, () => {
+    const result = scanFiles(files, options);
+
+    assert.notEqual(result.status, 0, `${label} passed the scan`);
+    assert.match(result.stdout, /fixtures\/replay\/router\.txt: a file git reads as binary/);
+    assert.doesNotMatch(result.stderr, /Traceback/);
+  });
+}
+
+test('privacy scan passes an empty file', () => {
+  // Git lists it with the binary files: it has no line to match.
+  const result = scanFiles({ 'fixtures/empty.txt': '' });
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
 
 // Each of these would otherwise pass with text unread, or keep the scan busy.
 const stream = deflateSync('synthetic text');
