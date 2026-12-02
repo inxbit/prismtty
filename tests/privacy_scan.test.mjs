@@ -430,8 +430,8 @@ test('privacy scan reads nothing of a PNG but its text chunks', () => {
 });
 
 test('privacy scan does not read binary files of other kinds', () => {
-  // As before this reader: images of other formats, video, fonts and
-  // archives are not read for addresses, whatever they hold.
+  // As before this reader: WebP images, MP4 video, fonts and archives are
+  // not read for addresses, whatever they hold.
   const riffChunk = (type, body) => Buffer.concat([latin1(type), uint(4, body.length, true), body]);
   const webpBody = Buffer.concat([latin1('WEBP'), riffChunk('XMP ', latin1(`<x>${privateAddress}</x> `))]);
   const mp4Box = (type, body) => Buffer.concat([uint(4, body.length + 8), latin1(type), body]);
@@ -490,7 +490,8 @@ test(
 // Git reads a file as binary when its first 8000 bytes hold a NUL byte, as a
 // telnet capture does after a bare carriage return, or when .gitattributes
 // says so, and the address checks skip it. A file git reads as binary that is
-// not an image, a video, a font or an archive fails the scan.
+// not a PNG, a WebP image, an MP4 or QuickTime file, a font or an archive
+// fails the scan.
 for (const [label, files, options] of [
   [
     'a private IPv4 address behind a telnet CR NUL',
