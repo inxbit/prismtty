@@ -296,7 +296,10 @@ being delivered as that happens can still take its previous action. A handler
 that entered earlier but records such a signal only after the final check has no
 taker; that signal does not change the session's otherwise determined result.
 After give-back completes without reinstallation, later signals take their
-previous actions.
+previous actions. On macOS, a SIGTSTP, SIGTTIN, SIGTTOU or SIGCONT delivered on
+another of PrismTTY's threads at the moment its default action is put back can
+end PrismTTY by that signal instead of stopping or continuing it; at a normal
+end PrismTTY has already tried to restore the terminal then.
 
 SIGUSR1 and SIGUSR2 sent to PrismTTY are passed to the command it started,
 alone, while it runs, unless PrismTTY inherited them ignored or blocked, and do
