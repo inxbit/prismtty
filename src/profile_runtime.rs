@@ -3184,6 +3184,17 @@ mod tests {
             "connection closed by remote host\r\n"
         ));
         assert!(super::contains_close_marker("logout\n"));
+        assert!(super::contains_close_marker(
+            "shared connection to 192.0.2.5 closed.\r\n"
+        ));
+        assert!(super::contains_close_marker(
+            "shared connection to 192.0.2.5 closed\n"
+        ));
+        // The shared form is the same marker as the plain one.
+        assert_eq!(
+            super::observed_close_markers("shared connection to 192.0.2.5 closed.\n"),
+            super::observed_close_markers("connection to 192.0.2.5 closed.\n")
+        );
 
         assert!(!super::contains_close_marker(
             "apr 01 connection to 192.0.2.5 closed and reopened\n"
@@ -3194,6 +3205,126 @@ mod tests {
         assert!(!super::contains_close_marker(
             "connection closed flag is false\n"
         ));
+        assert!(!super::contains_close_marker(
+            "apr 01 shared connection to 192.0.2.5 closed and reopened\n"
+        ));
+        assert!(!super::contains_close_marker(
+            "shared connection to 192.0.2.5 closed and reopened\n"
+        ));
+        // OpenSSH's client prints no such line for a shared connection.
+        assert!(!super::contains_close_marker(
+            "shared connection to 192.0.2.5 closed by remote host.\n"
+        ));
+    }
+
+    // Through a shared connection (OpenSSH's ControlMaster) the client prints
+    // `Shared connection to X closed.` instead. A device prints no `logout`,
+    // so that line alone ends the connection, as the plain one does.
+    #[test]
+    fn a_shared_connection_s_close_line_pops_the_device_profile() {
+        let store = ProfileStore::builtin();
+        for close in [
+            "Connection to 192.0.2.50 closed.",
+            "Shared connection to 192.0.2.50 closed.",
+        ] {
+            let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+            runtime.observe_input(b"ssh 192.0.2.50\r");
+            assert_eq!(
+                runtime.observe_output(
+                    b"Cisco IOS Software, C2960 Software (C2960-LANBASEK9-M), Version 15.0(2)SE11\r\nsw1#",
+                    &store
+                ),
+                Some(names(&["generic", "cisco"])),
+                "{close}"
+            );
+            runtime.accept_transition();
+            runtime.observe_input(b"exit\r");
+            assert_eq!(
+                runtime.observe_output(
+                    format!("exit\r\n{close}\r\nuser@laptop:~$ ").as_bytes(),
+                    &store
+                ),
+                Some(names(&["generic", "linux-unix"])),
+                "{close}"
+            );
+            assert_eq!(runtime.stack_len(), 0, "{close}");
+        }
+    }
+
+    // The shared form names its host as the plain one does and is taken
+    // under the same rules: a close naming another connection's host is not
+    // this one's, an alias closes under its HostName while no nested attempt
+    // was typed, and a failed nested attempt's close keeps the parent.
+    #[test]
+    fn a_shared_connection_s_close_line_must_name_its_connection() {
+        let store = ProfileStore::builtin();
+        for prefix in ["Connection", "Shared connection"] {
+            let close = |host: &str| format!("{prefix} to {host} closed.\n");
+            let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+            runtime.observe_input(b"ssh router-a\r");
+            assert_eq!(
+                runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store),
+                Some(names(&["generic", "juniper"])),
+                "{prefix}"
+            );
+            runtime.accept_transition();
+            runtime.observe_input(b"ssh rtr2\r");
+            assert_eq!(
+                runtime.observe_output(b"Cisco IOS Software\n", &store),
+                Some(names(&["generic", "cisco"])),
+                "{prefix}"
+            );
+            runtime.accept_transition();
+            assert_eq!(runtime.stack_len(), 2, "{prefix}");
+
+            // A close naming the parent's target is not the child's alias close.
+            assert_eq!(
+                runtime.observe_output(close("router-a").as_bytes(), &store),
+                None,
+                "{prefix}"
+            );
+            assert_eq!(runtime.stack_len(), 2, "{prefix}");
+            assert_eq!(
+                runtime.observe_output(close("192.0.2.2").as_bytes(), &store),
+                Some(names(&["generic", "juniper"])),
+                "{prefix}"
+            );
+            runtime.accept_transition();
+            assert_eq!(runtime.stack_len(), 1, "{prefix}");
+            // The parent saw a nested attempt, so only its own target closes it.
+            assert_eq!(
+                runtime.observe_output(close("192.0.2.1").as_bytes(), &store),
+                None,
+                "{prefix}"
+            );
+            assert_eq!(runtime.stack_len(), 1, "{prefix}");
+            // A nested attempt that failed closes under its own name.
+            runtime.observe_input(b"ssh missing-host\r");
+            assert_eq!(
+                runtime.observe_output(close("missing-host").as_bytes(), &store),
+                None,
+                "{prefix}"
+            );
+            assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+            assert_eq!(runtime.stack_len(), 1, "{prefix}");
+            assert_eq!(
+                runtime.observe_output(close("router-a").as_bytes(), &store),
+                Some(names(&["generic", "linux-unix"])),
+                "{prefix}"
+            );
+            assert_eq!(runtime.stack_len(), 0, "{prefix}");
+
+            // With no connection open, a close changes nothing.
+            let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+            runtime.switch_to(names(&["generic", "juniper"]), None, false);
+            assert_eq!(
+                runtime.observe_output(close("unrelated-host").as_bytes(), &store),
+                None,
+                "{prefix}"
+            );
+            assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+            assert_eq!(runtime.stack_len(), 0, "{prefix}");
+        }
     }
 
     #[test]
