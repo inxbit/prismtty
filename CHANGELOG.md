@@ -40,13 +40,14 @@ All notable changes to PrismTTY are documented here.
 
   So the colors stay as before for a command that runs no job of its own (a
   builtin, a function that runs no other program, job control off); a command
-  whose whole output and the next prompt arrive in one read; a line that starts with `exec`, and
-  everything after the shell's process runs another program or the same one
-  with other arguments; while the shell has any job in the background or
-  stopped; output of a background job; a prompt that changes between the
-  command and the next prompt (a clock, an exit status); more than 8 such
-  jobs; and, on Linux, a `/proc` entry that cannot be read or a `/proc`
-  mounted with `hidepid`. Sessions you open by typing `ssh`, `mosh`, `telnet`,
+  whose whole output and the next prompt arrive in one read; a line that
+  starts with `exec`, and everything after the shell's process runs another
+  program or the same one with other arguments; while the shell has any job
+  in the background or stopped; output of a background job; a prompt that
+  changes between the command and the next prompt (a clock, an exit status);
+  more than 8 such jobs; and, on Linux, a `/proc` entry that cannot be read
+  or a `/proc` mounted with `hidepid`. Sessions you open by typing `ssh`,
+  `mosh`, `telnet`,
   `screen`, `cu`, `minicom` or `picocom` are left to the close messages and
   the rules for leaving a device, not to this check. Other systems than macOS
   and Linux never restore.

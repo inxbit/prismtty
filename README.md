@@ -247,9 +247,9 @@ out counts as no, and the changelog lists each check. A prompt's helpers, such
 as powerlevel10k's gitstatusd, do not hold the colors back. The colors stay as
 before while the shell has any job in the background or stopped, for commands
 that run no job of their own (builtins, job control off), after a line that
-starts with `exec`,
-and for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`,
-`minicom` or `picocom`. When a job that held them back ends, the next check
+starts with `exec`, and for sessions opened by typing `ssh`, `mosh`, `telnet`,
+`screen`, `cu`, `minicom` or `picocom`. When a job that held them back ends,
+the next check
 comes with your next key or a prompt the shell draws again, not by itself. A
 line you start typing after other output has followed the prompt is not
 checked; the colors can come back when the next command that runs a program,
