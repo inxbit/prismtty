@@ -31,9 +31,10 @@ All notable changes to PrismTTY are documented here.
   - the shell has no living child process in its session and no other
     process is in its own process group: no job in the background or
     stopped, also none disowned or under `nohup`, no process of a pipeline
-    still running, no program run with job control off. A process whose
-    parent has ended (powerlevel10k's gitstatusd), a child that has ended,
-    and a child on a terminal of its own (zsh-async's worker) do not count.
+    still running, no program run with job control off. A process in
+    another process group whose parent has ended (powerlevel10k's
+    gitstatusd), a child that has ended, and a child on a terminal of its
+    own (zsh-async's worker) do not count.
 
   Anything PrismTTY cannot find out counts as no. It asks the terminal only
   while a command you typed at the local shell is watched.
@@ -55,16 +56,16 @@ All notable changes to PrismTTY are documented here.
   Known limits:
 
   - After a job declined the check, the colors do not come back by themselves
-    when it ends while nothing more is drawn. A prompt drawn again checks
-    again (zsh draws one when a job ends, by default), and so does the end of
-    a later command typed at the prompt. The next key you type at that
-    prompt checks again only if the check was declined because the listing
-    of the shell's processes did not show the shell alone (a job started in
-    the background, for example), not if it was declined because a job that
-    a watched command ran in the foreground was still alive (one stopped
-    with Ctrl-Z, for example). If the colors have not come back when you
-    enter another line, one more command must be seen running as a job of
-    its own and end; `kill %1` is not one.
+    when it ends while nothing more is drawn. The same prompt drawn again
+    checks again (zsh draws it when a job ends, by default), and so does the
+    end of a later command typed at the prompt. The next key you type at
+    that prompt checks again only if the check was declined because the
+    listing of the shell's processes did not prove the shell alone (a job
+    started in the background, for example), not if it was declined because
+    a job that a watched command ran in the foreground was still alive (one
+    stopped with Ctrl-Z, for example). If the colors have not come back when
+    you enter another line, one more command must be seen running as a job
+    of its own and end; `kill %1` is not one.
   - A line whose first key comes when other output has followed the prompt
     (a background job's output, or zsh's notice that a job ended) is not
     checked: the colors stay, also through builtins typed after it, and can

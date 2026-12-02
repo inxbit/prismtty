@@ -250,19 +250,20 @@ shell has any job in the background or stopped, for commands that run no job of
 their own (builtins, job control off), after a line that starts with `exec`, and
 for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`, `minicom`
 or `picocom`. When a job has made a check decline and then ends, the colors do
-not come back while nothing more is drawn: the next check comes with a prompt
-the shell draws again, with the end of a later command, or with your next key if
-that job never ran in the foreground. A line you start typing after other output
-has followed the prompt is not checked; the colors can come back when the next
-command that runs a program, typed at a drawn prompt, ends, if the checks pass.
-A program started at the moment the colors come back (its line entered while the
-check runs, or pasted with its Enter) can start in the laptop's colors, as one
-started just after, and is colored once it identifies itself. PrismTTY cannot
-tell which program wrote a line: a program that is no longer the shell's job (it
-left the shell's session, or the process that started it has ended) and keeps
-writing to the terminal is drawn in the laptop's colors once the prompt is back,
-even while it is still connected; `ssh -f` and `screen -dm` leave the job on
-purpose. Only colors change, with the same `--show-profile` exception.
+not come back while nothing more is drawn: the next check comes with the same
+prompt drawn again, with the end of a later command, or with your next key if it
+was the listing of the shell's processes that did not prove the shell alone. A
+line you start typing after other output has followed the prompt is not checked;
+the colors can come back when the next command that runs a program, typed at a
+drawn prompt, ends, if the checks pass. A program started at the moment the
+colors come back (its line entered while the check runs, or pasted with its
+Enter) can start in the laptop's colors, as one started just after, and is
+colored once it identifies itself. PrismTTY cannot tell which program wrote a
+line: a program that is no longer the shell's job (it left the shell's session,
+or the process that started it has ended) and keeps writing to the terminal is
+drawn in the laptop's colors once the prompt is back, even while it is still
+connected; `ssh -f` and `screen -dm` leave the job on purpose. Only colors
+change, with the same `--show-profile` exception.
 
 Interactive mode is designed to preserve shell line editing and typed command
 echo, including zsh prompts that use decorative Unicode prompt markers such as

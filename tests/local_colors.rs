@@ -1,9 +1,9 @@
 //! End to end: after a foreground local command whose output switched the
 //! colors ends, and the shell has no other job left, the laptop's colors
-//! come back; a prompt's helper whose parent has ended does not hold them
-//! back. The device clients here keep their colors while they are in use,
-//! and the known limits, a client that leaves the shell's session or whose
-//! parent has ended, are pinned as such.
+//! come back; a prompt's helper in a process group of its own whose parent
+//! has ended does not hold them back. The device clients here keep their
+//! colors while they are in use, and the known limits, a client that leaves
+//! the shell's session or whose parent has ended, are pinned as such.
 //! Real interactive zsh and bash on a terminal of their own, with fake
 //! devices on PATH. A shell that is not installed is skipped with a note.
 #![cfg(unix)]
@@ -33,9 +33,12 @@ const REPORT: &str = "prismtty: profiles selected: ";
 /// SIGTTIN never stops a background reader, and a fake that ran itself
 /// again to set an alarm was, on macOS, found asleep in its read and not
 /// stopped, after the shell had reported it stopped on terminal input, in
-/// about 2 of 100 runs of one test (1 of 600 when run once). They end when
-/// the session ends: a reader of the terminal by its hangup, a job at a
-/// gate when the gate is opened.
+/// about 2 of 100 runs of one test (1 of 600 when run once). They
+/// normally end when the session ends: a reader of the terminal by its
+/// hangup, a job at a gate when the gate is opened. That is no guarantee: a
+/// reader left in that macOS state stayed asleep after its terminal was
+/// revoked, and a gate job a failing test leaves before it opened its gate
+/// can miss the opening.
 const FAKE_LIFE: &str = "3600";
 
 /// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set, none with
@@ -830,10 +833,11 @@ impl Drop for Session {
         }
         // Each gate this test made is opened, so a fake waiting there goes
         // on and ends, and the wrapper's end hangs up the shell's terminal,
-        // which ends the shell, its jobs and the fakes that read the
-        // terminal. A fake outside the shell's jobs also ends itself within
-        // FAKE_LIFE. Nothing is signalled by a pid it wrote: only the
-        // wrapper, through this test's own handle.
+        // which normally ends the shell, its jobs and the fakes that read
+        // the terminal (see `FAKE_LIFE` for the cases it can miss). A fake
+        // outside the shell's jobs also ends itself within FAKE_LIFE.
+        // Nothing is signalled by a pid it wrote: only the wrapper, through
+        // this test's own handle.
         for gate in ["job.gate", "close.gate", "helper.gate", "detached.fifo"] {
             if let Ok(mut opened) = std::fs::OpenOptions::new()
                 .write(true)
