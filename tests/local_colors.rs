@@ -21,18 +21,22 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 const REPORT: &str = "prismtty: profiles selected: ";
 
-/// How long a fake lives at most, in seconds: past any test, so a test
-/// that stopped early leaves nothing running for long.
-const FAKE_LIFE: &str = "120";
-
-/// Put after a shell fake's first line: the fake ends itself after
-/// `FAKE_LIFE`. The alarm is set before the script runs, survives `exec` and
-/// keeps the pid. A plain `read` of the terminal stops a fake in the
-/// background as a client stops; bash 5's `read -t` waits in select, where
-/// SIGTTIN never stops it. Children do not inherit the mark.
-const FAKE_ALARM: &str = r#"[ -n "$FAKE_ALARMED" ] || { FAKE_ALARMED=1; export FAKE_ALARMED; exec perl -e 'alarm shift; exec @ARGV or exit 127' "$FAKE_LIFE" "$0" "$@"; }
-unset FAKE_ALARMED
-"#;
+/// How long, in seconds, a fake that leaves the shell's jobs lives at most
+/// (the orphan, the helper's process, the Python clients), so a test that
+/// stopped early leaves nothing running for good. It is past the sum of
+/// every wait one session can make (fewer than sixty waits of
+/// `WAIT_LIMIT`): a fake must not end while its test still waits within
+/// its limits.
+///
+/// The shell's own jobs set no alarm. They read with a plain `read` and are
+/// run once, as a client is: bash 5's `read -t` waits in select, where
+/// SIGTTIN never stops a background reader, and a fake that ran itself
+/// again to set an alarm was, on macOS, found asleep in its read and not
+/// stopped, after the shell had reported it stopped on terminal input, in
+/// about 2 of 100 runs of one test (1 of 600 when run once). They end when
+/// the session ends: a reader of the terminal by its hangup, a job at a
+/// gate when the gate is opened.
+const FAKE_LIFE: &str = "3600";
 
 /// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set, none with
 /// `FAKE_SSH_QUIET` set), then a prompt (`match` gives the laptop's own
@@ -179,7 +183,7 @@ os.close(input_fd)
 "#;
 
 /// A worker for `zpty`, as zsh-async keeps one: it says its pid and waits
-/// for its terminal to end, `FAKE_LIFE` at most.
+/// for its terminal to end.
 const ZPTYWORKER: &str = "#!/bin/sh\necho $$ > \"$ORPHAN_PID_FILE\"\nexec cat\n";
 
 /// A process of a pipeline (not its group's leader) that starts a session
@@ -285,28 +289,20 @@ impl Session {
         let dir = tempfile::tempdir().expect("scratch");
         let bin = dir.path().join("bin");
         std::fs::create_dir(&bin).expect("bin");
-        // The shell fakes that wait end themselves by `FAKE_ALARM`; the
-        // Python ones bound their waits; the rest end at once, leaving a
-        // process that bounds its own life.
-        for (name, body, alarmed) in [
-            ("ssh", FAKE_SSH, true),
-            ("ciscohost", CISCOHOST, true),
-            ("quiethost", QUIETHOST, true),
-            ("gatejob", GATEJOB, true),
-            ("quickjob", QUICKJOB, false),
-            ("bgline", BGLINE, true),
-            ("detached-client", DETACHED_CLIENT, false),
-            ("helper", HELPER, false),
-            ("orphantalker", ORPHANTALKER, false),
-            ("setsidtalker", SETSIDTALKER, false),
-            ("zptyworker", ZPTYWORKER, true),
+        for (name, body) in [
+            ("ssh", FAKE_SSH),
+            ("ciscohost", CISCOHOST),
+            ("quiethost", QUIETHOST),
+            ("gatejob", GATEJOB),
+            ("quickjob", QUICKJOB),
+            ("bgline", BGLINE),
+            ("detached-client", DETACHED_CLIENT),
+            ("helper", HELPER),
+            ("orphantalker", ORPHANTALKER),
+            ("setsidtalker", SETSIDTALKER),
+            ("zptyworker", ZPTYWORKER),
         ] {
             let path = bin.join(name);
-            let body = if alarmed {
-                body.replacen('\n', &format!("\n{FAKE_ALARM}"), 1)
-            } else {
-                body.to_string()
-            };
             std::fs::write(&path, body).expect("fake writes");
             std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
                 .expect("fake is executable");
@@ -571,12 +567,20 @@ impl Session {
             if ready(&stat) {
                 return;
             }
-            assert!(
-                Instant::now() < deadline,
-                "{}: timed out waiting for pid {pid} {what} ({stat:?}): {:?}",
-                self.name(),
-                self.text()
-            );
+            if Instant::now() >= deadline {
+                // What the process is and where it stands, for the report.
+                let seen = std::process::Command::new("ps")
+                    .args(["-o", "pid=,ppid=,pgid=,tpgid=,stat=,args=", "-p"])
+                    .arg(pid.to_string())
+                    .output()
+                    .expect("ps");
+                panic!(
+                    "{}: timed out waiting for pid {pid} {what} ({stat:?}; {}): {:?}",
+                    self.name(),
+                    String::from_utf8_lossy(&seen.stdout).trim(),
+                    self.text()
+                );
+            }
             thread::sleep(Duration::from_millis(20));
         }
     }
@@ -824,11 +828,12 @@ impl Drop for Session {
                 }
             }
         }
-        // Every fake ends itself within FAKE_LIFE. Sooner: each gate this
-        // test made is opened, so a fake waiting there goes on and ends, and
-        // the wrapper's end hangs up the shell's terminal, which ends the
-        // fakes that read it. Nothing is signalled by a pid it wrote: only
-        // the wrapper, through this test's own handle.
+        // Each gate this test made is opened, so a fake waiting there goes
+        // on and ends, and the wrapper's end hangs up the shell's terminal,
+        // which ends the shell, its jobs and the fakes that read the
+        // terminal. A fake outside the shell's jobs also ends itself within
+        // FAKE_LIFE. Nothing is signalled by a pid it wrote: only the
+        // wrapper, through this test's own handle.
         for gate in ["job.gate", "close.gate", "helper.gate", "detached.fifo"] {
             if let Ok(mut opened) = std::fs::OpenOptions::new()
                 .write(true)
@@ -1373,17 +1378,17 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
     }
 }
 
-/// Design review 95: a job of the shell still runs when the prompt has
-/// been quiet for the holdback, so that check declines; it ends before the
-/// next line is typed, and the first key of that line checks again. The
-/// test asserts only that this key restores, which holds whether or not
-/// the quiet check ran while the job lived: nothing the binary records
-/// shows it, so the sleep below only makes that path likely and gates no
-/// assertion. That the colors do not come back by themselves before the
-/// key is pinned by the stream test
+/// Design review 95: a background job of the shell that ends while the
+/// prompt waits does not keep the colors: they are back before the next
+/// line's output. Nothing the binary records shows which check brought
+/// them back, so the test claims no more. The sleep below makes it likely
+/// that the quiet check ran, and declined, while the job lived, which
+/// leaves the restore to the first key; no assertion depends on it. That
+/// order, and that the colors do not come back by themselves before the
+/// key, is pinned by the stream test
 /// `a_job_at_an_idle_prompt_is_listed_once_and_the_next_key_checks_again`.
 #[test]
-fn a_job_that_ends_after_the_quiet_check_lets_the_first_key_restore() {
+fn the_colors_are_back_at_the_next_line_after_a_background_job_ended() {
     for (kind, shell) in shells() {
         let mut session = Session::start(kind, &shell, "single");
         if kind == Kind::Zsh {
