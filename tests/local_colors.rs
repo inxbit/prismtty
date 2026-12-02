@@ -1375,9 +1375,11 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
 
 /// Design review 95: a job of the shell still runs when the prompt has
 /// been quiet for the holdback, so that check declines; it ends before the
-/// next line is typed, and the first key of that line checks again.
-/// Review 99: the colors do not come back by themselves once the job has
-/// ended without a word; the read loop does not check again every holdback.
+/// next line is typed, and the first key of that line checks again. That
+/// the colors do not come back by themselves before that key needs the
+/// check to have run while the job lived, which nothing shows here; the
+/// stream test `a_job_at_an_idle_prompt_is_listed_once_and_the_next_key_checks_again`
+/// pins it with scripted holdbacks.
 #[test]
 fn a_job_that_ends_after_the_quiet_check_lets_the_first_key_restore() {
     for (kind, shell) in shells() {
@@ -1396,17 +1398,6 @@ fn a_job_that_ends_after_the_quiet_check_lets_the_first_key_restore() {
         thread::sleep(Duration::from_millis(1500));
         session.open_gate("job.gate");
         session.wait_job_gone();
-        // Several holdbacks with nothing typed and nothing drawn: no check,
-        // so no restore. A slow runner can only make this wait shorter in
-        // effect, never fail it.
-        thread::sleep(Duration::from_millis(1000));
-        assert_eq!(
-            session.reports().last().map(String::as_str),
-            Some("generic, cisco"),
-            "{}: restored with no key; output: {:?}",
-            session.name(),
-            session.tail()
-        );
         session.type_keys(b"echo NEXT$((40+2))\r");
         session.wait_for("NEXT42", 1);
         assert_eq!(
