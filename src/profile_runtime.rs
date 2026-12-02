@@ -404,6 +404,11 @@ pub(crate) struct ProfileRuntime {
     telnet_announcement_partial: String,
     /// Counts every frame push and pop.
     stack_generation: u64,
+    /// A `logout` ended the top connection, leaving this stack generation,
+    /// and the close line its client prints after it has not come yet: the
+    /// first close marker since, if it is not a `logout`, is that line. Any
+    /// key, and any other push or pop, ends the wait.
+    logout_close_due: Option<u64>,
     /// What the client of a pending telnet attempt announced.
     pending_telnet_escape: Option<TelnetEscape>,
     /// The time the exit rule reads; `None` is the system clock. Tests set
@@ -469,6 +474,7 @@ impl ProfileRuntime {
             telnet_exchange: None,
             telnet_announcement_partial: String::new(),
             stack_generation: 0,
+            logout_close_due: None,
             pending_telnet_escape: None,
             clock: None,
             untrusted_prompt: None,
@@ -504,6 +510,10 @@ impl ProfileRuntime {
     }
 
     pub(crate) fn observe_input(&mut self, input: &[u8]) {
+        if !input.is_empty() {
+            // In an ordinary exit the close line comes before the next key.
+            self.logout_close_due = None;
+        }
         for byte in input {
             // Leaving a connection needs work per key only while one is open
             // or being opened: one check otherwise.
@@ -1224,11 +1234,23 @@ impl ProfileRuntime {
         self.output_bytes_since_detection =
             self.output_bytes_since_detection.saturating_add(text.len());
 
-        let close_markers = observed_close_markers(recent_complete_lines(
+        let mut close_markers = observed_close_markers(recent_complete_lines(
             &self.output_window_lower,
             CLOSE_MARKER_WINDOW_LIMIT,
         ));
         if !close_markers.is_empty() {
+            // The close line of an exit whose `logout` came in an earlier
+            // read ends nothing more, whichever host it names, as in one
+            // read.
+            let close_line_due = self.logout_close_due.take() == Some(self.stack_generation);
+            if close_line_due && close_markers[0].kind != CloseMarkerKind::Logout {
+                close_markers.remove(0);
+                if close_markers.is_empty() {
+                    self.clear_output_window();
+                    self.clear_pending_prompt();
+                    return None;
+                }
+            }
             let pending_match = self.pending_remote.as_ref().and_then(|pending| {
                 close_markers
                     .iter()
@@ -1466,6 +1488,8 @@ impl ProfileRuntime {
         self.baseline_locked = rollback.baseline_locked;
         self.pending_prompt_profiles = rollback.pending_prompt_profiles;
         self.pending_prompt_hits = rollback.pending_prompt_hits;
+        // A connection a `logout` ended may be back: its close line ends it.
+        self.logout_close_due = None;
         if let Some(rejected_remote) = rejected_remote {
             // A transition banner confirms this nested connection exists even
             // though its highlighter could not be built. Keep a no-op frame
@@ -2126,12 +2150,16 @@ impl ProfileRuntime {
         let mut later = &markers[1..];
         // One exit prints `logout` and then its close line. That line ended
         // the connection just popped, whichever host it names.
-        if markers[0].kind == CloseMarkerKind::Logout
-            && later
+        if markers[0].kind == CloseMarkerKind::Logout {
+            if later
                 .first()
                 .is_some_and(|marker| marker.kind != CloseMarkerKind::Logout)
-        {
-            later = &later[1..];
+            {
+                later = &later[1..];
+            } else {
+                // A later read may bring it. Another pop here ends the wait.
+                self.logout_close_due = Some(self.stack_generation);
+            }
         }
         while let Some(marker) = self.stack.last().and_then(|frame| {
             later.iter().position(|marker| {
