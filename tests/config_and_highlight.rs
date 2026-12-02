@@ -730,7 +730,8 @@ fn generic_profile_ipv6_rule_stays_on_after_a_line_with_a_long_zone() {
             streaming.push_str(&line);
             let output = streaming.push_str("peer 2001:db8::1\n");
             assert_eq!(
-                output, "peer \x1b[38;2;0;255;255m2001:db8::1\x1b[0m\n",
+                output,
+                format!("peer \x1b[38;2;0;255;255m{}\x1b[0m\n", "2001:db8::1"),
                 "{mode}, after {groups} {separator:?} groups"
             );
         }
