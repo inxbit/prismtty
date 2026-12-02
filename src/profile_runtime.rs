@@ -4326,6 +4326,64 @@ mod tests {
         assert_eq!(runtime.stack_len(), 1);
     }
 
+    // Only the first close marker after a `logout` can be its close line. A
+    // new `logout` first is the next exit's, and the close line after it in
+    // that read is that exit's, as in one read.
+    #[test]
+    fn a_logout_before_the_close_line_starts_the_next_exit() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh router-a", "ssh router-b");
+        runtime.observe_input(b"ssh router-c\r");
+        assert_eq!(
+            runtime.observe_output(b"Cisco IOS Software\n", &store),
+            Some(names(&["generic", "cisco"]))
+        );
+        runtime.accept_transition();
+        assert_eq!(runtime.stack_len(), 3);
+
+        runtime.observe_input(b"exit\rexit\r");
+        runtime.observe_output(b"logout\r\n", &store);
+        assert_eq!(runtime.stack_len(), 2);
+        runtime.observe_output(b"logout\r\nConnection to router-b closed.\r\n", &store);
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(
+            runtime.observe_output(b"Connection to router-a closed.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    // The rest of the read that brings the close line after a `logout` is
+    // read as in one read, where that pop ends the pass: a banner after the
+    // close line switches nothing.
+    #[test]
+    fn the_rest_of_the_close_line_s_read_is_read_as_in_one_read() {
+        let store = ProfileStore::builtin();
+        for reads in [
+            vec!["logout\r\nConnection to sw1 closed.\r\nCisco IOS Software\r\n"],
+            vec![
+                "logout\r\n",
+                "Connection to sw1 closed.\r\nCisco IOS Software\r\n",
+            ],
+        ] {
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            runtime.observe_input(b"exit\r");
+            for read in &reads {
+                assert_eq!(
+                    runtime.observe_output(read.as_bytes(), &store),
+                    None,
+                    "{reads:?}"
+                );
+            }
+            assert_eq!(
+                runtime.active_profiles(),
+                names(&["generic", "juniper"]),
+                "{reads:?}"
+            );
+            assert_eq!(runtime.stack_len(), 1, "{reads:?}");
+        }
+    }
+
     #[test]
     fn one_remote_close_unwinds_all_banner_refinements_for_that_connection() {
         let store = ProfileStore::builtin();
