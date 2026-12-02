@@ -27,14 +27,22 @@ const STOP_NOTICE: &str = "suspended (tty input)";
 /// `Session::wait_stop_repairing` takes its stop for lost. Measured on a
 /// loaded Mac (990 stops in 45 runs of this file, three at a time, load
 /// averages 13.7 to 27.5): at most 350 ms, 153 ms at the 99th percentile,
-/// so no stop that is only slow is nudged. A nudge sent while a stop is
-/// under way could itself be the SIGCONT that loses it; the next nudge
-/// repairs that.
+/// so none of those stops would have been nudged. A nudge sent while a
+/// stop is under way could itself be the SIGCONT that loses it; the next
+/// nudge repairs that.
 #[cfg(target_os = "macos")]
 const NUDGE_AFTER: Duration = Duration::from_secs(5);
 /// The spacing of the nudges after `NUDGE_AFTER`.
 #[cfg(target_os = "macos")]
 const NUDGE_EVERY: Duration = Duration::from_secs(1);
+/// How long the output must rest, once a nudged client is stopped, before
+/// `Session::wait_stop_repairing` returns. Measured on a loaded Mac (300
+/// stops of zsh's clients in 30 runs of this file, three at a time, load
+/// averages 51 to 113): zsh's notice and prompt were drawn, and the output
+/// changed for the last time, at most 74 ms after the stop was seen (33 ms
+/// at the 99th percentile).
+#[cfg(target_os = "macos")]
+const QUIET_AFTER_REPAIR: Duration = Duration::from_secs(1);
 
 /// How long, in seconds, a fake that leaves the shell's jobs lives at most
 /// (the orphan, the helper's process, the Python clients), so a test that
@@ -644,6 +652,15 @@ impl Session {
     /// reaches its read still fails here after `WAIT_LIMIT`, with what was
     /// tried.
     ///
+    /// After a repair the shell may tell of the stop again, or may not.
+    /// zsh does not when it still believes the job stopped from a notice
+    /// already printed (`update_job` returns early for a job marked
+    /// stopped); it does, and draws its prompt again, when it saw the job
+    /// continue in between (a SIGCONT that left the process marked
+    /// continued, or a nudge that met a stop just completed). So once a
+    /// nudged client is stopped, this waits for the output to rest for
+    /// `QUIET_AFTER_REPAIR`: keys typed next do not meet that redraw.
+    ///
     /// Established for the kernel from its public source (the newest public
     /// XNU tag, older than the kernel measured) and by forcing it: SIGCONT
     /// bursts timed into a reader's SIGTTIN stops left it in exactly that
@@ -664,6 +681,9 @@ impl Session {
         loop {
             let stat = ps_row(pid, "stat=");
             if stat.starts_with('T') {
+                if sent > 0 {
+                    self.wait_quiet(QUIET_AFTER_REPAIR);
+                }
                 return;
             }
             if start.elapsed() >= WAIT_LIMIT {
@@ -695,6 +715,28 @@ impl Session {
                 }
             }
             thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until the output has not changed for `rest`.
+    #[cfg(target_os = "macos")]
+    fn wait_quiet(&self, rest: Duration) {
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let mut seen = self.output.lock().expect("output").len();
+        let mut since = Instant::now();
+        while since.elapsed() < rest {
+            assert!(
+                Instant::now() < deadline,
+                "{}: the output did not rest for {rest:?}: {:?}",
+                self.name(),
+                self.tail()
+            );
+            thread::sleep(Duration::from_millis(20));
+            let now = self.output.lock().expect("output").len();
+            if now != seen {
+                seen = now;
+                since = Instant::now();
+            }
         }
     }
 
