@@ -6340,7 +6340,7 @@ mod tests {
     // change errno under the code it interrupted.
     #[test]
     fn the_resize_handler_leaves_errno_as_it_found_it() {
-        let printed = run_probe("resize_handler_errno_probe", "unwritable pipe");
+        let printed = run_probe("resize_handler_errno_probe", "read-only descriptor");
         assert!(
             printed.contains(&format!("errno before={0} after={0}", libc::EDOM)),
             "{printed}"
@@ -6909,8 +6909,18 @@ mod tests {
                 "SIGWINCH {state}: the probe was killed by SIGWINCH: {printed}"
             );
             assert!(
-                !timed_out && status.success() && printed.contains("watchers stopped="),
+                !timed_out && status.success(),
                 "SIGWINCH {state}: the probe did not finish: {status:?} {printed}"
+            );
+            // A probe that stopped no watcher tried nothing.
+            let stopped = printed
+                .split("watchers stopped=")
+                .nth(1)
+                .and_then(|rest| rest.split_whitespace().next())
+                .and_then(|count| count.parse::<u64>().ok());
+            assert!(
+                stopped.is_some_and(|count| count > 0),
+                "SIGWINCH {state}: no watcher was stopped: {printed}"
             );
         }
     }

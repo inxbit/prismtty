@@ -9,13 +9,14 @@ All notable changes to PrismTTY are documented here.
 - On macOS, a window resize delivered on another of PrismTTY's threads at the
   moment a session ended could end PrismTTY by SIGWINCH, or crash it when
   SIGWINCH was inherited ignored, with the terminal left in raw mode. In the
-  shipped program it needs two resizes within microseconds of each other, so
-  it is rare. PrismTTY now leaves its own handler on SIGWINCH there, which
-  does nothing after the session. Versions 1.0.0 to 1.6.1 have the bug.
+  shipped program it needs resizes that overlap, so it is rare. PrismTTY now
+  leaves its own handler on SIGWINCH there, which does nothing after the
+  session. Versions 1.0.0 to 1.6.1 have the bug.
   Known limit: at the end of a session on macOS, a SIGTSTP, SIGTTIN, SIGTTOU
   or SIGCONT delivered on another thread at the moment its default action is
   put back can end PrismTTY by that signal instead of stopping or continuing
-  it; the terminal is already restored then.
+  it; at a normal end PrismTTY has already tried to restore the terminal
+  then.
 - PrismTTY's SIGWINCH handler now leaves errno as it found it; a failed write
   to its pipe could change errno under the code the resize interrupted.
 
