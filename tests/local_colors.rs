@@ -114,8 +114,9 @@ const QUICKJOB: &str = "#!/bin/sh\necho $$ > \"$JOB_PID_FILE\"\n";
 
 /// Like powerlevel10k's helpers: a process whose parent has exited, in a
 /// group of its own, holding the terminal open, never in the foreground.
+/// It writes the pid of that process, which outlives the script.
 const HELPER: &str =
-    "#!/bin/sh\necho $$ > \"$HELPER_PID_FILE\"\n( exec 3</dev/tty; exec sleep \"$FAKE_LIFE\" ) &\n";
+    "#!/bin/sh\n( exec 3</dev/tty; exec sleep \"$FAKE_LIFE\" ) &\necho $! > \"$HELPER_PID_FILE\"\n";
 
 /// Leaves a process whose parent has exited, as `(ssh host &)` or a client
 /// that puts itself in the background does: it prints a device line once
@@ -804,18 +805,18 @@ impl Drop for Session {
         }
         // Every fake ends itself; end here, also after a failed assertion,
         // each one still running that this test started: a client, a job,
-        // the detached client, the orphan and the helper's group.
+        // the detached client, the orphan and the helper.
         let mut ended = Vec::new();
-        for (file, target) in [
-            ("client.pid", 1),
-            ("job.pid", 1),
-            ("detached.pid", 1),
-            ("orphan.pid", 1),
-            ("helper.pid", -1),
+        for file in [
+            "client.pid",
+            "job.pid",
+            "detached.pid",
+            "orphan.pid",
+            "helper.pid",
         ] {
             if let Some(pid) = self.own_pid(file) {
                 // SAFETY: kill only signals; the pid is this test's fake.
-                unsafe { libc::kill(target * pid, libc::SIGKILL) };
+                unsafe { libc::kill(pid, libc::SIGKILL) };
                 ended.push(pid);
             }
         }
