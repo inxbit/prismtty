@@ -228,8 +228,9 @@ after your Enter, then `Connection closed.` or `Connection closed` as the first
 non-blank line within 256 bytes, with no time limit, and every telnet in the
 chain must have announced its escape character (`Escape character is '^]'.`). A
 telnet that drops with a bare `Connection closed.` keeps its colors. The close
-messages PrismTTY already recognized, such as `Connection to NAME closed.` or
-`Connection closed by foreign host.`, still end a connection as before. These
+messages PrismTTY already recognized, such as `Connection to NAME closed.`,
+`Shared connection to NAME closed.` or `Connection closed by foreign host.`,
+still end a connection as before. These
 lines are trusted, and the bytes after the prompt cannot show which program
 printed them: a device, or a logout script on it, that prints the bracket and
 the exact parent prompt while you are still connected, such as a saved session

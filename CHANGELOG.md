@@ -2,6 +2,20 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- After you left a device over a shared ssh connection (OpenSSH's
+  ControlMaster, such as `ControlMaster auto` in `~/.ssh/config`), the
+  device's colors stayed at the laptop's prompt and on the lines after it.
+  Through a shared connection ssh prints `Shared connection to NAME closed.`
+  instead of `Connection to NAME closed.`, and a network device prints no
+  `logout` before it, so PrismTTY saw no end of the connection. That line now
+  ends the connection under the same rules as the plain one. As with the
+  plain line, a device that prints it while you are still connected switches
+  the colors early. Versions 1.0.7 to 1.6.2 have the bug.
+
 ## 1.6.2 - 2026-12-02
 
 ### Fixed
