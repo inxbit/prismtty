@@ -4004,6 +4004,300 @@ mod tests {
         assert_eq!(runtime.stack_len(), 1);
     }
 
+    /// `outer` typed at the local shell and `inner` typed on the device it
+    /// opened, each answered by a Junos banner: two nested connections.
+    fn juniper_in_juniper(store: &ProfileStore, outer: &str, inner: &str) -> ProfileRuntime {
+        let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+        runtime.observe_input(format!("{outer}\r").as_bytes());
+        assert_eq!(
+            runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", store),
+            Some(names(&["generic", "juniper"]))
+        );
+        runtime.accept_transition();
+        runtime.observe_input(format!("{inner}\r").as_bytes());
+        assert_eq!(
+            runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", store),
+            None
+        );
+        assert_eq!(runtime.stack_len(), 2);
+        runtime
+    }
+
+    // A read can end between `logout` and the close line after it. That line
+    // is still the same exit's, also when it names the outer connection's
+    // host: two nested connections to one host have the same target.
+    #[test]
+    fn a_close_line_in_the_read_after_logout_does_not_end_the_outer_connection() {
+        let store = ProfileStore::builtin();
+        for close in [
+            "Connection to sw1 closed.",
+            "Shared connection to sw1 closed.",
+        ] {
+            for reads in [
+                vec![format!("logout\r\n{close}\r\n")],
+                vec!["logout\r\n".to_string(), format!("{close}\r\n")],
+            ] {
+                let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+                runtime.observe_input(b"exit\r");
+                for read in &reads {
+                    assert_eq!(
+                        runtime.observe_output(read.as_bytes(), &store),
+                        None,
+                        "{reads:?}"
+                    );
+                }
+                assert_eq!(runtime.stack_len(), 1, "{reads:?}");
+                // The line is not read again with the output after it.
+                assert_eq!(
+                    runtime.observe_output(b"lab@sw1> ", &store),
+                    None,
+                    "{reads:?}"
+                );
+                assert_eq!(runtime.stack_len(), 1, "{reads:?}");
+
+                // The outer connection still ends on its own close line.
+                runtime.observe_input(b"exit\r");
+                for read in &reads {
+                    runtime.observe_output(read.as_bytes(), &store);
+                }
+                assert_eq!(
+                    runtime.active_profiles(),
+                    names(&["generic", "linux-unix"]),
+                    "{reads:?}"
+                );
+                assert_eq!(runtime.stack_len(), 0, "{reads:?}");
+            }
+        }
+    }
+
+    // Telnet's close line names no host, so it can belong to any telnet
+    // connection. After a `logout` it is that exit's line in the next read
+    // too, not the outer telnet's.
+    #[test]
+    fn telnet_s_close_line_in_the_read_after_logout_does_not_end_the_outer_telnet() {
+        let store = ProfileStore::builtin();
+        let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+        runtime.observe_input(b"telnet router-a\r");
+        assert_eq!(
+            runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store),
+            Some(names(&["generic", "juniper"]))
+        );
+        runtime.accept_transition();
+        runtime.observe_input(b"telnet core-sw\r");
+        assert_eq!(
+            runtime.observe_output(b"Cisco IOS Software\n", &store),
+            Some(names(&["generic", "cisco"]))
+        );
+        runtime.accept_transition();
+        assert_eq!(runtime.stack_len(), 2);
+
+        runtime.observe_input(b"exit\r");
+        assert_eq!(
+            runtime.observe_output(b"logout\r\n", &store),
+            Some(names(&["generic", "juniper"]))
+        );
+        runtime.accept_transition();
+        assert_eq!(
+            runtime.observe_output(b"Connection closed by foreign host.\r\n", &store),
+            None
+        );
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+        assert_eq!(runtime.stack_len(), 1);
+
+        runtime.observe_input(b"exit\r");
+        assert_eq!(
+            runtime.observe_output(b"logout\r\nConnection closed by foreign host.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    // Leaving two nested connections at once prints each one's `logout` and
+    // close line. Where the reads end between those lines changes nothing.
+    #[test]
+    fn leaving_two_nested_connections_at_once_ends_both_in_any_line_grouping() {
+        let store = ProfileStore::builtin();
+        let lines = [
+            "logout\r\n",
+            "Connection to core-sw closed.\r\n",
+            "logout\r\n",
+            "Connection to router-a closed.\r\n",
+        ];
+        // Bit `index` of `boundaries` ends a read after line `index`.
+        for boundaries in 0..8u8 {
+            let mut runtime = juniper_in_juniper(&store, "ssh router-a", "ssh core-sw");
+            let mut read = String::new();
+            for (index, line) in lines.iter().enumerate() {
+                read.push_str(line);
+                if index == lines.len() - 1 || boundaries & (1 << index) != 0 {
+                    runtime.observe_output(read.as_bytes(), &store);
+                    read.clear();
+                }
+            }
+            assert_eq!(runtime.stack_len(), 0, "{boundaries:03b}");
+            assert_eq!(
+                runtime.active_profiles(),
+                names(&["generic", "linux-unix"]),
+                "{boundaries:03b}"
+            );
+        }
+    }
+
+    // When the close line after a `logout` does not come, the next key ends
+    // the wait for it: a close line after that key is read as usual.
+    #[test]
+    fn after_a_key_the_close_line_ends_the_connection_it_names() {
+        let store = ProfileStore::builtin();
+        for first in [
+            &["logout\r\n"][..],
+            &["logout\r\nConnection to sw1 clo", "sed.\r\n"][..],
+        ] {
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            runtime.observe_input(b"exit\r");
+            for read in first {
+                runtime.observe_output(read.as_bytes(), &store);
+            }
+            assert_eq!(runtime.stack_len(), 1, "{first:?}");
+
+            runtime.observe_input(b"exit\r");
+            assert_eq!(
+                runtime.observe_output(b"Connection to sw1 closed.\r\n", &store),
+                Some(names(&["generic", "linux-unix"])),
+                "{first:?}"
+            );
+            assert_eq!(runtime.stack_len(), 0, "{first:?}");
+        }
+    }
+
+    // `ssh sw2` typed ahead with `exit`, before the first connection's
+    // `logout`, or typed between that `logout` and its close line. The next
+    // connection's own close line still ends it.
+    #[test]
+    fn a_connection_typed_ahead_of_the_last_close_line_ends_on_its_own() {
+        let store = ProfileStore::builtin();
+        for ahead in [true, false] {
+            let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+            runtime.observe_input(b"ssh sw1\r");
+            assert_eq!(
+                runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store),
+                Some(names(&["generic", "juniper"])),
+                "{ahead}"
+            );
+            runtime.accept_transition();
+            if ahead {
+                runtime.observe_input(b"exit\rssh sw2\r");
+            } else {
+                runtime.observe_input(b"exit\r");
+            }
+            runtime.observe_output(b"exit\r\nlogout\r\n", &store);
+            if !ahead {
+                runtime.observe_input(b"ssh sw2\r");
+            }
+            runtime.observe_output(b"Connection to sw1 closed.\r\n", &store);
+            assert_eq!(runtime.stack_len(), 0, "{ahead}");
+            assert_eq!(
+                runtime.active_profiles(),
+                names(&["generic", "linux-unix"]),
+                "{ahead}"
+            );
+
+            assert_eq!(
+                runtime.observe_output(b"ssh sw2\r\nCisco IOS Software\r\nsw2#", &store),
+                Some(names(&["generic", "cisco"])),
+                "{ahead}"
+            );
+            runtime.accept_transition();
+            assert_eq!(runtime.stack_len(), 1, "{ahead}");
+            assert_eq!(
+                runtime.observe_output(b"Connection to sw2 closed.\r\n", &store),
+                Some(names(&["generic", "linux-unix"])),
+                "{ahead}"
+            );
+            assert_eq!(runtime.stack_len(), 0, "{ahead}");
+        }
+    }
+
+    // A connection that opens after a `logout`, with no key typed since,
+    // ends on its own close line: the wait for the old one is over.
+    #[test]
+    fn a_connection_opened_after_logout_ends_on_its_own_close_line() {
+        let store = ProfileStore::builtin();
+        let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+        runtime.observe_input(b"ssh sw1\r");
+        assert_eq!(
+            runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store),
+            Some(names(&["generic", "juniper"]))
+        );
+        runtime.accept_transition();
+        runtime.observe_input(b"exit\r");
+        assert_eq!(
+            runtime.observe_output(b"logout\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        runtime.accept_transition();
+
+        assert_eq!(
+            runtime.observe_output(b"Cisco IOS Software\r\nsw2#", &store),
+            Some(names(&["generic", "cisco"]))
+        );
+        runtime.accept_transition();
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(
+            runtime.observe_output(b"Connection closed.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    // A rejected switch puts back the connection a `logout` ended; its close
+    // line then ends it again.
+    #[test]
+    fn a_close_line_after_a_rejected_logout_return_ends_the_connection_put_back() {
+        let store = ProfileStore::builtin();
+        let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+        runtime.observe_input(b"ssh router-a\r");
+        assert_eq!(
+            runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store),
+            Some(names(&["generic", "juniper"]))
+        );
+        runtime.accept_transition();
+        runtime.observe_input(b"ssh core-sw\r");
+        assert_eq!(
+            runtime.observe_output(b"Cisco IOS Software\n", &store),
+            Some(names(&["generic", "cisco"]))
+        );
+        runtime.accept_transition();
+
+        runtime.observe_input(b"exit\r");
+        assert_eq!(
+            runtime.observe_output(b"logout\r\n", &store),
+            Some(names(&["generic", "juniper"]))
+        );
+        runtime.reject_transition();
+        assert_eq!(runtime.stack_len(), 2);
+        assert_eq!(
+            runtime.observe_output(b"Connection to core-sw closed.\r\n", &store),
+            Some(names(&["generic", "juniper"]))
+        );
+        assert_eq!(runtime.stack_len(), 1);
+    }
+
+    // A reload keeps the stack as it is, and with it the wait for the close
+    // line of the exit whose `logout` came before it.
+    #[test]
+    fn a_reload_between_logout_and_its_close_line_keeps_them_one_exit() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_input(b"exit\r");
+        runtime.observe_output(b"logout\r\n", &store);
+        runtime.accept_reload_generation();
+        assert_eq!(
+            runtime.observe_output(b"Connection to sw1 closed.\r\n", &store),
+            None
+        );
+        assert_eq!(runtime.stack_len(), 1);
+    }
+
     #[test]
     fn one_remote_close_unwinds_all_banner_refinements_for_that_connection() {
         let store = ProfileStore::builtin();
