@@ -53,7 +53,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   PrismTTY reads output in 8 KiB chunks, but chunking alone is not a per-match
   execution budget. Every compiled rule also receives an application-owned
   PCRE2 match limit of 100,000 and depth limit of 1,000. Limit and other runtime
-  match errors are counted in rule telemetry and surfaced once per session.
+  match errors are counted in rule telemetry and surfaced once per rule per
+  session.
   These limits are defense in depth, not proof that every accepted pattern is
   cheap: expensive patterns (for example unanchored lookaheads such as
   `(?=.*foo)`) can still consume substantial CPU on long lines. PrismTTY also

@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 #[cfg(any(target_os = "linux", test))]
@@ -590,7 +590,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     }
     prepare_layout_state(&mut session, &chunk_filter, &first_chunk);
     session.push(writer, &trace, &first_chunk)?;
-    if let Some(warning) = session.slow_rule_warning() {
+    while let Some(warning) = session.slow_rule_warning() {
         super::diagnostic(format_args!("{warning}"));
     }
     if let Some(reason) = should_flush_input_echo(
@@ -725,7 +725,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         }
         prepare_layout_state(&mut session, &chunk_filter, &chunk);
         session.push(writer, &trace, &chunk)?;
-        if let Some(warning) = session.slow_rule_warning() {
+        while let Some(warning) = session.slow_rule_warning() {
             super::diagnostic(format_args!("{warning}"));
         }
         if let Some(reason) = should_flush_input_echo(
@@ -886,6 +886,9 @@ struct HighlightSession<'a> {
     rule_identities: RuleIdentityRegistry,
     rejected_profile_sets: VecDeque<Vec<String>>,
     slow_rule_warned: bool,
+    /// The places (`StreamingHighlighter::rule_errors`) of the rules whose
+    /// match error has been reported.
+    reported_rule_errors: HashSet<usize>,
     #[cfg(any(target_os = "linux", test))]
     child_exit_seen: Option<Arc<AtomicBool>>,
 }
@@ -941,6 +944,7 @@ impl<'a> HighlightSession<'a> {
             rule_identities,
             rejected_profile_sets: VecDeque::new(),
             slow_rule_warned: false,
+            reported_rule_errors: HashSet::new(),
             #[cfg(any(target_os = "linux", test))]
             child_exit_seen: None,
         })
@@ -1056,6 +1060,7 @@ impl<'a> HighlightSession<'a> {
         self.rejected_profile_sets.clear();
         self.streaming.replace_highlighter_generation(highlighter);
         self.slow_rule_warned = false;
+        self.reported_rule_errors.clear();
         Ok(())
     }
 
@@ -1090,25 +1095,32 @@ impl<'a> HighlightSession<'a> {
         Ok(())
     }
 
-    /// One-time warning naming the slowest rule once its cumulative matching
-    /// time crosses [`SLOW_RULE_WARN_THRESHOLD`]. A pathological (usually
-    /// imported) regex degrades throughput so badly it reads as a hang; naming
-    /// the rule points the user at `--benchmark` instead of stalling silently.
+    /// The next rule warning not given yet. Each rule that a match error
+    /// switched off is named once, and then comes the one-time warning naming
+    /// the slowest rule once its cumulative matching time crosses
+    /// [`SLOW_RULE_WARN_THRESHOLD`]. A pathological (usually imported) regex
+    /// degrades throughput so badly it reads as a hang; naming the rule points
+    /// the user at `--benchmark` instead of stalling silently. One read can
+    /// call for several warnings, so call this until it returns `None`.
     fn slow_rule_warning(&mut self) -> Option<String> {
         self.slow_rule_warning_at(SLOW_RULE_WARN_THRESHOLD)
     }
 
     fn slow_rule_warning_at(&mut self, threshold: Duration) -> Option<String> {
-        if self.slow_rule_warned {
-            return None;
-        }
-        if let Some(rule) = self.streaming.first_rule_error() {
-            self.slow_rule_warned = true;
+        let unreported = self
+            .streaming
+            .rule_errors()
+            .find(|(index, _rule)| !self.reported_rule_errors.contains(index));
+        if let Some((index, rule)) = unreported {
+            self.reported_rule_errors.insert(index);
             let description = escape_untrusted(rule.description);
             let error = escape_untrusted(rule.last.unwrap_or("PCRE2 match error"));
             return Some(format!(
                 "prismtty: rule '{description}' stopped after a bounded regex match error: {error} (inspect with --benchmark)"
             ));
+        }
+        if self.slow_rule_warned {
+            return None;
         }
         let rule = self.streaming.slowest_rule()?;
         if rule.duration < threshold {
@@ -2402,6 +2414,7 @@ mod tests {
 
         write_config("f#0000ff");
         session.slow_rule_warned = true;
+        session.reported_rule_errors.insert(0);
         session
             .reload_with_store(
                 &mut rendered,
@@ -2411,7 +2424,7 @@ mod tests {
             )
             .expect("valid reload succeeds");
         assert!(
-            !session.slow_rule_warned,
+            !session.slow_rule_warned && session.reported_rule_errors.is_empty(),
             "new generation may emit a fresh warning"
         );
         rendered.clear();
