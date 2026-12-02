@@ -1430,7 +1430,14 @@ fn known_limit_a_client_started_after_the_restore_is_colored_once_it_identifies_
     for (kind, shell) in shells() {
         let mut session = Session::start(kind, &shell, "single");
         session.run_until("cat long.log; echo LOGGED", "LOGGED");
-        // Restored by the quiet check, with no key typed.
+        // The log switched to Cisco; then the quiet check brought the
+        // laptop's colors back, with no key typed.
+        assert!(
+            session.reports().contains(&"generic, cisco".to_string()),
+            "{}: the log did not switch: {:?}",
+            session.name(),
+            session.reports()
+        );
         session.wait_report("generic");
         let prompts = session.prompts();
         session.type_keys(b"quiethost\r");
