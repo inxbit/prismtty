@@ -6,11 +6,19 @@ All notable changes to PrismTTY are documented here.
 
 ### Security
 
-- Since 1.2.0, a rule file could raise PrismTTY's PCRE2 match or depth limit,
-  and one match had no application-owned heap limit. Each match now has a
-  4,096 KiB heap limit. A rule file may lower these limits, but one that sets
-  `LIMIT_MATCH`, `LIMIT_DEPTH`, `LIMIT_RECURSION` or `LIMIT_HEAP` above
-  PrismTTY's own limit, or to a non-decimal value, is now refused at load.
+- Since 1.2.0, a rule file could raise PrismTTY's PCRE2 match or depth limit.
+  A rule's own `(*LIMIT_MATCH=...)` or `(*LIMIT_DEPTH=...)` at the start of
+  its pattern came after PrismTTY's, and PCRE2 used the later one. A rule that
+  sets `LIMIT_MATCH`, `LIMIT_DEPTH`, `LIMIT_RECURSION` or `LIMIT_HEAP` above
+  PrismTTY's own limit is now refused when the rule file is loaded. A lower
+  setting still works. A match that PCRE2 runs without its JIT compiler now
+  also has a heap limit of 4,096 KiB: one rule could take PrismTTY to about
+  186 MB before the depth limit stopped it, and the same rule now stops at
+  about 14 MB. The heap limit is for one match of one rule. A rule that colors
+  its whole match and runs without the JIT compiler keeps the memory of its
+  largest match until the session ends, so a rule file made of many such rules
+  can still hold a lot of memory: about 2 GB was measured with 470 rules at
+  the size limits of a rule file, before and after this change.
 
 ## 1.6.2 - 2026-12-02
 
