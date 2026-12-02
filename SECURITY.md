@@ -51,9 +51,12 @@ examples that preserve only the token shape needed to reproduce the issue.
   PrismTTY.
 - User-supplied rule regexes run against every byte of terminal output.
   PrismTTY reads output in 8 KiB chunks, but chunking alone is not a per-match
-  execution budget. Every compiled rule also receives an application-owned
-  PCRE2 match limit of 100,000 and depth limit of 1,000. Limit and other runtime
-  match errors are counted in rule telemetry and surfaced once per session.
+  execution budget. Every compiled rule also receives application-owned PCRE2
+  limits: 100,000 for matching, 1,000 for depth and 4,096 KiB for heap use. A
+  rule may lower these limits. PrismTTY refuses it at load if a leading match,
+  depth, recursion or heap limit is not decimal or is above PrismTTY's own
+  ceiling. Limit and other runtime match errors are counted in rule telemetry
+  and surfaced once per session.
   These limits are defense in depth, not proof that every accepted pattern is
   cheap: expensive patterns (for example unanchored lookaheads such as
   `(?=.*foo)`) can still consume substantial CPU on long lines. PrismTTY also

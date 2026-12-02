@@ -2,6 +2,16 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Security
+
+- Since 1.2.0, a rule file could raise PrismTTY's PCRE2 match or depth limit,
+  and one match had no application-owned heap limit. Each match now has a
+  4,096 KiB heap limit. A rule file may lower these limits, but one that sets
+  `LIMIT_MATCH`, `LIMIT_DEPTH`, `LIMIT_RECURSION` or `LIMIT_HEAP` above
+  PrismTTY's own limit, or to a non-decimal value, is now refused at load.
+
 ## 1.6.2 - 2026-12-02
 
 ### Fixed
