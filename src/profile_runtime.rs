@@ -2568,9 +2568,12 @@ fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
 }
 
 /// The host an ssh close line names. Through a shared connection (OpenSSH's
-/// ControlMaster) the client says `Shared connection to X closed.` instead.
+/// ControlMaster) the client says `Shared connection to X closed.` instead;
+/// the host of that form has no blank in it, where the plain form has always
+/// taken any text.
 fn ssh_close_target(line: &str) -> Option<&str> {
-    let (remainder, suffixes): (&str, &[&str]) = match line.strip_prefix("shared connection to ") {
+    let shared = line.strip_prefix("shared connection to ");
+    let (remainder, suffixes): (&str, &[&str]) = match shared {
         Some(remainder) => (remainder, &[" closed.", " closed"]),
         None => (
             line.strip_prefix("connection to ")?,
@@ -2584,7 +2587,8 @@ fn ssh_close_target(line: &str) -> Option<&str> {
     };
     for suffix in suffixes {
         if let Some(target) = remainder.strip_suffix(suffix) {
-            return (!target.is_empty()).then_some(target);
+            let blank = shared.is_some() && target.contains(char::is_whitespace);
+            return (!target.is_empty() && !blank).then_some(target);
         }
     }
     None
@@ -3223,11 +3227,22 @@ mod tests {
         assert!(!super::contains_close_marker(
             "shared connection to 192.0.2.5 closed by remote host.\n"
         ));
+        // Text before the shared line, and text after its close that ends in
+        // a second one: a host has no blank in it.
+        assert!(!super::contains_close_marker(
+            "note: shared connection to 192.0.2.5 closed.\n"
+        ));
+        assert!(!super::contains_close_marker(
+            "shared connection to 192.0.2.5 closed. and reopened closed.\n"
+        ));
+        assert!(!super::contains_close_marker(
+            "shared connection to 192.0.2.5 closed and reopened closed\n"
+        ));
     }
 
     // Through a shared connection (OpenSSH's ControlMaster) the client prints
-    // `Shared connection to X closed.` instead. A device prints no `logout`,
-    // so that line alone ends the connection, as the plain one does.
+    // `Shared connection to X closed.` instead. For a device that prints no
+    // `logout`, that line alone ends the connection, as the plain one does.
     #[test]
     fn a_shared_connection_s_close_line_pops_the_device_profile() {
         let store = ProfileStore::builtin();
@@ -3264,7 +3279,7 @@ mod tests {
     // this one's, an alias closes under its HostName while no nested attempt
     // was typed, and a failed nested attempt's close keeps the parent.
     #[test]
-    fn a_shared_connection_s_close_line_must_name_its_connection() {
+    fn a_shared_connection_s_close_line_follows_the_plain_line_s_target_rules() {
         let store = ProfileStore::builtin();
         for prefix in ["Connection", "Shared connection"] {
             let close = |host: &str| format!("{prefix} to {host} closed.\n");

@@ -1330,8 +1330,8 @@ fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
 /// `ssh` typed at the shell opens a connection that only its close line
 /// ends: no job watch runs across it. Through a shared connection
 /// (OpenSSH's ControlMaster) that line is `Shared connection to HOST
-/// closed.`, and a device prints no `logout` before it. The plain line is
-/// the control.
+/// closed.`, and the device here prints no `logout` before it. The plain
+/// line is the control.
 #[test]
 fn a_device_left_over_a_shared_ssh_connection_gives_the_colors_back() {
     for (env, close) in [

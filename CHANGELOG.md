@@ -10,8 +10,8 @@ All notable changes to PrismTTY are documented here.
   ControlMaster, such as `ControlMaster auto` in `~/.ssh/config`), the
   device's colors stayed at the laptop's prompt and on the lines after it.
   Through a shared connection ssh prints `Shared connection to NAME closed.`
-  instead of `Connection to NAME closed.`, and a network device prints no
-  `logout` before it, so PrismTTY saw no end of the connection. That line now
+  instead of `Connection to NAME closed.`, and with a device that prints no
+  `logout` before it PrismTTY saw no end of the connection. That line now
   ends the connection under the same rules as the plain one. As with the
   plain line, a device that prints it while you are still connected switches
   the colors early, and so can a program you run inside a connection that
