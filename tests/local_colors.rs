@@ -1375,11 +1375,13 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
 
 /// Design review 95: a job of the shell still runs when the prompt has
 /// been quiet for the holdback, so that check declines; it ends before the
-/// next line is typed, and the first key of that line checks again. That
-/// the colors do not come back by themselves before that key needs the
-/// check to have run while the job lived, which nothing shows here; the
-/// stream test `a_job_at_an_idle_prompt_is_listed_once_and_the_next_key_checks_again`
-/// pins it with scripted holdbacks.
+/// next line is typed, and the first key of that line checks again. The
+/// test asserts only that this key restores, which holds whether or not
+/// the quiet check ran while the job lived: nothing the binary records
+/// shows it, so the sleep below only makes that path likely and gates no
+/// assertion. That the colors do not come back by themselves before the
+/// key is pinned by the stream test
+/// `a_job_at_an_idle_prompt_is_listed_once_and_the_next_key_checks_again`.
 #[test]
 fn a_job_that_ends_after_the_quiet_check_lets_the_first_key_restore() {
     for (kind, shell) in shells() {
@@ -1393,8 +1395,8 @@ fn a_job_that_ends_after_the_quiet_check_lets_the_first_key_restore() {
         session.type_keys(b"cat long.log; gatejob &\r");
         session.wait_pid("job.pid");
         session.wait_for(session.prompt(), prompts + 1);
-        // The quiet check runs once the prompt has waited 250 ms; nothing
-        // shows it ran, so this waits well past it.
+        // Makes it likely that the quiet check, 250 ms after the prompt,
+        // runs while the job lives; no assertion depends on it.
         thread::sleep(Duration::from_millis(1500));
         session.open_gate("job.gate");
         session.wait_job_gone();
