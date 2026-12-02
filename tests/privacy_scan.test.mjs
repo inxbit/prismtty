@@ -447,7 +447,7 @@ test('privacy scan does not read binary files of other kinds', () => {
     'font.woff': Buffer.concat([latin1('wOFF'), Buffer.alloc(44), latin1(privateAddress)]),
     'font.otf': Buffer.concat([latin1('OTTO\0\x0c'), latin1(`\0${privateAddress}\0`)]),
     'fonts.ttc': Buffer.concat([latin1('ttcf\0\x01\0\0'), latin1(`\0${privateAddress}\0`)]),
-    'font.dfont': Buffer.concat([latin1('true\0\x0c'), latin1(`\0${privateAddress}\0`)]),
+    'font-true.ttf': Buffer.concat([latin1('true\0\x0c'), latin1(`\0${privateAddress}\0`)]),
     'notes.gz': Buffer.concat([Buffer.from([0x1f, 0x8b, 8, 0]), latin1(privateAddress)]),
     'notes.xz': Buffer.concat([Buffer.from([0xfd, 0x37, 0x7a, 0x58, 0x5a, 0]), latin1(privateAddress)]),
     'notes.zst': Buffer.concat([Buffer.from([0x28, 0xb5, 0x2f, 0xfd, 0]), latin1(privateAddress)]),

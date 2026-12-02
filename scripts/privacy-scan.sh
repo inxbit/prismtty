@@ -158,8 +158,10 @@ def outside_documentation_ipv6(*texts):
 # notes in a text chunk. `git grep -I` skips binary files, so the text chunks
 # of PNG files (tEXt, zTXt, iTXt) are read here and go through the same
 # checks. Nothing else in a PNG is read, and WebP images, MP4 and QuickTime
-# files, fonts and archives, known by their first bytes, are not read at all:
-# megabytes of compressed data or font tables spell addresses by chance. Any
+# files with an ftyp box, TrueType, OpenType and WOFF fonts and archives,
+# known by their first bytes, are not read at all: megabytes of compressed
+# data or font tables spell addresses by chance. Text that begins with those
+# bytes is not read either. Any
 # other file git reads as binary fails the scan, since its addresses would go
 # unread: text with a NUL byte in its first 8000 bytes, as a telnet capture
 # has after a bare carriage return, text in UTF-16, text that .gitattributes
@@ -191,7 +193,10 @@ UNREAD_SIGNATURES = (
 
 
 def unreadable(path, problem):
-    print(f"{path}: {problem}; the privacy scan cannot check it.")
+    print(
+        f"{path}: {problem}; the privacy scan cannot check it. "
+        "Store it as text, or add its first bytes to UNREAD_SIGNATURES."
+    )
     sys.exit(1)
 
 

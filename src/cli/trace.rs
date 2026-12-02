@@ -185,15 +185,14 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
     // The umask takes bits off the mode a new file is created with, so a file
     // created here is set to 0600 on its descriptor. A path that already
     // exists, a symbolic link included, fails the exclusive create. It is
-    // opened as it is, never changed, and the checks below decide on it.
+    // opened as it is, never changed, and the checks below decide on it. That
+    // open creates nothing: a path that went away in between is an error.
     let opened = match options().create_new(true).open(path) {
         Ok(file) => {
             file.set_permissions(Permissions::from_mode(0o600))?;
             Ok(file)
         }
-        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => {
-            options().create(true).open(path)
-        }
+        Err(error) if error.raw_os_error() == Some(libc::EEXIST) => options().open(path),
         Err(error) => Err(error),
     };
     let file = match opened {

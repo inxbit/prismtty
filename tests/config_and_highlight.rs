@@ -738,6 +738,30 @@ fn generic_profile_ipv6_rule_stays_on_after_a_line_with_a_long_zone() {
     }
 }
 
+// The zone's bound is 16 parts after its first. A zone of exactly 16 is
+// colored whole. With one part more, the first 16 keep the color when the
+// parts are led by `_`, and only the address does when they are led by `.`.
+#[test]
+fn generic_profile_ipv6_zone_holds_16_parts_after_its_first() {
+    let colored = |text: &str| format!("\x1b[38;2;0;255;255m{text}\x1b[0m");
+    // Built from parts: the privacy scan refuses a scoped address literal.
+    let address = "fe80::1";
+    let whole = format!("{address}%a{}", "_b".repeat(16));
+    assert_eq!(
+        highlight_with_builtin("generic", &format!("{whole}\n")),
+        format!("{}\n", colored(&whole))
+    );
+    assert_eq!(
+        highlight_with_builtin("generic", &format!("{whole}_b\n")),
+        format!("{}_b\n", colored(&whole))
+    );
+    let dotted = format!("%a{}", ".b".repeat(17));
+    assert_eq!(
+        highlight_with_builtin("generic", &format!("{address}{dotted}\n")),
+        format!("{}{dotted}\n", colored(address))
+    );
+}
+
 // An IPv6 address may end in a dotted IPv4 address: IPv4-mapped, NAT64, or
 // written out in full. Only the IPv4 tail was colored.
 #[test]
