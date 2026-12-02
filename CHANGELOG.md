@@ -14,7 +14,12 @@ All notable changes to PrismTTY are documented here.
   `logout` before it, so PrismTTY saw no end of the connection. That line now
   ends the connection under the same rules as the plain one. As with the
   plain line, a device that prints it while you are still connected switches
-  the colors early. Versions 1.0.7 to 1.6.2 have the bug.
+  the colors early, and so can a program you run inside a connection that
+  shows ssh's own close line on a line of its own, such as a tool that runs
+  ssh for you on a jump host, when no `ssh` was typed inside that connection:
+  until now only the plain line did that. Versions 1.0.7 to 1.6.2 have the
+  bug (1.6.1 and 1.6.2 measured with a real shared connection, the earlier
+  ones read from their code).
 
 ## 1.6.2 - 2026-12-02
 
