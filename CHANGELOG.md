@@ -13,6 +13,13 @@ All notable changes to PrismTTY are documented here.
   each rule once in rule order with the same message a session uses. A match
   error still switches that rule off for the rest of the fixture, and a line
   longer than 64 KiB is still split across fixture chunks.
+- Since 1.0.6, the generic profile colored the zone of a scoped IPv6 address
+  as a syslog severity when the interface name looked like a severity tag.
+  Since 1.0.8, which colors IPv6 addresses, that split such an address into
+  two colors. Such zones now keep the address color. Real syslog tags keep
+  their severity colors at line start and after whitespace, log-prefix colons
+  and timestamps, including IOS XR four-part tags. An IPv6 zone still holds at
+  most 16 punctuation-led parts after its first.
 
 ## 1.6.4 - 2026-12-02
 
