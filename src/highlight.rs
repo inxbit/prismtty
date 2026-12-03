@@ -853,6 +853,25 @@ impl BenchmarkReport {
         report
     }
 
+    /// Each rule that hit a match error, with its place in [`Self::rules`].
+    /// Rules are only added to a report, so a place names the same rule for
+    /// as long as the report lasts.
+    fn rule_errors(&self) -> impl Iterator<Item = (usize, RuleErrorReport<'_>)> {
+        self.rules_with_errors()
+            .enumerate()
+            .filter(|(_index, (_rule, count, _last))| *count > 0)
+            .map(|(index, (rule, count, last))| {
+                (
+                    index,
+                    RuleErrorReport {
+                        description: &rule.description,
+                        count,
+                        last,
+                    },
+                )
+            })
+    }
+
     fn record(
         &mut self,
         identity: &RuleIdentity,
@@ -895,6 +914,8 @@ struct CompiledRule {
     identity: RuleIdentity,
     description: String,
     regex: Regex,
+    /// Whether PCRE2 produced JIT code for this rule.
+    uses_jit: bool,
     /// Whether what the rule matches depends on where its search starts.
     search_start_matters: bool,
     style: CompiledStyle,
@@ -1296,6 +1317,12 @@ impl StreamingHighlighter {
     /// Returns the first rule that hit a PCRE2 runtime limit or other match error.
     pub(crate) fn first_rule_error(&self) -> Option<RuleErrorReport<'_>> {
         self.benchmark.first_rule_error()
+    }
+
+    /// Returns each rule that hit a PCRE2 runtime limit or other match error,
+    /// with a place that names it until the next configuration generation.
+    pub(crate) fn rule_errors(&self) -> impl Iterator<Item = (usize, RuleErrorReport<'_>)> {
+        self.benchmark.rule_errors()
     }
 
     /// Replaces the inner highlighter while preserving streaming and interactive state.
@@ -2746,35 +2773,49 @@ fn compile_rule(
     rule: RuleSpec,
     identities: &mut RuleIdentityRegistry,
 ) -> Result<CompiledRule, HighlightError> {
-    validate_rule_resource_limits(&rule)?;
+    let disables_jit = validate_rule_resource_limits(&rule)?;
     let identity = identities.identity_for(&rule);
     let description = rule.description;
     let bounded_pattern = format!(
         "(*LIMIT_MATCH={PCRE2_MATCH_LIMIT})(*LIMIT_DEPTH={PCRE2_DEPTH_LIMIT})(*LIMIT_HEAP={PCRE2_HEAP_LIMIT_KIB}){}",
         rule.regex
     );
-    let regex = RegexBuilder::new()
-        .multi_line(true)
-        .crlf(true)
-        .jit_if_available(true)
-        .max_jit_stack_size(Some(PCRE2_JIT_STACK_LIMIT_BYTES))
-        .build(&bounded_pattern)
-        .map_err(|source| HighlightError::Regex {
-            description: escape_untrusted(&description),
-            // The offset in `source` counts the limits in front. Compile the
-            // rule as written to report where it fails in the user's text.
-            source: RegexBuilder::new()
-                .multi_line(true)
-                .crlf(true)
-                .build(&rule.regex)
-                .err()
-                .unwrap_or(source),
-        })?;
+    let compile = |jit| {
+        RegexBuilder::new()
+            .multi_line(true)
+            .crlf(true)
+            .jit(jit)
+            .max_jit_stack_size(Some(PCRE2_JIT_STACK_LIMIT_BYTES))
+            .build(&bounded_pattern)
+    };
+    let compile_error = |source| HighlightError::Regex {
+        description: escape_untrusted(&description),
+        // The offset in `source` counts the limits in front. Compile the
+        // rule as written to report where it fails in the user's text.
+        source: RegexBuilder::new()
+            .multi_line(true)
+            .crlf(true)
+            .build(&rule.regex)
+            .err()
+            .unwrap_or(source),
+    };
+    let (regex, uses_jit) = if disables_jit {
+        (compile(false).map_err(compile_error)?, false)
+    } else {
+        match compile(true) {
+            Ok(regex) => (regex, true),
+            Err(error) if matches!(error.kind(), pcre2::ErrorKind::JIT) => {
+                (compile(false).map_err(compile_error)?, false)
+            }
+            Err(error) => return Err(compile_error(error)),
+        }
+    };
     let style = resolve_capture_references(&description, rule.style, &regex)?;
     Ok(CompiledRule {
         identity,
         description,
         regex,
+        uses_jit,
         search_start_matters: SEARCH_START_ITEMS
             .iter()
             .any(|item| rule.regex.contains(item)),
@@ -2783,7 +2824,8 @@ fn compile_rule(
     })
 }
 
-fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<(), HighlightError> {
+fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<bool, HighlightError> {
+    let mut disables_jit = false;
     let mut rest = rule.regex.as_str();
     while let Some(after_open) = rest.strip_prefix("(*") {
         let Some(end) = after_open.find(')') else {
@@ -2793,6 +2835,12 @@ fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<(), HighlightError> 
         let (name, value) = item
             .split_once('=')
             .map_or((item, None), |(name, value)| (name, Some(value)));
+        if name == "NO_JIT" {
+            // PCRE2 reports successful JIT compilation for this directive but
+            // deliberately produces no JIT code. The leading-item scan keeps
+            // the rule on the interpreter path where its match data is freed.
+            disables_jit = true;
+        }
         let ceiling = match name {
             "LIMIT_MATCH" => Some(PCRE2_MATCH_LIMIT),
             "LIMIT_DEPTH" | "LIMIT_RECURSION" => Some(PCRE2_DEPTH_LIMIT),
@@ -2817,7 +2865,7 @@ fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<(), HighlightError> 
         }
         rest = &after_open[end + 1..];
     }
-    Ok(())
+    Ok(disables_jit)
 }
 
 fn decimal_digits_at_most(value: &str, ceiling: usize) -> bool {
@@ -3037,13 +3085,17 @@ fn match_rule(
     let mut match_count = 0;
     let mut match_error = None;
     let mut errors = 0;
-    let mut locations = match &rule.style {
-        CompiledStyle::Whole(_) => None,
+    let mut locations = match (&rule.style, rule.uses_jit) {
+        (CompiledStyle::Whole(_), true) => None,
         // pcre2's `captures_iter` allocates a fresh match-data block (and, with
         // a JIT stack limit set, a fresh JIT stack) for every match attempt.
-        // Every rule runs on every line, so reuse one capture block per call;
-        // whole-match rules use the regex's own pooled match data below.
-        CompiledStyle::Captures(_) => Some(rule.regex.capture_locations()),
+        // Reuse one capture block per call. Capture rules need its offsets;
+        // interpreter whole-match rules keep it local so PCRE2 frees their
+        // backtracking frames when this call returns. Proven JIT whole-match
+        // rules keep the regex's pooled fast path below.
+        (CompiledStyle::Whole(_), false) | (CompiledStyle::Captures(_), _) => {
+            Some(rule.regex.capture_locations())
+        }
     };
     let mut last_end = 0;
     let mut last_match = None;
@@ -7364,6 +7416,45 @@ rules:
             "{:?}",
             failed.last
         );
+    }
+
+    #[test]
+    fn rules_without_jit_code_use_the_interpreter_match_path() {
+        let mut yaml = String::from(
+            "rules:\n  - description: explicit interpreter rule\n    regex: '(*UTF)(*NO_JIT)x'\n    color: bold\n",
+        );
+        // The JIT refuses `\C` in UTF mode. A PCRE2 built to never accept
+        // `\C` refuses the pattern itself, so the rule is left out there.
+        let backslash_c_compiles = pcre2::bytes::RegexBuilder::new().build(r"(*UTF)\C").is_ok();
+        if backslash_c_compiles {
+            yaml.push_str(
+                "  - description: JIT-refused rule\n    regex: '(*UTF)\\C'\n    color: underline\n",
+            );
+        }
+        let config = PrismConfig::from_chromaterm_yaml(&yaml).expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+
+        assert_eq!(
+            highlighter.rules.len(),
+            1 + usize::from(backslash_c_compiles)
+        );
+        assert!(highlighter.rules.iter().all(|rule| !rule.uses_jit));
+        assert_eq!(highlighter.style_spans(b"x").len(), 1);
+    }
+
+    #[test]
+    fn ordinary_jit_rules_keep_the_pooled_match_path_when_available() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: ordinary rule\n    regex: x\n    color: bold\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rule compiles");
+        let jit_builds = pcre2::bytes::RegexBuilder::new()
+            .jit(true)
+            .build("x")
+            .is_ok();
+
+        assert_eq!(highlighter.rules[0].uses_jit, jit_builds);
     }
 
     // A rule in UTF mode cannot be searched across a byte that is not UTF-8:
