@@ -16,12 +16,15 @@ All notable changes to PrismTTY are documented here.
   close line, after a `logout`, and after a typed exit. PrismTTY now uses
   such a start of a line only to recognize a close line once the line is
   complete, under the usual host rules. Device detection reads the output
-  of later reads in the order it arrives. That includes a close line that
-  arrives whole in a later read and ends nothing because a `logout` already
-  ended its connection: a vendor's name in it counts, as in 1.6.6. As
-  before, a profile switch clears an unfinished line that follows it in the
-  same pass, and when signals of two devices arrive together, profile
-  priority and the number of prompt sightings decide which colors appear.
+  of later reads in the order it arrives. A close line that arrives alone
+  in a later read and ends nothing, because a `logout` already ended its
+  connection, is such output, and a vendor's name in it can count:
+  `Connection to Cisco IOS Software closed.` after the `logout` of one
+  Junos connection opens a Cisco connection at the local shell, as in
+  1.6.6. As before, a profile switch clears an unfinished line that follows
+  it in the same pass, and when signals of two devices arrive together,
+  profile priority and the number of prompt sightings decide which colors
+  appear.
 - When the parent's prompt confirms a typed exit, device detection for the
   connection you return to now starts with the next read. 1.6.6 and 1.6.7
   kept the confirming read as evidence, so a vendor's name in the last
