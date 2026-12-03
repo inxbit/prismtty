@@ -21,8 +21,9 @@ All notable changes to PrismTTY are documented here.
   stayed loaded, so a rule file made of many such rules held it many times
   over: about 2 GB was measured with 470 rules, inside the limits of 512 rules
   and 256 KiB of patterns. Such a rule, and one the JIT compiler refuses, now
-  frees that memory after each search, and the same file peaked at about 28
-  MB. Rules that run with the JIT compiler are searched as before.
+  frees that memory each time it has searched a piece of output, and the same
+  file peaked at about 25 MB. Rules that run with the JIT compiler are
+  searched as before.
 
 ### Fixed
 

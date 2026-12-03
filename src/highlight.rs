@@ -7395,20 +7395,24 @@ rules:
 
     #[test]
     fn rules_without_jit_code_use_the_interpreter_match_path() {
-        let config = PrismConfig::from_chromaterm_yaml(
-            r##"
-rules:
-  - description: explicit interpreter rule
-    regex: '(*UTF)(*NO_JIT)x'
-    color: bold
-  - description: JIT-refused rule
-    regex: '(*UTF)\C'
-    color: underline
-"##,
-        )
-        .expect("config parses");
+        let mut yaml = String::from(
+            "rules:\n  - description: explicit interpreter rule\n    regex: '(*UTF)(*NO_JIT)x'\n    color: bold\n",
+        );
+        // The JIT refuses `\C` in UTF mode. A PCRE2 built to never accept
+        // `\C` refuses the pattern itself, so the rule is left out there.
+        let backslash_c_compiles = pcre2::bytes::RegexBuilder::new().build(r"(*UTF)\C").is_ok();
+        if backslash_c_compiles {
+            yaml.push_str(
+                "  - description: JIT-refused rule\n    regex: '(*UTF)\\C'\n    color: underline\n",
+            );
+        }
+        let config = PrismConfig::from_chromaterm_yaml(&yaml).expect("config parses");
         let highlighter = Highlighter::from_config(config).expect("rules compile");
 
+        assert_eq!(
+            highlighter.rules.len(),
+            1 + usize::from(backslash_c_compiles)
+        );
         assert!(highlighter.rules.iter().all(|rule| !rule.uses_jit));
         assert_eq!(highlighter.style_spans(b"x").len(), 1);
     }
