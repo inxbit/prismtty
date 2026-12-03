@@ -468,21 +468,23 @@ prismtty --reload
 The next output chunk in each running PrismTTY session reloads the active config.
 Only sessions watching the same runtime directory see the reload request.
 Set `PRISMTTY_RUNTIME_DIR` to override the runtime directory, which is useful for
-tests or isolated sessions. A missing override and any missing parents are
-created; the override is opened and set to mode 0700 before it is used. An
-existing override keeps its mode. A symbolic-link override, or one that group
-or others can write to, is refused, which only disables live reload for that
-session. Before use, PrismTTY opens its default runtime directory and tightens
-it to mode 0700. It checks the runtime directory once, then accesses `pids.d`
-and `reload` through that directory descriptor.
-Replacing the pathname does not redirect a running session. PrismTTY owns those
-entries: it creates `pids.d` if needed, sets it to mode 0700, and deletes every
-regular file in it whose name is not the number of a running process. Do not
-point the variable at a directory that has a `pids.d` or a `reload` of your own.
-A restrictive umask that removes owner read permission can leave a newly
-created runtime directory or `pids.d` unusable. PrismTTY refuses it instead of
-repairing it by pathname. Give the owner read and search permission, or remove
-the unusable entry before retrying.
+tests or isolated sessions. If the directory it names does not exist, PrismTTY
+creates it, and any missing parent directories, and makes it private to you
+(mode 0700). An existing directory keeps its mode. A symbolic link, or a
+directory that your group or other users can write to, is refused, which only
+turns off live reload for that session. PrismTTY makes its own default directory
+private to you (mode 0700) before it is used.
+Each session checks the runtime directory when it starts and keeps using that
+same directory while it still exists, even if the directory is renamed or
+replaced. If it is deleted while sessions run, for example by a program that
+cleans temporary files, the sessions check and use the directory created in the
+same location, so later reload requests keep reaching them.
+PrismTTY owns `pids.d` and `reload` in that directory: it creates `pids.d` if
+needed, makes it private to you, and deletes every regular file in it whose name
+is not the number of a running process. Do not point the variable at a directory
+that has a `pids.d` or a `reload` of your own. If your permissions do not let
+PrismTTY open one of these directories, live reload turns off and the warning
+names the directory.
 
 The name `prismtty-<uid>` is easy to predict. In a temporary directory that
 other users can write to, such as `/tmp` on Linux without `TMPDIR` or a shared
