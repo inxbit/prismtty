@@ -1536,6 +1536,7 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     let child_pid_path = marker_dir.path().join("child.pid");
     let heartbeat_path = marker_dir.path().join("heartbeat");
     let resume_path = marker_dir.path().join("resumed");
+    let size_path = marker_dir.path().join("size");
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
@@ -1551,10 +1552,11 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.env("PRISMTTY_HEARTBEAT", &heartbeat_path);
     builder.env("PRISMTTY_RESUMED", &resume_path);
+    builder.env("PRISMTTY_SIZE", &size_path);
     builder.arg("sh");
     builder.arg("-c");
     builder.arg(
-        "trap 'echo resumed >> \"$PRISMTTY_RESUMED\"' CONT; echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; i=0; while true; do i=$((i+1)); echo $i > \"$PRISMTTY_HEARTBEAT\"; sleep 0.03; done",
+        "trap 'echo resumed >> \"$PRISMTTY_RESUMED\"' CONT; echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; i=0; while true; do i=$((i+1)); echo $i > \"$PRISMTTY_HEARTBEAT\"; stty size > \"$PRISMTTY_SIZE\"; sleep 0.03; done",
     );
     let child = pair
         .slave
@@ -1680,6 +1682,17 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     });
     let stopped_heartbeat = file_counter(&heartbeat_path).unwrap_or(heartbeat_before_stop);
 
+    let resized = PtySize {
+        rows: 31,
+        cols: 97,
+        ..PtySize::default()
+    };
+    if signal == libc::SIGTSTP {
+        pair.master
+            .resize(resized)
+            .expect("resize outer PTY while stopped");
+    }
+
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
     let resumed_raw = wait_for_condition(Duration::from_secs(5), || {
@@ -1705,6 +1718,14 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
         }),
         "wrapped child did not resume after job-control signal {signal}"
     );
+    if signal == libc::SIGTSTP {
+        assert!(
+            wait_for_condition(Duration::from_secs(5), || {
+                std::fs::read_to_string(&size_path).is_ok_and(|size| size.trim() == "31 97")
+            }),
+            "wrapped child did not receive the stopped resize after one observed-stop continue"
+        );
+    }
 
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
@@ -1726,6 +1747,59 @@ fn job_control_signals_restore_stop_and_resume_wrapper_and_child() {
     for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
         assert_job_control_stop_resume(signal);
     }
+}
+
+/// Smoke coverage for an ordinary foreground stop while the command is
+/// already ending. The deterministic action test and the bounded stop gate,
+/// not this timing sample, pin the macOS give-back behavior.
+#[test]
+fn foreground_stop_near_teardown_does_not_strand_the_wrapper() {
+    let pair = native_pty_system()
+        .openpty(PtySize::default())
+        .expect("openpty");
+    let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("sh");
+    builder.arg("-c");
+    builder.arg("echo READY; sleep 0.03");
+    let child = pair
+        .slave
+        .spawn_command(builder)
+        .expect("spawn interactive ptty");
+    drop(pair.slave);
+    let mut ptty = PtySession::new(child, &*pair.master);
+    let pid = ptty.pid();
+    let ready = ptty
+        .capture()
+        .wait_until(Duration::from_secs(5), |out| contains_bytes(out, b"READY"));
+    assert!(
+        contains_bytes(&ready, b"READY"),
+        "wrapper never became ready"
+    );
+
+    // SAFETY: target is the exact wrapper this test started.
+    let sent = unsafe { libc::kill(pid, libc::SIGTSTP) } == 0;
+    if sent {
+        let _ = wait_for_condition(Duration::from_millis(500), || {
+            process_is_stopped(pid) || !process_exists(pid)
+        });
+        if process_is_stopped(pid) {
+            // SAFETY: target is the exact stopped wrapper.
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+            }
+        }
+    }
+    let mut exit = ptty.wait_for_exit(Duration::from_secs(5));
+    if exit.is_none() {
+        // SAFETY: exact owned wrapper cleanup; continuing first makes a
+        // stopped process able to take the termination.
+        unsafe {
+            libc::kill(pid, libc::SIGCONT);
+            libc::kill(pid, libc::SIGTERM);
+        }
+        exit = ptty.wait_for_exit(Duration::from_secs(5));
+    }
+    assert_eq!(exit, Some(0), "foreground teardown stop smoke failed");
 }
 
 /// SIGSTOP cannot be caught, so the wrapper stops without restoring the
@@ -1751,13 +1825,17 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
     let original = tcgetattr(&tty).expect("original tty attrs");
     let marker_dir = tempfile::tempdir().expect("signal child marker directory");
     let child_pid_path = marker_dir.path().join("child.pid");
+    let continue_path = marker_dir.path().join("continued");
+    let size_path = marker_dir.path().join("size");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
+    builder.env("PRISMTTY_CONTINUED", &continue_path);
+    builder.env("PRISMTTY_SIZE", &size_path);
     builder.arg("sh");
     builder.arg("-c");
     builder.arg(
-        "trap '' INT; echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; while true; do sleep 0.05; done",
+        "trap '' INT; trap 'echo continued >> \"$PRISMTTY_CONTINUED\"' CONT; echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; while true; do stty size > \"$PRISMTTY_SIZE\"; sleep 0.05; done",
     );
     let child = pair
         .slave
@@ -1806,11 +1884,30 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
         "ptty did not stop on SIGSTOP"
     );
     tcsetattr(&tty, SetArg::TCSANOW, &original).expect("restore the shell's cooked mode");
+    pair.master
+        .resize(PtySize {
+            rows: 32,
+            cols: 98,
+            ..PtySize::default()
+        })
+        .expect("resize outer PTY while wrapper is stopped");
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
     assert!(
         wait_for_condition(Duration::from_secs(5), is_raw),
         "ptty did not reapply raw mode after SIGCONT"
+    );
+    assert!(
+        wait_for_condition(Duration::from_secs(5), || {
+            std::fs::read_to_string(&size_path).is_ok_and(|size| size.trim() == "32 98")
+        }),
+        "direct continue did not wake the resize watcher"
+    );
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(
+        resumed_lines(&continue_path),
+        0,
+        "direct continue to the wrapper was forwarded to the child"
     );
 
     let master_fd = pair.master.as_raw_fd().expect("outer PTY master fd");
@@ -2038,9 +2135,9 @@ fn wrapper_resumed_with_bg_leaves_the_shells_terminal_settings_alone() {
 /// the shell takes the terminal back. A termination queued before the wrapper
 /// is continued is then handled in the background, and must not restore the
 /// cooked mode saved at startup over the settings the shell has made since.
-/// The caller ignores SIGCONT here: the wrapper's SIGCONT handler would
-/// otherwise race the termination and, when it ran first, give raw mode up
-/// without touching the terminal.
+/// The caller's ignored SIGCONT action is preserved. Kqueue still observes
+/// the continue, but the foreground-ownership check prevents a background
+/// raw-mode reassertion from changing the shell's terminal.
 #[test]
 fn termination_in_the_background_leaves_the_shells_terminal_settings_alone() {
     use nix::sys::termios::{LocalFlags, tcgetattr};
@@ -2855,6 +2952,10 @@ fn held_back_last_word_is_drawn_once_when_the_command_exits_leaving_a_job() {
 /// still get: descriptors 3 to one below it are taken when it starts.
 const TIGHT_DESCRIPTOR_FLOOR: libc::c_int = 55;
 /// A limit on open descriptors that leaves the wrapper just what it needs.
+/// macOS needs one more for the session's close-on-exec kqueue.
+#[cfg(target_os = "macos")]
+const TIGHT_DESCRIPTOR_LIMIT: libc::rlim_t = 65;
+#[cfg(not(target_os = "macos"))]
 const TIGHT_DESCRIPTOR_LIMIT: libc::rlim_t = 64;
 /// The wrapped command for the tight-limit test: it counts the descriptors
 /// from 3 to below the floor that it inherited (the caller's descriptors

@@ -13,6 +13,47 @@ All notable changes to PrismTTY are documented here.
   each rule once in rule order with the same message a session uses. A match
   error still switches that rule off for the rest of the fixture, and a line
   longer than 64 KiB is still split across fixture chunks.
+- Since 1.3.0 on macOS, a SIGCONT delivered while PrismTTY's session handler
+  was in flight or being removed could end the wrapper by signal 19 or leave
+  it stopped while it appeared to be running. Since 1.2.0, a SIGTSTP,
+  SIGTTIN or SIGTTOU delivered near the end of a session could also take the
+  default action during handler give-back, losing the requested stop or
+  ending the wrapper. PrismTTY now leaves the inherited SIGCONT action
+  unchanged and observes delivered continues with kqueue. An inherited
+  ignored action remains ignored through the wrapped command's exec, and an
+  inherited caught handler can still run. Direct continues recheck raw mode
+  and terminal size but are not forwarded to the wrapped command; several
+  deliveries can coalesce into one recheck. Each macOS PTY session uses one
+  additional close-on-exec descriptor for the kqueue.
+
+  A watcher-source failure now prevents or cleans up a child, retries cooked
+  restoration during ordinary cleanup, joins the watcher and returns the
+  first source error. Its last resort exits 1 after eight seconds. It cannot
+  run while a process-wide SIGSTOP holds the process, and fires on resume if
+  the deadline passed. If every terminal restore fails or one never returns,
+  terminal mode remains unknown and can be raw. If the
+  deadline fires while spawn has forked but has not returned a pid, that
+  unregistered child cannot be targeted and can remain until its own terminal
+  or parent-loss behavior ends it. The ordinary four-second ending-signal
+  deadline is unchanged.
+
+  One SIGCONT sent after both PrismTTY and its command have been observed
+  stopped resumes the supervised stop. A continue delivered before or across
+  the stop can require another continue. Continue observation and raw-mode
+  restoration remain asynchronous, so input can still echo or a canonical
+  read can occur during the cooked interval. A caller's caught handler and
+  signal mask can delay delivery, and PrismTTY does not make that handler
+  safe.
+
+  For a formerly default SIGTSTP, SIGTTIN or SIGTTOU, macOS now keeps a small
+  caught stop handler after the session. It raises SIGSTOP, so it also stops
+  orphaned process groups, a waiter sees SIGSTOP rather than the original
+  signal, repeated deliveries can stop more than once, and SA_RESTART can
+  change an interrupted call's result. The caught action remains after an
+  in-process `cli::run` returns and is inherited by a later fork until exec.
+  Validation is still pending on the available macOS 15 arm64 and x86-64
+  runners. macOS versions older than 15 and every other version and
+  architecture pair not run have not been verified for this change.
 
 ## 1.6.4 - 2026-12-02
 
