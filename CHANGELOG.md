@@ -15,18 +15,22 @@ All notable changes to PrismTTY are documented here.
   vendor's name, such as `Connection to Cisco IOS Software closed.`, after a
   close line, after a `logout`, and after a typed exit. PrismTTY now uses
   such a start of a line only to recognize a close line once the line is
-  complete, under the usual host rules. Device detection reads what arrives
-  in later reads, as it arrives.
-- Two results follow from the same rule and differ from 1.6.6 as well. When
-  the parent's prompt confirms a typed exit, output after that prompt in the
-  same read is no evidence, as after a close line or a `logout`; 1.6.6 used
-  it at the next read. And a `logout` that is only the end of a longer line
-  begun in the read of an exit (`Connection to ` followed by `logout`) ends
-  nothing, as when the whole line arrives in one read.
-- Unchanged: a profile switch clears an unfinished line that follows it in
-  the same detection pass, and when signals of two devices arrive together,
-  profile priority and the number of prompt sightings decide which colors
-  appear.
+  complete, under the usual host rules. Device detection reads the output
+  of later reads in the order it arrives. As before, a profile switch clears
+  an unfinished line that follows it in the same pass, and when signals of
+  two devices arrive together, profile priority and the number of prompt
+  sightings decide which colors appear.
+- When the parent's prompt confirms a typed exit, device detection for the
+  connection you return to now starts with the next read. 1.6.6 and 1.6.7
+  kept the confirming read as evidence, so a vendor's name in the last
+  output of the ending connection (its close line, a banner) could open a
+  device connection at the local shell. The cost: a banner that the parent
+  prints in that same read is not used; it counts when it arrives again.
+  When the echo of a command typed at the parent confirms the return, output
+  after the echo counts at once, as before.
+- A `logout` that is only the end of a longer line begun in the read of an
+  exit (`Connection to ` followed by `logout`) ends nothing, as when the
+  whole line arrives in one read. 1.6.6 and 1.6.7 ended a connection there.
 
 ## 1.6.7 - 2026-12-03
 

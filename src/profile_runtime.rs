@@ -259,12 +259,12 @@ struct ExitIntent {
 /// What `confirm_exit_close` decided for one read.
 struct ExitDecision {
     transition: Option<Vec<String>>,
-    /// End of the proof within this slice of the current read.
+    /// Only a command echo identifies parent output within this read.
     boundary: ExitBoundary,
 }
 
 enum ExitBoundary {
-    ParentPrompt(usize),
+    ParentPrompt,
     CommandEcho(usize),
 }
 
@@ -1498,14 +1498,8 @@ impl ProfileRuntime {
         }
         if let Some(decision) = self.confirm_exit_close(visible_output) {
             match decision.boundary {
-                ExitBoundary::ParentPrompt(end) => {
-                    // The pop cleared preceding reads. Keep only this read
-                    // through the proof, including its terminating CR or LF.
-                    let evidence = String::from_utf8_lossy(&visible_output[..end]);
-                    self.output_window.push_str(&evidence);
-                    self.output_window_lower
-                        .push_str(&evidence.to_ascii_lowercase());
-                }
+                // A parent-prompt return starts detection on the next read.
+                ExitBoundary::ParentPrompt => {}
                 ExitBoundary::CommandEcho(end) => {
                     *exit_depth = self.stack.len();
                     let rest = &visible_output[end..];
@@ -2025,7 +2019,6 @@ impl ProfileRuntime {
             return None;
         }
         intent.parent_waiting = false;
-        let previously_seen = intent.seen.len();
         let room = (EXIT_ECHO_LIMIT + EXIT_CONFIRM_WINDOW + 1).saturating_sub(intent.seen.len());
         intent
             .seen
@@ -2088,13 +2081,10 @@ impl ProfileRuntime {
         }
         match decision {
             Some(true) => {
-                let crlf = intent.seen[intent.scanned - 1] == b'\r'
-                    && intent.seen.get(intent.scanned) == Some(&b'\n');
-                let end = (intent.scanned + usize::from(crlf)).saturating_sub(previously_seen);
                 self.exit_intent = None;
                 Some(ExitDecision {
                     transition: self.pop_exited_connection(),
-                    boundary: ExitBoundary::ParentPrompt(end),
+                    boundary: ExitBoundary::ParentPrompt,
                 })
             }
             Some(false) => {
@@ -8347,6 +8337,121 @@ mod leave_tests {
         runtime
     }
 
+    fn juniper_with_local_parent(store: &ProfileStore) -> ProfileRuntime {
+        let mut runtime = local(store);
+        step(
+            &mut runtime,
+            store,
+            "ssh sw1",
+            &["--- JUNOS 22.4R3 Kernel 64-bit\nlab@sw1> "],
+        );
+        runtime.accept_transition();
+        runtime
+    }
+
+    fn assert_local_after_parent_proof(
+        runtime: &mut ProfileRuntime,
+        store: &ProfileStore,
+        before_proof: &str,
+        after_proof: &str,
+    ) {
+        runtime.observe_input(b"exit\r");
+        let confirming = format!(
+            "{before_proof}[Connection to sw1 closed by foreign host]\r\nuser@laptop:~$ \r\n{after_proof}"
+        );
+        for read in [confirming.as_bytes(), b"test\r\n", b"user@laptop:~$ \r\n"] {
+            if runtime.observe_output(read, store).is_some() {
+                runtime.accept_transition();
+            }
+            assert_eq!(
+                (runtime.stack_len(), runtime.active_profiles()),
+                (0, names(LOCAL)),
+                "after {read:?}, child output {before_proof:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parent_proof_child_close_is_not_parent_evidence() {
+        let store = ProfileStore::builtin();
+        let initial = juniper_with_local_parent(&store);
+        // 1.6.6 and 1.6.7 stay local with the child line absent or Xisco
+        // in its target. With Cisco there both releases open a false frame.
+        for prefix in [
+            "\r\n",
+            "\r\nConnection to Xisco IOS Software closed.\r\n",
+            "\r\nConnection to Cisco IOS Software closed.\r\n",
+        ] {
+            assert_local_after_parent_proof(&mut initial.clone(), &store, prefix, "");
+        }
+    }
+
+    #[test]
+    fn parent_proof_child_banner_is_not_parent_evidence() {
+        let store = ProfileStore::builtin();
+        let initial = juniper_with_local_parent(&store);
+        // The deleted and Xisco banner controls stay local on both releases.
+        for prefix in [
+            "\r\n",
+            "\r\nXisco IOS Software\r\n",
+            "\r\nCisco IOS Software\r\n",
+        ] {
+            assert_local_after_parent_proof(&mut initial.clone(), &store, prefix, "");
+        }
+    }
+
+    #[test]
+    fn parent_proof_held_close_and_parent_banner_share_the_confirming_read() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_with_local_parent(&store);
+        step(
+            &mut runtime,
+            &store,
+            "ssh sw2",
+            &["--- JUNOS 22.4R3 Kernel 64-bit\nlab@sw2> "],
+        );
+        runtime.accept_transition();
+        runtime.observe_output(b"\r\nlogout\r\nC", &store);
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            (1, names(JUNIPER))
+        );
+        // Both release controls stay local when both vendor signals in the
+        // proof read are deleted or replaced. With the Aruba banner present
+        // they open Aruba on the next read. Its later reprint remains usable.
+        assert_local_after_parent_proof(
+            &mut runtime,
+            &store,
+            "onnection to Cisco IOS Software closed.\r\n",
+            "report ready\r\nArubaOS-CX Version 10.07\r\n",
+        );
+        runtime.observe_output(b"ArubaOS-CX Version 10.07\r\n", &store);
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            (1, names(&["generic", "arubacx"]))
+        );
+    }
+
+    #[test]
+    fn parent_proof_does_not_seed_either_window_with_the_prompt() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_with_local_parent(&store);
+        runtime.observe_input(b"exit\r");
+        runtime.observe_output(
+            b"\r\n[Connection to sw1 closed by foreign host]\r\nuser@laptop:~$ \r\n",
+            &store,
+        );
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            (0, names(LOCAL))
+        );
+        // The prompt proves the pop. The next read starts parent detection.
+        assert_eq!(
+            (&*runtime.output_window, &*runtime.output_window_lower),
+            ("", "")
+        );
+    }
+
     #[test]
     fn marker_evidence_parent_confirmation_excludes_the_held_keyword() {
         let store = ProfileStore::builtin();
@@ -8411,11 +8516,9 @@ mod leave_tests {
                 (runtime.stack_len(), runtime.active_profiles()),
                 (0, names(LOCAL))
             );
-            // The line feed alone leaves the tail-absent control local, and
-            // one read of all these bytes stays local on every version. With
-            // the line feed in its own read, 1.6.6 and 1.6.7 open a Cisco
-            // connection here: they keep what follows the parent's prompt
-            // in its read as evidence. This is a deliberate difference.
+            // Relational guard: LF has the same result with or without the
+            // previous read's post-proof tail. Local is the tail-absent
+            // control. Both releases open Cisco at this cut with the tail.
             runtime.observe_output(b"\n", &store);
             assert_eq!(
                 (runtime.stack_len(), runtime.active_profiles()),
@@ -8448,8 +8551,9 @@ mod leave_tests {
                 (runtime.stack_len(), runtime.active_profiles()),
                 (0, names(LOCAL))
             );
-            // The middle read belongs before the confirmed return. Removing
-            // the initial C leaves exactly the same later bytes and timings.
+            // Relational guard: dropping the initial C preserves every
+            // later read and the local result of the tail-absent control.
+            // This comparison alone cannot detect evidence both paths keep.
             runtime.observe_output(b"test\r\n", &store);
             assert_eq!(
                 (runtime.stack_len(), runtime.active_profiles()),
