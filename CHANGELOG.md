@@ -2,6 +2,24 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- One rule message no longer hides the others. Once PrismTTY had named a rule
+  that a match error switched off, it named no other such rule in that
+  session, and it never gave the warning that a rule has spent five seconds
+  matching. Once it had given that warning, it named no rule that a match
+  error switched off. So the output decided which message you saw: up to 1.6.2
+  a long IPv6 zone hid the warning about a slow rule of your own. Versions
+  1.2.0 to 1.6.3 have the bug. Each rule that a match error switches off is
+  now named once, when the read, the drawing of held-back typing or the end of
+  stream that found the error is done. The output of that read now reaches the
+  terminal in front of the message; before, the message could come first. The
+  slow-rule warning is still given once, and one read can give both. A
+  successful reload starts the messages over. A message can still be lost when
+  PrismTTY itself is ended by a signal or when stderr cannot be written.
+
 ## 1.6.3 - 2026-12-02
 
 ### Security
