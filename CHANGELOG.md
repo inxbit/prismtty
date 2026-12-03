@@ -25,6 +25,14 @@ All notable changes to PrismTTY are documented here.
   (1.6.2 measured, the earlier ones read from their code); up to 1.1.1 any
   close line did it, for two nested devices with different colors.
 
+### Release and QA
+
+- The `watcher_failure_after_registration_restores_cleans_joins_and_returns_cause`
+  test now waits for the killed process group to be gone and for the
+  watcher's stored error before it reads them. On Linux runners the group
+  could still hold a killed process for a few microseconds, and the error is
+  stored a moment after the failure is flagged. No product behavior changed.
+
 ## 1.6.6 - 2026-12-03
 
 ### Fixed
