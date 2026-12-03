@@ -275,6 +275,10 @@ fn directories_are_proven_distinct(left: &Directory, right: &Directory) -> bool 
 }
 
 fn directories_have_same_identity(left: &Directory, right: &Directory) -> Option<bool> {
+    #[cfg(test)]
+    if DIRECTORY_IDENTITY_UNREADABLE.with(std::cell::Cell::get) {
+        return None;
+    }
     let (Ok(left), Ok(right)) = (left.file.metadata(), right.file.metadata()) else {
         return None;
     };
@@ -480,11 +484,23 @@ fn register_pid_file_in_runtime(
     #[cfg(test)]
     pid_dir_ready_for_test();
     let name = CString::new(pid.to_string()).expect("a decimal process id contains no NUL");
-    if replacement.is_some_and(|replacement| {
-        directories_have_same_identity(&replacement.pid_dir, &pid_dir) == Some(true)
-            && stat_at(&pid_dir, &name).is_ok_and(|metadata| stat_is_regular(&metadata))
-    }) {
-        return Ok((RegisteredPidFile { pid_dir, name }, SystemTime::now()));
+    if let Some(replacement) = replacement {
+        match directories_have_same_identity(&replacement.pid_dir, &pid_dir) {
+            // The two may be one directory: the writer below would unlink the
+            // published entry before it creates the new one. Leave the entry
+            // and let a later attempt decide.
+            None => {
+                return Err(io::Error::other(
+                    "the identity of the pid directory could not be read",
+                ));
+            }
+            Some(true)
+                if stat_at(&pid_dir, &name).is_ok_and(|metadata| stat_is_regular(&metadata)) =>
+            {
+                return Ok((RegisteredPidFile { pid_dir, name }, SystemTime::now()));
+            }
+            Some(_) => {}
+        }
     }
     let path = pid_dir
         .path
@@ -504,6 +520,8 @@ std::thread_local! {
     static REMOVAL_MONITOR_STEP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static REMOVAL_MONITOR_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static DIRECTORY_IDENTITY_UNREADABLE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
 }
 
 #[cfg(test)]
@@ -541,6 +559,11 @@ fn clear_private_file_step_hook_for_test() {
     PRIVATE_FILE_STEP_HOOK.with(|slot| {
         slot.borrow_mut().take();
     });
+}
+
+#[cfg(test)]
+fn set_directory_identity_unreadable_for_test(unreadable: bool) {
+    DIRECTORY_IDENTITY_UNREADABLE.with(|slot| slot.set(unreadable));
 }
 
 #[cfg(test)]
@@ -2215,6 +2238,56 @@ mod tests {
             original_inode,
             "recovery must keep the same pid file"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn recovery_waits_while_the_pid_directory_identity_cannot_be_read() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let moved_pid_dir = temp.path().join("moved-pids");
+        let mut watcher = watcher_for_runtime(&runtime);
+        let pid_file = runtime
+            .join(super::PID_DIR_NAME)
+            .join(std::process::id().to_string());
+        let inode = || {
+            std::fs::metadata(&pid_file)
+                .expect("registered pid file stats")
+                .ino()
+        };
+        let original_inode = inode();
+        let writer_ran = std::rc::Rc::new(std::cell::Cell::new(false));
+        std::fs::rename(runtime.join(super::PID_DIR_NAME), &moved_pid_dir)
+            .expect("pid directory moves aside");
+        std::fs::remove_dir_all(&runtime).expect("runtime directory removes");
+        std::fs::create_dir(&runtime).expect("replacement runtime creates");
+        std::fs::rename(&moved_pid_dir, runtime.join(super::PID_DIR_NAME))
+            .expect("pid directory moves into replacement");
+        super::set_private_file_step_hook_for_test({
+            let writer_ran = std::rc::Rc::clone(&writer_ran);
+            move || writer_ran.set(true)
+        });
+        super::set_directory_identity_unreadable_for_test(true);
+        watcher.next_removed_check = std::time::Instant::now();
+
+        let reload_requested = watcher.reload_requested();
+        super::set_directory_identity_unreadable_for_test(false);
+        super::clear_private_file_step_hook_for_test();
+        assert!(!reload_requested);
+        assert!(
+            watcher.runtime_removed,
+            "recovery must not commit while the identity cannot be read"
+        );
+        assert!(
+            !writer_ran.get(),
+            "the published pid file must not be replaced"
+        );
+        assert_eq!(inode(), original_inode, "the pid file must be untouched");
+
+        watcher.next_reopen_attempt = std::time::Instant::now();
+        assert!(!watcher.reload_requested());
+        assert!(!watcher.runtime_removed, "retry must commit");
+        assert_eq!(inode(), original_inode, "retry must keep the same pid file");
     }
 
     #[cfg(unix)]
