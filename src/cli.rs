@@ -327,7 +327,7 @@ fn run_stdin(options: Options) -> Result<ExitCode, CliError> {
     // never be loaded, and with input it would cost the first chunk.
     let prepared = prepare_session(&options, interactive)?;
     let trace = IoTrace::open(options.trace_io.as_deref())?;
-    let (_registration, reload_watcher) = register_for_reload();
+    let reload_watcher = register_for_reload();
     let stdin = io::stdin();
     // As in PTY mode, another program on the terminal or pipe can leave
     // stdin and stdout non-blocking.

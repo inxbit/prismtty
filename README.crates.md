@@ -467,13 +467,36 @@ prismtty --reload
 
 The next output chunk in each running PrismTTY session reloads the active config.
 Only sessions watching the same runtime directory see the reload request.
-Set `PRISMTTY_RUNTIME_DIR` to override the runtime directory for tests or
-isolated sessions. An existing directory keeps its mode; one that other users
-can write to is refused, which only disables live reload for that session.
-PrismTTY owns `pids.d` and `reload` inside that directory: each session sets
-`pids.d` to mode 0700 and deletes every regular file in it whose name is not
-the number of a running process. Do not point the variable at a directory that
-has a `pids.d` or a `reload` of your own.
+Set `PRISMTTY_RUNTIME_DIR` to override the runtime directory, which is useful for
+tests or isolated sessions. If the directory it names does not exist, PrismTTY
+creates missing parent directories with the permissions allowed by the process
+umask, then creates the final directory and sets it to mode 0700. An existing
+directory keeps its mode. A symbolic link, or a directory that your group or
+other users can write to, is refused, which only turns off live reload for that
+session. PrismTTY makes its own default directory private to you (mode 0700)
+before it is used.
+Each session checks the runtime directory when it starts and keeps using that
+same directory while it still exists, even if the directory is renamed or
+replaced. If it is deleted while sessions run, for example by a program that
+cleans temporary files, a session detects the deletion on a later output chunk,
+not at once. While the location cannot be used, it retries at most once per
+second and live reload is unavailable. Once the session can check and use a
+directory created in the same location, later reload requests reach it again.
+A reload request that `--reload` wrote into the new directory before the
+session found it is normally taken when the session recovers. It can be missed
+because the session compares the request's time with a time it already
+recorded, either its own registration time or the time of the last request it
+acted on; a new directory on another file system, or a clock that was set back,
+can give the request an older time. Asking again after the session has recovered
+works as usual.
+On Linux, detection requires the removed open directory to report a link count
+of zero. A file system that keeps the count above zero is not covered.
+PrismTTY owns `pids.d` and `reload` in that directory: it creates `pids.d` if
+needed, makes it private to you, and deletes every regular file in it whose name
+is not the number of a running process. Do not point the variable at a directory
+that has a `pids.d` or a `reload` of your own. If your permissions do not let
+PrismTTY open one of these directories, live reload turns off and the warning
+names the directory.
 
 The name `prismtty-<uid>` is easy to predict. In a temporary directory that
 other users can write to, such as `/tmp` on Linux without `TMPDIR` or a shared
@@ -482,6 +505,8 @@ disables live reload for your sessions. Those sessions still show and
 highlight their output, and each prints `prismtty: live reload disabled for
 this session` and the reason. To avoid it, set `PRISMTTY_RUNTIME_DIR` to a
 private directory, such as one in your home, or set `TMPDIR` to a private one.
+Likewise, a tight open-file limit can turn off live reload for a session while
+the wrapped command still starts.
 The default temporary directory on macOS is a per-user one that only you can
 write to, also when `TMPDIR` is unset, so it is not affected.
 

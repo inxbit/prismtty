@@ -3077,6 +3077,12 @@ fn wrapped_command_runs_with_few_descriptors_to_spare() {
         let output: Vec<u8> = captures.iter().flat_map(completed_output).collect();
         let output = without_csi(&output);
         assert!(
+            contains_bytes(&output, b"live reload disabled"),
+            "terminal stdin {terminal}: the tight descriptor limit did not disable live reload; \
+             output: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        assert!(
             contains_bytes(&output, b"inherited=52"),
             "terminal stdin {terminal}: the wrapper did not start with descriptors 3 to 54 \
              taken, or the command did not get them; output: {:?}",

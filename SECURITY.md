@@ -179,4 +179,24 @@ examples that preserve only the token shape needed to reproduce the issue.
   `prismtty: live reload disabled for this session` and the reason. Set
   `PRISMTTY_RUNTIME_DIR` or `TMPDIR` to a private directory to avoid it. The
   default temporary directory on macOS is per user, also with `TMPDIR` unset,
-  and is not affected.
+  and is not affected. A symbolic link, and an existing directory that your
+  group or other users can write to, are refused. Each session checks the
+  runtime directory when it starts and keeps using the same directory while it
+  exists, so renaming or replacing it, or `pids.d` in it, later cannot make
+  PrismTTY delete or change files elsewhere. If the runtime directory is
+  deleted, a running session detects that on a later output chunk, not at once.
+  While the location cannot be used, it retries at most once per second and live
+  reload is unavailable. Once the session can check and use a directory created
+  in the same location, live reload can continue. A reload request that
+  `--reload` wrote into the new directory before the session found it is normally
+  taken when the session recovers. It can be missed because the session compares
+  the request's time with a time it already recorded, either its own registration
+  time or the time of the last request it acted on; a new directory on another
+  file system, or a clock that was set back, can give the request an older time.
+  Asking again after the session has recovered works as usual. On Linux,
+  detection requires the removed open directory to report a link count of zero;
+  a file system that keeps the count above zero is not covered. The check uses
+  the directory named when the session starts:
+  someone who can rename your directories in a parent of
+  `PRISMTTY_RUNTIME_DIR` can still make a new session use another directory of
+  yours, which then gets a `pids.d` and a `reload` file.
