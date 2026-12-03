@@ -11,22 +11,38 @@ use std::path::Path;
 type AclPtr = *mut c_void;
 type AclEntry = *mut c_void;
 type AclPermset = *mut c_void;
+type AclFlagset = *mut c_void;
 
 const ACL_TYPE_EXTENDED: libc::c_int = 0x0000_0100;
 const ACL_FIRST_ENTRY: libc::c_int = 0;
 const ACL_NEXT_ENTRY: libc::c_int = -1;
 const ACL_EXTENDED_ALLOW: libc::c_int = 1;
+const ACL_WRITE_DATA: libc::c_int = 1 << 2;
 const ACL_ADD_FILE: libc::c_int = 1 << 2;
+const ACL_DELETE: libc::c_int = 1 << 4;
+const ACL_APPEND_DATA: libc::c_int = 1 << 5;
 const ACL_ADD_SUBDIRECTORY: libc::c_int = 1 << 5;
 const ACL_DELETE_CHILD: libc::c_int = 1 << 6;
+const ACL_WRITE_ATTRIBUTES: libc::c_int = 1 << 8;
 const ACL_WRITE_SECURITY: libc::c_int = 1 << 12;
 const ACL_CHANGE_OWNER: libc::c_int = 1 << 13;
+const ACL_ENTRY_FILE_INHERIT: libc::c_int = 1 << 5;
+const ACL_ENTRY_ONLY_INHERIT: libc::c_int = 1 << 8;
 const ID_TYPE_UID: libc::c_int = 0;
 
 const DIRECTORY_WRITE_PERMISSIONS: [libc::c_int; 5] = [
     ACL_ADD_FILE,
     ACL_ADD_SUBDIRECTORY,
     ACL_DELETE_CHILD,
+    ACL_WRITE_SECURITY,
+    ACL_CHANGE_OWNER,
+];
+
+const FILE_WRITE_PERMISSIONS: [libc::c_int; 6] = [
+    ACL_WRITE_DATA,
+    ACL_APPEND_DATA,
+    ACL_DELETE,
+    ACL_WRITE_ATTRIBUTES,
     ACL_WRITE_SECURITY,
     ACL_CHANGE_OWNER,
 ];
@@ -38,6 +54,8 @@ unsafe extern "C" {
     fn acl_get_tag_type(entry: AclEntry, tag_type: *mut libc::c_int) -> libc::c_int;
     fn acl_get_permset(entry: AclEntry, permset: *mut AclPermset) -> libc::c_int;
     fn acl_get_perm_np(permset: AclPermset, permission: libc::c_int) -> libc::c_int;
+    fn acl_get_flagset_np(entry: AclEntry, flagset: *mut AclFlagset) -> libc::c_int;
+    fn acl_get_flag_np(flagset: AclFlagset, flag: libc::c_int) -> libc::c_int;
     fn acl_get_qualifier(entry: AclEntry) -> *mut c_void;
     fn acl_delete_entry(acl: AclPtr, entry: AclEntry) -> libc::c_int;
     fn acl_free(object: *mut c_void) -> libc::c_int;
@@ -147,6 +165,20 @@ fn entry_has_any_permission(entry: AclEntry, permissions: &[libc::c_int]) -> io:
     Ok(false)
 }
 
+fn entry_has_flag(entry: AclEntry, flag: libc::c_int) -> io::Result<bool> {
+    let mut flagset = ptr::null_mut();
+    // SAFETY: `entry` is live and `flagset` points to storage for its flag-set handle.
+    if unsafe { acl_get_flagset_np(entry, &mut flagset) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `flagset` belongs to the live entry and `flag` is a macOS ACL constant.
+    match unsafe { acl_get_flag_np(flagset, flag) } {
+        1 => Ok(true),
+        0 => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
 fn entry_is_owner(entry: AclEntry, owner: libc::uid_t) -> bool {
     // SAFETY: `entry` is live. A non-null result is separately owned and freed below.
     let qualifier = unsafe { acl_get_qualifier(entry) };
@@ -201,15 +233,34 @@ pub(super) fn allows_directory_write_by_other_principal(
     };
     let mut entry_id = ACL_FIRST_ENTRY;
     while let Some(entry) = acl.entry(entry_id)? {
-        if entry_tag(entry)? == ACL_EXTENDED_ALLOW
-            && entry_has_any_permission(entry, &DIRECTORY_WRITE_PERMISSIONS)?
-            && !entry_is_owner(entry, owner)
-        {
-            return Ok(true);
+        if entry_tag(entry)? == ACL_EXTENDED_ALLOW && !entry_is_owner(entry, owner) {
+            let writes_directory = !entry_has_flag(entry, ACL_ENTRY_ONLY_INHERIT)?
+                && entry_has_any_permission(entry, &DIRECTORY_WRITE_PERMISSIONS)?;
+            let writes_inherited_file = entry_has_flag(entry, ACL_ENTRY_FILE_INHERIT)?
+                && entry_has_any_permission(entry, &FILE_WRITE_PERMISSIONS)?;
+            if writes_directory || writes_inherited_file {
+                return Ok(true);
+            }
         }
         entry_id = ACL_NEXT_ENTRY;
     }
     Ok(false)
+}
+
+#[cfg(test)]
+pub(super) fn remove_acl_for_test(path: &Path) {
+    let output = std::process::Command::new("/bin/chmod")
+        .arg("-N")
+        .arg(path)
+        .output()
+        .expect("/bin/chmod -N runs");
+    assert!(
+        output.status.success(),
+        "/bin/chmod -N failed for {}: stdout={:?}, stderr={:?}",
+        path.display(),
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(test)]

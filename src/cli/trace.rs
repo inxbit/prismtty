@@ -547,6 +547,7 @@ mod tests {
     #[test]
     fn macos_acl_trace_created_with_inherited_allow_is_private() {
         let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
         crate::cli::acl::add_entry_for_test(dir.path(), "everyone allow read,file_inherit");
         let path = dir.path().join("trace.log");
 
@@ -570,6 +571,7 @@ mod tests {
     #[test]
     fn macos_acl_existing_trace_is_appended_and_allow_is_removed() {
         let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
         let path = dir.path().join("trace.log");
         std::fs::write(&path, "existing\n").expect("existing trace writes");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -591,6 +593,7 @@ mod tests {
     #[test]
     fn macos_acl_two_trace_sessions_remove_allow_and_both_write() {
         let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
         let path = dir.path().join("trace.log");
         std::fs::write(&path, "existing\n").expect("existing trace writes");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -614,6 +617,7 @@ mod tests {
     #[test]
     fn macos_acl_trace_keeps_deny_only_acl() {
         let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
         let path = dir.path().join("trace.log");
         std::fs::write(&path, "existing\n").expect("existing trace writes");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -626,6 +630,7 @@ mod tests {
         drop(trace);
 
         let after = crate::cli::acl::listing_for_test(&path);
+        crate::cli::acl::remove_acl_for_test(&path);
         assert!(
             before.contains(" deny delete"),
             "deny ACL missing: {before}"
@@ -638,6 +643,7 @@ mod tests {
     #[test]
     fn macos_acl_trace_removes_allow_entries_and_keeps_deny_entries() {
         let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
         let path = dir.path().join("trace.log");
         std::fs::write(&path, "existing\n").expect("existing trace writes");
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
@@ -654,6 +660,7 @@ mod tests {
         drop(trace);
 
         let acl = crate::cli::acl::listing_for_test(&path);
+        crate::cli::acl::remove_acl_for_test(&path);
         assert!(acl.contains(" deny delete"), "deny ACL changed: {acl}");
         assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
     }

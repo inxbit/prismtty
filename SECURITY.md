@@ -38,11 +38,14 @@ examples that preserve only the token shape needed to reproduce the issue.
   prompts that deliberately suppress echo (password prompts). Leave it off when
   entering credentials.
 - `--trace-io` records all PTY input and output to the trace file, including
-  typed passwords. The file is created owner-only (0600). On macOS, each time
-  PrismTTY opens the file it also removes the allow entries of an access
-  control list (ACL) from it, such as entries inherited from a shared folder,
-  and keeps deny entries; a file it cannot clean is refused. Treat the file
-  as sensitive and delete it after debugging.
+  typed passwords. The file is created with mode 0600. On macOS, a folder's
+  access control list (ACL) can give a new file allow entries for other
+  accounts. Each time PrismTTY opens the trace file it removes every allow
+  entry before it writes to the file, and keeps deny entries; a file it
+  cannot clean is refused. An account that opened the file before the
+  entries were removed keeps what it opened, so do not write a trace into a
+  folder that is shared through an ACL. Treat the file as sensitive and
+  delete it after debugging.
 - PrismTTY is not a descriptor isolation boundary. Since 1.3.15, descriptors
   above 2 that the caller leaves inheritable, whether passed on purpose
   (`ptty cmd 3<file`) or leaked by a terminal, IDE, multiplexer or launcher,
@@ -185,7 +188,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   and is not affected. A symbolic link, and an existing directory that your
   group or other users can write to, are refused; on macOS that includes a
   directory whose access control list lets someone other than its owner add
-  or delete entries in it. Each session checks the
+  or delete entries in it, or change or delete the files created in it.
+  Each session checks the
   runtime directory when it starts and keeps using the same directory while it
   exists, so renaming or replacing it, or `pids.d` in it, later cannot make
   PrismTTY delete or change files elsewhere. If the runtime directory is
