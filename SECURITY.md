@@ -187,15 +187,16 @@ examples that preserve only the token shape needed to reproduce the issue.
   deleted, a running session detects that on a later output chunk, not at once.
   While the location cannot be used, it retries at most once per second and live
   reload is unavailable. Once the session can check and use a directory created
-  in the same location, live reload can continue. A reload requested while the
-  location cannot be used, or before the session finds the new directory, is
-  normally taken when the session recovers. It can be missed because the session
-  compares the request's time with a time it already recorded, initially the
-  time of its own registration, and a new directory on another file system can
-  keep coarser or older times. Asking again after the session has recovered
-  works as usual. On Linux, detection requires the removed open directory to
-  report a link count of zero; a file system that keeps the count above zero is
-  not covered. The check uses the directory named when the session starts:
+  in the same location, live reload can continue. A reload request that
+  `--reload` wrote into the new directory before the session found it is normally
+  taken when the session recovers. It can be missed because the session compares
+  the request's time with a time it already recorded, either its own registration
+  time or the time of the last request it acted on; a new directory on another
+  file system, or a clock that was set back, can give the request an older time.
+  Asking again after the session has recovered works as usual. On Linux,
+  detection requires the removed open directory to report a link count of zero;
+  a file system that keeps the count above zero is not covered. The check uses
+  the directory named when the session starts:
   someone who can rename your directories in a parent of
   `PRISMTTY_RUNTIME_DIR` can still make a new session use another directory of
   yours, which then gets a `pids.d` and a `reload` file.
