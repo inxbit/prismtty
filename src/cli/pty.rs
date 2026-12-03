@@ -124,6 +124,74 @@ const CONTINUE_HANDLER_SIGNALS: [libc::c_int; 0] = [];
 #[cfg(not(target_os = "macos"))]
 const CONTINUE_HANDLER_SIGNALS: [libc::c_int; 1] = [libc::SIGCONT];
 
+fn spawn_thread(body: impl FnOnce() + Send + 'static) -> io::Result<thread::JoinHandle<()>> {
+    thread::Builder::new().spawn(body)
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ThreadStart {
+    SessionSignalWatcher,
+    InputWorker,
+    ResizeWatcher,
+    WatcherFailureDrain,
+    StreamErrorDrain,
+}
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_START_FAILURE: std::cell::Cell<Option<ThreadStart>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+static FAILED_THREAD_CHILD_PID: AtomicI32 = AtomicI32::new(-1);
+
+#[cfg(test)]
+fn fail_thread_start(start: ThreadStart) {
+    THREAD_START_FAILURE.with(|failure| {
+        assert!(
+            failure.get().is_none(),
+            "a thread-start failure is already armed"
+        );
+        failure.set(Some(start));
+    });
+    FAILED_THREAD_CHILD_PID.store(-1, Ordering::SeqCst);
+}
+
+#[cfg(test)]
+fn spawn_thread_at(
+    start: ThreadStart,
+    body: impl FnOnce() + Send + 'static,
+) -> io::Result<thread::JoinHandle<()>> {
+    let fail = THREAD_START_FAILURE.with(|failure| {
+        if failure.get() == Some(start) {
+            failure.set(None);
+            true
+        } else {
+            false
+        }
+    });
+    if fail {
+        FAILED_THREAD_CHILD_PID.store(FORWARD_CHILD_PID.load(Ordering::SeqCst), Ordering::SeqCst);
+        return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+    }
+    spawn_thread(body)
+}
+
+#[cfg(test)]
+macro_rules! spawn_thread_at {
+    ($start:ident, $body:expr) => {
+        spawn_thread_at(ThreadStart::$start, $body)
+    };
+}
+
+#[cfg(not(test))]
+macro_rules! spawn_thread_at {
+    ($start:ident, $body:expr) => {
+        spawn_thread($body)
+    };
+}
+
 /// Whether `signal` is a message for the wrapped command. SIGUSR1 and SIGUSR2
 /// sent to prismtty go to the command it started, alone, and the session goes
 /// on. Async-signal-safe.
@@ -1855,8 +1923,8 @@ fn run_supervised(name: &str, body: impl FnOnce()) -> bool {
 fn spawn_supervised(
     name: &'static str,
     body: impl FnOnce() + Send + 'static,
-) -> thread::JoinHandle<()> {
-    thread::spawn(move || {
+) -> io::Result<thread::JoinHandle<()>> {
+    spawn_thread_at!(ResizeWatcher, move || {
         run_supervised(name, body);
     })
 }
@@ -2026,27 +2094,30 @@ fn run_session(
         let local_echo = options.local_echo;
         let recent_input = Arc::clone(&recent_input);
         let input_worker_failure = Arc::clone(&input_worker_failure);
-        thread::spawn(move || {
-            run_input_worker(
-                &input_worker_failure,
-                || {
-                    let stdin = io::stdin();
-                    let mut stdin = WaitWhenWouldBlock {
-                        inner: stdin.lock(),
-                        fd: libc::STDIN_FILENO,
-                    };
-                    forward_stdin_to_pty(
-                        &mut stdin,
-                        &mut writer,
-                        local_echo,
-                        trace,
-                        profile_input_tx,
-                        &recent_input,
-                    )
-                },
-                wake_main_loop_after_input_failure,
-            );
-        });
+        cleanup_child_on_err(
+            spawn_thread_at!(InputWorker, move || {
+                run_input_worker(
+                    &input_worker_failure,
+                    || {
+                        let stdin = io::stdin();
+                        let mut stdin = WaitWhenWouldBlock {
+                            inner: stdin.lock(),
+                            fd: libc::STDIN_FILENO,
+                        };
+                        forward_stdin_to_pty(
+                            &mut stdin,
+                            &mut writer,
+                            local_echo,
+                            trace,
+                            profile_input_tx,
+                            &recent_input,
+                        )
+                    },
+                    wake_main_loop_after_input_failure,
+                );
+            }),
+            &mut child,
+        )?;
     }
 
     let (reader, reader_fd) = cleanup_child_on_err(
@@ -2093,7 +2164,7 @@ fn run_session(
 
     resize_watcher.stop();
     if terminal_session.watcher_failed() {
-        thread::spawn(move || {
+        let _ = spawn_thread_at!(WatcherFailureDrain, move || {
             let mut sink = [0u8; 4096];
             while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
         });
@@ -2109,7 +2180,7 @@ fn run_session(
     // to the full PTY is uninterruptible and cannot act on any signal until
     // its write completes.
     let exit = if stream_result.is_err() {
-        thread::spawn(move || {
+        let _ = spawn_thread_at!(StreamErrorDrain, move || {
             let mut sink = [0u8; 4096];
             while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
         });
@@ -3524,6 +3595,8 @@ static SIGNAL_SOURCE_WAIT_PAUSE_ENTERED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_SOURCE_WAIT_PAUSE_RELEASED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static DIRECT_CONTINUE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[cfg(test)]
+static SIGNAL_THREAD_SETUP_FDS: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
 
 #[cfg(test)]
 fn injected_signal_source_wait_failure() -> Option<SessionSignalBatch> {
@@ -3810,6 +3883,11 @@ impl SessionSignalWatcher {
             caught.store(false, Ordering::SeqCst);
         }
         let (read_fd, write_fd) = pipe_fds()?;
+        #[cfg(test)]
+        {
+            SIGNAL_THREAD_SETUP_FDS[0].store(read_fd, Ordering::SeqCst);
+            SIGNAL_THREAD_SETUP_FDS[1].store(write_fd, Ordering::SeqCst);
+        }
         #[cfg(all(target_os = "macos", test))]
         {
             SIGNAL_SOURCE_SETUP_FDS[0].store(read_fd, Ordering::SeqCst);
@@ -3864,7 +3942,7 @@ impl SessionSignalWatcher {
         let thread_shutdown = Arc::clone(&shutdown);
         let failure = Arc::new(WatcherFailureState::new());
         let thread_failure = Arc::clone(&failure);
-        let thread = thread::spawn(move || {
+        let thread = match spawn_thread_at!(SessionSignalWatcher, move || {
             run_session_signal_watcher(
                 source,
                 &thread_shutdown,
@@ -3872,7 +3950,16 @@ impl SessionSignalWatcher {
                 sigint_left_default,
                 &thread_failure,
             );
-        });
+        }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                restore_signal_handlers_exactly(&previous_signal_handlers);
+                if RAW_MODE_SIGNAL_PIPE.disarm() {
+                    close_fd(write_fd);
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             write_fd,
             thread: Some(thread),
@@ -4400,9 +4487,24 @@ struct PtyResizeWatcher {
     previous_signal_handler: libc::sigaction,
 }
 
+#[cfg(test)]
+static RESIZE_THREAD_SETUP_FDS: [AtomicI32; 2] = [AtomicI32::new(-1), AtomicI32::new(-1)];
+
+fn give_back_resize_signal_handler(previous_signal_handler: &libc::sigaction) {
+    let previous = previous_signal_handler.sa_sigaction;
+    if !cfg!(target_os = "macos") || (previous != libc::SIG_DFL && previous != libc::SIG_IGN) {
+        restore_signal_handler(libc::SIGWINCH, previous_signal_handler);
+    }
+}
+
 impl PtyResizeWatcher {
     fn start(master: Box<dyn portable_pty::MasterPty + Send>) -> io::Result<Self> {
         let (read_fd, write_fd) = pipe_fds()?;
+        #[cfg(test)]
+        {
+            RESIZE_THREAD_SETUP_FDS[0].store(read_fd, Ordering::SeqCst);
+            RESIZE_THREAD_SETUP_FDS[1].store(write_fd, Ordering::SeqCst);
+        }
         if let Err(error) = set_fd_nonblocking(write_fd) {
             close_fd(read_fd);
             close_fd(write_fd);
@@ -4424,9 +4526,21 @@ impl PtyResizeWatcher {
                 return Err(error);
             }
         };
-        let thread = spawn_supervised("resize watcher", move || {
+        // SAFETY: read_fd was just created by pipe_fds and ownership moves into the closure. If
+        // the thread cannot start, dropping that closure closes the descriptor.
+        let read_fd = unsafe { OwnedFd::from_raw_fd(read_fd) };
+        let thread = match spawn_supervised("resize watcher", move || {
             resize_pty_on_signals(master, read_fd)
-        });
+        }) {
+            Ok(thread) => thread,
+            Err(error) => {
+                give_back_resize_signal_handler(&previous_signal_handler);
+                if RESIZE_SIGNAL_PIPE.disarm() {
+                    close_fd(write_fd);
+                }
+                return Err(error);
+            }
+        };
         Ok(Self {
             write_fd,
             thread: Some(thread),
@@ -4443,10 +4557,7 @@ impl PtyResizeWatcher {
     /// what SIGWINCH's default does. An earlier handler is written back:
     /// a handler replacing a handler is safe.
     fn stop(&mut self) {
-        let previous = self.previous_signal_handler.sa_sigaction;
-        if !cfg!(target_os = "macos") || (previous != libc::SIG_DFL && previous != libc::SIG_IGN) {
-            restore_signal_handler(libc::SIGWINCH, &self.previous_signal_handler);
-        }
+        give_back_resize_signal_handler(&self.previous_signal_handler);
         // From the disarm on, a run of the handler that starts writes
         // nothing, whether the earlier action was given back or the handler
         // stays; wait out any run that is mid-write before the descriptor is
@@ -4479,15 +4590,14 @@ extern "C" fn notify_resize_for_signal(_signal: libc::c_int) {
     nix::errno::Errno::set_raw(errno);
 }
 
-fn resize_pty_on_signals(master: Box<dyn portable_pty::MasterPty + Send>, read_fd: RawFd) {
+fn resize_pty_on_signals(master: Box<dyn portable_pty::MasterPty + Send>, read_fd: OwnedFd) {
     let mut last_size = start_pty_size_sync(&*master, current_pty_size());
-    while let Some(bytes) = read_signal_bytes(read_fd) {
+    while let Some(bytes) = read_signal_bytes(read_fd.as_raw_fd()) {
         if bytes.contains(&RESIZE_STOP_BYTE) {
             break;
         }
         last_size = sync_pty_size(&*master, last_size, current_pty_size());
     }
-    close_fd(read_fd);
 }
 
 /// Compares against the PTY's own size rather than the outer terminal's: a
@@ -7246,6 +7356,322 @@ mod tests {
             printed.contains("signal pipe ended during an active session")
                 && printed.contains("cooked=true child_gone=true joined=true"),
             "{printed}"
+        );
+    }
+
+    extern "C" fn prior_thread_failure_signal(_signal: libc::c_int) {}
+
+    fn signal_action(signal: libc::c_int) -> usize {
+        // SAFETY: sigaction fills the plain C struct for this query-only call.
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        // SAFETY: a null new action queries only; `action` is valid for output.
+        let result = unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) };
+        assert_eq!(result, 0);
+        action.sa_sigaction
+    }
+
+    fn setup_thread_failure_terminal() -> (
+        portable_pty::PtyPair,
+        std::fs::File,
+        nix::sys::termios::Termios,
+    ) {
+        use std::os::fd::AsRawFd;
+
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("outer terminal PTY");
+        let terminal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(pair.master.tty_name().expect("outer terminal name"))
+            .expect("open outer terminal");
+        // SAFETY: this isolated probe has no controlling terminal. The descriptor is the slave
+        // of the PTY it just opened, and dup2 targets its own stdin.
+        unsafe {
+            assert!(
+                libc::setsid() >= 0,
+                "setsid: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::ioctl(terminal.as_raw_fd(), libc::TIOCSCTTY as _, 0),
+                0,
+                "TIOCSCTTY: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::tcsetpgrp(terminal.as_raw_fd(), libc::getpgrp()),
+                0,
+                "tcsetpgrp: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(libc::dup2(terminal.as_raw_fd(), libc::STDIN_FILENO), 0);
+        }
+        let original = nix::sys::termios::tcgetattr(&terminal).expect("outer terminal attrs");
+        (pair, terminal, original)
+    }
+
+    fn thread_failure_command(script: &str) -> Vec<std::ffi::OsString> {
+        ["/bin/sh", "-c", script]
+            .into_iter()
+            .map(std::ffi::OsString::from)
+            .collect()
+    }
+
+    fn terminal_state_restored(
+        original: &nix::sys::termios::Termios,
+        restored: &nix::sys::termios::Termios,
+    ) -> bool {
+        let configured_local_flags = |terminal: &nix::sys::termios::Termios| {
+            // macOS sets PENDIN itself when canonical input is restored. It is transient input
+            // processing state, not a terminal setting PrismTTY installed or can preserve.
+            terminal.local_flags - nix::sys::termios::LocalFlags::PENDIN
+        };
+        original.input_flags == restored.input_flags
+            && original.output_flags == restored.output_flags
+            && original.control_flags == restored.control_flags
+            && configured_local_flags(original) == configured_local_flags(restored)
+            && original.control_chars == restored.control_chars
+            && nix::sys::termios::cfgetispeed(original) == nix::sys::termios::cfgetispeed(restored)
+            && nix::sys::termios::cfgetospeed(original) == nix::sys::termios::cfgetospeed(restored)
+    }
+
+    fn thread_start_error(
+        result: Result<super::SessionEnd, crate::cli::CliError>,
+    ) -> std::io::Error {
+        match result {
+            Err(crate::cli::CliError::Io(error)) => error,
+            Err(other) => panic!("thread start returned the wrong error: {other}"),
+            Ok(_) => panic!("thread start failure returned success"),
+        }
+    }
+
+    fn failed_thread_child_is_gone_and_reaped() -> (libc::pid_t, bool, bool) {
+        let pid = super::FAILED_THREAD_CHILD_PID.load(Ordering::SeqCst);
+        assert!(pid > 0, "the failed start did not record a child pid");
+        let group_gone = !super::process_group_exists(pid);
+        let mut status = 0;
+        // SAFETY: `status` is valid for output and `pid` is the exact wrapped child recorded by
+        // the test seam. WNOHANG cannot block if a regression left it alive.
+        let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        let reaped =
+            waited == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+        (pid, group_gone, reaped)
+    }
+
+    fn setup_fds_are_closed(fds: &[std::sync::atomic::AtomicI32]) -> bool {
+        fds.iter().all(|stored| {
+            let fd = stored.load(Ordering::SeqCst);
+            if fd < 0 {
+                return false;
+            }
+            // SAFETY: F_GETFD on an integer descriptor has no memory-safety preconditions.
+            (unsafe { libc::fcntl(fd, libc::F_GETFD) }) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        })
+    }
+
+    #[test]
+    fn signal_watcher_thread_start_failure_probe() {
+        if probe_state("signal_watcher_thread_start_failure_probe").is_none() {
+            return;
+        }
+        probe_signals_at_default();
+        let prior: extern "C" fn(libc::c_int) = prior_thread_failure_signal;
+        // SAFETY: `prior` is an extern C signal handler that returns without touching state.
+        unsafe {
+            libc::signal(libc::SIGUSR1, prior as libc::sighandler_t);
+        }
+        let before = signal_action(libc::SIGUSR1);
+        super::fail_thread_start(super::ThreadStart::SessionSignalWatcher);
+        let error = match super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        ) {
+            Ok(_) => panic!("signal watcher start unexpectedly succeeded"),
+            Err(error) => error,
+        };
+        eprintln!(
+            "would_block={} handlers_restored={} unarmed={} descriptors_closed={}",
+            error.kind() == std::io::ErrorKind::WouldBlock,
+            signal_action(libc::SIGUSR1) == before,
+            super::RAW_MODE_SIGNAL_PIPE.write_fd.load(Ordering::SeqCst) == -1,
+            setup_fds_are_closed(&super::SIGNAL_THREAD_SETUP_FDS),
+        );
+    }
+
+    #[test]
+    fn signal_watcher_failed_start_rolls_back_its_setup() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "signal_watcher_thread_start_failure_probe",
+            "fail signal watcher start",
+            Duration::from_secs(10),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains(
+                "would_block=true handlers_restored=true unarmed=true descriptors_closed=true"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn input_worker_thread_start_failure_probe() {
+        if probe_state("input_worker_thread_start_failure_probe").is_none() {
+            return;
+        }
+        let (outer_pty, terminal, original) = setup_thread_failure_terminal();
+        super::fail_thread_start(super::ThreadStart::InputWorker);
+        let error = thread_start_error(super::run_session(
+            super::Options {
+                no_auto_detect: true,
+                ..super::Options::default()
+            },
+            thread_failure_command("exec /bin/sleep 30"),
+            true,
+        ));
+        let restored = nix::sys::termios::tcgetattr(&terminal).expect("restored terminal attrs");
+        let terminal_restored = terminal_state_restored(&original, &restored);
+        let (pid, group_gone, reaped) = failed_thread_child_is_gone_and_reaped();
+        eprintln!(
+            "pid={pid} would_block={} group_gone={group_gone} reaped={reaped} terminal_restored={terminal_restored}",
+            error.kind() == std::io::ErrorKind::WouldBlock,
+        );
+        // Closing the master would hang up this isolated probe's controlling terminal before the
+        // test harness can report success.
+        std::mem::forget(outer_pty);
+    }
+
+    #[test]
+    fn input_worker_failed_start_cleans_child_and_restores_terminal() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "input_worker_thread_start_failure_probe",
+            "fail input worker start",
+            Duration::from_secs(12),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("would_block=true group_gone=true reaped=true terminal_restored=true"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn resize_watcher_thread_start_failure_probe() {
+        if probe_state("resize_watcher_thread_start_failure_probe").is_none() {
+            return;
+        }
+        let (outer_pty, terminal, original) = setup_thread_failure_terminal();
+        let prior: extern "C" fn(libc::c_int) = prior_thread_failure_signal;
+        // SAFETY: `prior` is an extern C signal handler that returns without touching state.
+        unsafe {
+            libc::signal(libc::SIGWINCH, prior as libc::sighandler_t);
+        }
+        let before = signal_action(libc::SIGWINCH);
+        super::fail_thread_start(super::ThreadStart::ResizeWatcher);
+        let error = thread_start_error(super::run_session(
+            super::Options {
+                no_auto_detect: true,
+                ..super::Options::default()
+            },
+            thread_failure_command("exec /bin/sleep 30"),
+            true,
+        ));
+        let restored = nix::sys::termios::tcgetattr(&terminal).expect("restored terminal attrs");
+        let terminal_restored = terminal_state_restored(&original, &restored);
+        let (_pid, group_gone, reaped) = failed_thread_child_is_gone_and_reaped();
+        eprintln!(
+            "would_block={} group_gone={group_gone} reaped={reaped} terminal_restored={terminal_restored} sigwinch_restored={} unarmed={} descriptors_closed={}",
+            error.kind() == std::io::ErrorKind::WouldBlock,
+            signal_action(libc::SIGWINCH) == before,
+            super::RESIZE_SIGNAL_PIPE.write_fd.load(Ordering::SeqCst) == -1,
+            setup_fds_are_closed(&super::RESIZE_THREAD_SETUP_FDS),
+        );
+        // Closing the master would hang up this isolated probe's controlling terminal before the
+        // test harness can report success.
+        std::mem::forget(outer_pty);
+    }
+
+    #[test]
+    fn resize_watcher_failed_start_cleans_child_signal_and_pipe_state() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "resize_watcher_thread_start_failure_probe",
+            "fail resize watcher start",
+            Duration::from_secs(12),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains(
+                "would_block=true group_gone=true reaped=true terminal_restored=true sigwinch_restored=true unarmed=true descriptors_closed=true"
+            ),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn stream_error_drain_thread_start_failure_probe() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+
+        if probe_state("stream_error_drain_thread_start_failure_probe").is_none() {
+            return;
+        }
+        // Preserve the test harness output, then make product stdout a pipe with no reader.
+        // SAFETY: dup has no pointer preconditions and returns a new descriptor on success.
+        let saved_stdout = unsafe { libc::dup(1) };
+        assert!(saved_stdout >= 0, "dup stdout");
+        // SAFETY: the successful dup returned a new descriptor owned only by this probe.
+        let saved_stdout = unsafe { std::os::fd::OwnedFd::from_raw_fd(saved_stdout) };
+        super::set_fd_cloexec(saved_stdout.as_raw_fd()).expect("close-on-exec saved stdout");
+        let (read_fd, write_fd) = super::pipe_fds().expect("closed stdout pipe");
+        super::close_fd(read_fd);
+        // SAFETY: write_fd is live and dup2 targets this probe's stdout.
+        assert_eq!(unsafe { libc::dup2(write_fd, libc::STDOUT_FILENO) }, 1);
+        super::close_fd(write_fd);
+
+        super::fail_thread_start(super::ThreadStart::StreamErrorDrain);
+        let result = super::run_session(
+            super::Options {
+                no_auto_detect: true,
+                ..super::Options::default()
+            },
+            thread_failure_command("trap '' HUP; printf 'x\\n'; exec /bin/sleep 30"),
+            true,
+        );
+        // Restore stdout before the test harness reports the probe result.
+        // SAFETY: saved_stdout is the live duplicate made above.
+        let restored_stdout = unsafe { libc::dup2(saved_stdout.as_raw_fd(), libc::STDOUT_FILENO) };
+        assert_eq!(restored_stdout, 1);
+        let error = thread_start_error(result);
+        let (_pid, group_gone, reaped) = failed_thread_child_is_gone_and_reaped();
+        let quiet_exit = if error.kind() == std::io::ErrorKind::BrokenPipe {
+            crate::cli::BROKEN_PIPE_EXIT_STATUS
+        } else {
+            1
+        };
+        eprintln!(
+            "quiet_exit={quiet_exit} group_gone={group_gone} reaped={reaped} error={:?}",
+            error.kind(),
+        );
+    }
+
+    #[test]
+    fn stream_error_drain_failed_start_keeps_141_and_cleans_child() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "stream_error_drain_thread_start_failure_probe",
+            "fail stream error drain start",
+            Duration::from_secs(12),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("quiet_exit=141 group_gone=true reaped=true error=BrokenPipe"),
+            "{printed}"
+        );
+        assert!(
+            !printed.contains("prismtty:")
+                && !printed.contains("Resource temporarily unavailable")
+                && !printed.contains("failed to spawn thread"),
+            "the ignored drain-start failure produced a diagnostic: {printed}"
         );
     }
 
