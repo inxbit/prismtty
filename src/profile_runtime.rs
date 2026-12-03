@@ -1365,6 +1365,10 @@ impl ProfileRuntime {
         if looks_like_prompt_detection_boundary(&self.last_output_line) {
             mark_tracked_prompt_after_exit(&mut line_state);
         }
+        // A prompt in the exit read's tail is no sighting for a later read.
+        if complete_popped_profile {
+            self.clear_pending_prompt();
+        }
         if complete_popped_profile && !matches!(line_state, UnfinishedOutputLine::Start) {
             // What this read left of the line begun after the exit is no
             // evidence for a later read; every byte a later read brings is.
@@ -5059,6 +5063,77 @@ mod tests {
         assert_one_cisco_frame(&runtime);
     }
 
+    // Bytes after the exit in the same read are no evidence, so a prompt
+    // there is no first sighting either: at the local shell a frame opens on
+    // two prompts that later reads bring, as on main and in one read.
+    #[test]
+    fn a_prompt_in_the_exit_read_is_no_sighting_for_a_later_read() {
+        let store = ProfileStore::builtin();
+        let one_frame = one_juniper_frame(&store, "ssh sw1");
+        let two_frames = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let mut typed_exit = one_frame.clone();
+        typed_exit.observe_input(b"exit\r");
+        let two_logouts = b"logout\r\nlogout\r\nlab@sw1> lab@sw1> ";
+
+        // Two prompts wholly in later reads still open the frame.
+        let mut runtime = one_frame.clone();
+        assert_eq!(
+            later_read_states(
+                &mut runtime,
+                &store,
+                &[b"logout\r\n", b"lab@sw1> ", b"lab@sw1> "]
+            ),
+            ["0:linux-unix", "0:linux-unix", "1:juniper"]
+        );
+        // Main ends one connection on two `logout` lines and stays on
+        // juniper, so the two `-:LLPP` cuts below compare with one read.
+        let mut runtime = two_frames.clone();
+        assert_eq!(
+            later_read_states(&mut runtime, &store, &[two_logouts]),
+            ["0:linux-unix"]
+        );
+
+        let cases: [(&str, &ProfileRuntime, &[&[u8]]); 5] = [
+            (
+                "one frame, -:LPP@16",
+                &one_frame,
+                &[&b"logout\r\nlab@sw1>"[..], b" lab@sw1> "],
+            ),
+            (
+                "two frames, -:CCPP@63",
+                &two_frames,
+                &[
+                    &b"Connection to sw1 closed.\r\nConnection to sw1 closed.\r\nlab@sw1> "[..],
+                    b"lab@sw1> ",
+                ],
+            ),
+            (
+                "one frame, typed exit",
+                &typed_exit,
+                &[&b"Connection to sw1 closed.\r\nlab@sw1> "[..], b"lab@sw1> "],
+            ),
+            (
+                "two frames, -:LLPP@24",
+                &two_frames,
+                &[&two_logouts[..24], &two_logouts[24..]],
+            ),
+            (
+                "two frames, -:LLPP@25",
+                &two_frames,
+                &[&two_logouts[..25], &two_logouts[25..]],
+            ),
+        ];
+        let wrong: Vec<String> = cases
+            .iter()
+            .filter_map(|(case, initial, reads)| {
+                let mut runtime = (*initial).clone();
+                let states = later_read_states(&mut runtime, &store, reads);
+                (states != ["0:linux-unix", "0:linux-unix"]).then(|| format!("{case}: {states:?}"))
+            })
+            .collect();
+        assert!(wrong.is_empty(), "{wrong:#?}");
+    }
+
     #[test]
     fn later_read_banner_evidence_survives_every_pair_of_cuts() {
         let store = ProfileStore::builtin();
@@ -5436,6 +5511,10 @@ mod tests {
             ("logout\r\n", format!("lab@sw1> {banner}")),
             ("logout\r\n", format!("hello world\r\n{banner}")),
             ("logout\r\n", format!("{banner}{banner}")),
+            ("logout\r\nlogout\r\n", format!("  {banner}")),
+            ("logout\r\nlogout\r\n", format!("lab@sw1> {banner}")),
+            ("logout\r\nlogout\r\n", format!("hello world\r\n{banner}")),
+            ("logout\r\nlogout\r\n", format!("{banner}{banner}")),
             ("logout\r\nConnection to sw1 closed.\r\n", banner.to_owned()),
             (
                 "logout\r\nConnection closed by foreign host.\r\n",
@@ -5530,8 +5609,9 @@ mod tests {
 
     /// With `later_window_from`, `output[start..]` is a parent prompt, and the
     /// detection window must hold the part of it that arrived after the read
-    /// that ended a connection (only its end where a detection cleared the
-    /// window), in place of the window of one read.
+    /// that ended a connection, in place of the window of one read. Where the
+    /// later reads begin after its `@` and before its `>`, the window holds
+    /// only what came after the later read that brought the `>`.
     fn assert_every_three_read_partition_matches_whole(
         store: &ProfileStore,
         case: &str,
@@ -5580,14 +5660,23 @@ mod tests {
                 let later_from = exit_read_end.expect("a connection ends").max(start);
                 let later = &output[later_from..];
                 if output[..later_from].contains('@') {
-                    // Later reads that begin inside `sw1> ` read as an IOS
-                    // user prompt. At the Junos frame that detection switches
-                    // nothing and clears the window, which keeps only what
-                    // came after it.
-                    assert!(
-                        later.ends_with(actual.3.as_str()),
-                        "{case}, cuts at bytes {first} and {second}: {:?}",
-                        actual.3
+                    // Later reads that begin inside `sw1` read as an IOS user
+                    // prompt. At the Junos frame the later read that brings
+                    // the `>` detects it, switches nothing and clears the
+                    // window, which keeps only what came after that read.
+                    let gt = output.find('>').expect("the prompt ends in `>`");
+                    let window_from = if later_from < gt {
+                        [first, second, bytes.len()]
+                            .into_iter()
+                            .find(|&end| end > gt)
+                            .expect("the last read ends after `>`")
+                    } else {
+                        later_from
+                    };
+                    assert_eq!(
+                        actual.3,
+                        &output[window_from..],
+                        "{case}, cuts at bytes {first} and {second}"
                     );
                 } else {
                     assert_eq!(
