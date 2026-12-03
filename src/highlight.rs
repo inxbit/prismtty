@@ -853,6 +853,25 @@ impl BenchmarkReport {
         report
     }
 
+    /// Each rule that hit a match error, with its place in [`Self::rules`].
+    /// Rules are only added to a report, so a place names the same rule for
+    /// as long as the report lasts.
+    fn rule_errors(&self) -> impl Iterator<Item = (usize, RuleErrorReport<'_>)> {
+        self.rules_with_errors()
+            .enumerate()
+            .filter(|(_index, (_rule, count, _last))| *count > 0)
+            .map(|(index, (rule, count, last))| {
+                (
+                    index,
+                    RuleErrorReport {
+                        description: &rule.description,
+                        count,
+                        last,
+                    },
+                )
+            })
+    }
+
     fn record(
         &mut self,
         identity: &RuleIdentity,
@@ -1298,6 +1317,12 @@ impl StreamingHighlighter {
     /// Returns the first rule that hit a PCRE2 runtime limit or other match error.
     pub(crate) fn first_rule_error(&self) -> Option<RuleErrorReport<'_>> {
         self.benchmark.first_rule_error()
+    }
+
+    /// Returns each rule that hit a PCRE2 runtime limit or other match error,
+    /// with a place that names it until the next configuration generation.
+    pub(crate) fn rule_errors(&self) -> impl Iterator<Item = (usize, RuleErrorReport<'_>)> {
+        self.benchmark.rule_errors()
     }
 
     /// Replaces the inner highlighter while preserving streaming and interactive state.

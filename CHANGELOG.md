@@ -6,6 +6,44 @@ All notable changes to PrismTTY are documented here.
 
 ### Security
 
+- Since 1.0.0, a process that could rename entries in the runtime directory,
+  or in a parent directory it could write to, could make a starting session or
+  `prismtty --reload` delete the files of another directory, or empty a file
+  through a hard link named after a starting session. Since 0.2.1,
+  `prismtty --reload` could also overwrite a file through a hard link named
+  `reload` or a replaced runtime directory, and replacing the runtime directory
+  could send a running session someone else's reload request. Each session now
+  checks the runtime directory and `pids.d` and keeps using those exact
+  directories while they exist, and PrismTTY writes PID files and the `reload`
+  marker only after creating them. Renaming or replacing an existing runtime
+  directory no longer redirects a running session. If that directory is
+  deleted, the session detects that on a later output chunk, not at once. While
+  the location cannot be used, it retries at most once per second and live
+  reload is unavailable. Once the session can check and use a directory created
+  in the same location, live reload can continue. On Linux, detection requires
+  the removed open directory to report a link count of zero; a file system that
+  keeps the count above zero is not covered.
+
+### Fixed
+
+- One rule message no longer hides the others. Once PrismTTY had named a rule
+  that a match error switched off, it named no other such rule in that
+  session, and it never gave the warning that a rule has spent five seconds
+  matching. Once it had given that warning, it named no rule that a match
+  error switched off. So the output decided which message you saw: up to 1.6.2
+  a long IPv6 zone hid the warning about a slow rule of your own. Versions
+  1.2.0 to 1.6.3 have the bug. Each rule that a match error switches off is
+  now named once, when the read, the drawing of held-back typing or the end of
+  stream that found the error is done. The output of that read now reaches the
+  terminal in front of the message; before, the message could come first. The
+  slow-rule warning is still given once, and one read can give both. A
+  successful reload starts the messages over. A message can still be lost when
+  PrismTTY itself is ended by a signal or when stderr cannot be written.
+
+## 1.6.3 - 2026-12-02
+
+### Security
+
 - Since 1.2.0, a rule file could raise PrismTTY's PCRE2 match or depth limit.
   A rule's own `(*LIMIT_MATCH=...)` or `(*LIMIT_DEPTH=...)` at the start of
   its pattern came after PrismTTY's, and PCRE2 used the later one. A rule that
@@ -24,23 +62,6 @@ All notable changes to PrismTTY are documented here.
   frees that memory each time it has searched a piece of output, and the same
   file peaked at about 25 MB. Rules that run with the JIT compiler are
   searched as before.
-- Since 1.0.0, a process that could rename entries in the runtime directory,
-  or in a parent directory it could write to, could make a starting session or
-  `prismtty --reload` delete the files of another directory, or empty a file
-  through a hard link named after a starting session. Since 0.2.1,
-  `prismtty --reload` could also overwrite a file through a hard link named
-  `reload` or a replaced runtime directory, and replacing the runtime directory
-  could send a running session someone else's reload request. Each session now
-  checks the runtime directory and `pids.d` and keeps using those exact
-  directories while they exist, and PrismTTY writes PID files and the `reload`
-  marker only after creating them. Renaming or replacing an existing runtime
-  directory no longer redirects a running session. If that directory is
-  deleted, the session detects that on a later output chunk, not at once. While
-  the location cannot be used, it retries at most once per second and live
-  reload is unavailable. Once the session can check and use a directory created
-  in the same location, live reload can continue. On Linux, detection requires
-  the removed open directory to report a link count of zero; a file system that
-  keeps the count above zero is not covered.
 
 ### Fixed
 

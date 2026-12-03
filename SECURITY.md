@@ -59,12 +59,13 @@ examples that preserve only the token shape needed to reproduce the issue.
   compiled: at start, and at a reload or a profile switch during a session,
   which is then ignored while the old rules stay. The heap limit is for one
   match of one rule. A rule that runs without the JIT compiler, by its own
-  `(*NO_JIT)` or because the JIT compiler refuses it, frees the memory of
-  its matches each time it has searched a piece of output, so a file of many
-  such rules does not hold it many times over (470 such rules, inside the
-  limits of 512 rules and 256 KiB of patterns, peaked at about 25 MB; about
-  2 GB before that change). Limit and other runtime match errors are counted
-  in rule telemetry and surfaced once per session.
+  `(*NO_JIT)` or because the JIT compiler refuses it, frees the memory of its
+  matches each time it has searched a piece of output, so a file of many such
+  rules does not hold it many times over (470 such rules, inside the limits of
+  512 rules and 256 KiB of patterns, peaked at about 25 MB; about 2 GB before
+  that change). Limit and other runtime match errors are counted in rule
+  telemetry, and each rule a match error switches off is named once between
+  successful reloads.
   These limits are defense in depth, not proof that every accepted pattern is
   cheap: expensive patterns (for example unanchored lookaheads such as
   `(?=.*foo)`) can still consume substantial CPU on long lines. PrismTTY also
