@@ -679,6 +679,55 @@ test('privacy scan checks the name of a PNG file with text once', () => {
   assert.equal(result.stdout.split(`${directory}/shot.png:embedded:`).length - 1, 1, result.stdout);
 });
 
+test('privacy scan checks addresses in tracked and untracked file names', () => {
+  const documentationIpv4 = ['192', '0', '2', '44'].join('.');
+  const documentationIpv6 = ['2001', 'db8', '', '44'].join(':');
+  let path = `notes-${privateAddress}.txt`;
+  let result = scanFiles({ [path]: `documentation router ${documentationIpv4}\n` });
+  assert.notEqual(result.status, 0, 'private address in a tracked name passed');
+  assert.match(result.stdout, ipv4Found);
+  assert.ok(result.stdout.includes(`${path}:embedded:`), result.stdout);
+  assert.equal(result.stdout.split(path).length - 1, 1, result.stdout);
+
+  path = `notes-[${uniqueLocalAddress}].txt`;
+  result = scanFiles({ [path]: `documentation router ${documentationIpv6}\n` }, { tracked: false });
+  assert.notEqual(result.status, 0, 'private address in an untracked name passed');
+  assert.match(result.stdout, ipv6Found);
+  assert.ok(result.stdout.includes(`${path}:embedded:`), result.stdout);
+  assert.equal(result.stdout.split(path).length - 1, 1, result.stdout);
+});
+
+test('privacy scan checks addresses in stored symbolic link targets', () => {
+  let result = scanFiles({}, { links: { 'router-link': privateAddress } });
+  assert.notEqual(result.status, 0, 'private address in a symbolic link target passed');
+  assert.match(result.stdout, ipv4Found);
+  assert.ok(result.stdout.includes(`router-link:embedded:${privateAddress}`), result.stdout);
+
+  result = scanFiles({}, { links: { 'router-link': uniqueLocalAddress } });
+  assert.notEqual(result.status, 0, 'private address in a symbolic link target passed');
+  assert.match(result.stdout, ipv6Found);
+  assert.ok(result.stdout.includes(`router-link:embedded:${uniqueLocalAddress}`), result.stdout);
+});
+
+test('privacy scan permits documentation addresses in file names and symbolic link targets', () => {
+  const documentationIpv4 = ['192', '0', '2', '44'].join('.');
+  const documentationIpv6 = ['2001', 'db8', '', '44'].join(':');
+  const result = scanFiles(
+    {
+      [`notes-${documentationIpv4}.txt`]: 'synthetic notes\n',
+      [`notes-[${documentationIpv6}].txt`]: 'synthetic notes\n',
+    },
+    {
+      links: {
+        'router-v4': documentationIpv4,
+        'router-v6': documentationIpv6,
+      },
+    },
+  );
+
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+});
+
 test('privacy scan does not follow a link out of the repository', () => {
   const outside = mkdtempSync(`${tmpdir()}/prismtty-privacy-outside-`);
   try {
@@ -770,6 +819,27 @@ test('privacy scan passes over a tracked PNG whose directory is now a file', () 
   );
 
   assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.doesNotMatch(result.stderr, /Traceback/);
+});
+
+test('privacy scan skips a tracked path that is now a directory and scans other files', () => {
+  const scanWithDirectory = (otherFiles) => scanFiles(
+    { 'tracked.bin': Buffer.from([0]), ...otherFiles },
+    {
+      afterStaging: (directory) => {
+        rmSync(`${directory}/tracked.bin`);
+        mkdirSync(`${directory}/tracked.bin`);
+      },
+    },
+  );
+
+  let result = scanWithDirectory({ 'notes.txt': 'synthetic notes\n' });
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  assert.doesNotMatch(result.stderr, /Traceback/);
+
+  result = scanWithDirectory({ 'router.txt': `router ${privateAddress}\n` });
+  assert.notEqual(result.status, 0, 'private address in another file passed');
+  assert.match(result.stdout, ipv4Found);
   assert.doesNotMatch(result.stderr, /Traceback/);
 });
 
