@@ -50,14 +50,14 @@ All notable changes to PrismTTY are documented here.
   after the echo counts at once, as before.
 - When the system refused to start one of PrismTTY's helper threads (out of
   threads or memory), PrismTTY ended with a panic message and exit status
-  101. If the command was already running, its process group was not ended
+  101. If the command was already running, its process group was not signaled
   first. Where its output reader had gone away (`| head`), a command that
   ignores the hangup signal was left running, and the quiet exit status 141
   was lost. A refused start is now handled like any other failed start. For
   the helpers that start with the session (signals, typed keys, window
-  resizes), PrismTTY ends the command's process group if the command already
-  runs, waits for it for up to four seconds, and reports the thread-start I/O
-  error with status 1 (in injected EAGAIN runs:
+  resizes), PrismTTY signals the command's process group if the command
+  already runs, waits for it for up to four seconds, and reports the
+  thread-start I/O error with status 1 (in injected EAGAIN runs:
   `I/O error: Resource temporarily unavailable`). For the helper that empties
   the command's output after a stream error, the session ends with the result
   it already had: in the `| head` case quietly with status 141. Without that
