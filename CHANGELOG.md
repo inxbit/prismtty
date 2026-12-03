@@ -2,6 +2,18 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Since 1.0.6, the generic profile colored the zone of a scoped IPv6 address
+  as a syslog severity when the interface name looked like a severity tag, so
+  the address did not appear in one color. Such zones now keep the address
+  color. Real syslog tags keep their severity colors at line start and after
+  whitespace, log-prefix colons and timestamps, including IOS XR four-part
+  tags. An IPv6 zone still holds at most 16 punctuation-led parts after its
+  first.
+
 ## 1.6.4 - 2026-12-02
 
 ### Security
