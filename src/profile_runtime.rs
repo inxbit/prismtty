@@ -5714,8 +5714,13 @@ mod tests {
         );
         runtime.observe_input(b"ssh sw9\r");
         assert_eq!(
-            later_read_states(&mut runtime, &store, &[b"sw1 closed.\r\nsw9#", b"\r\nsw9#"]),
-            ["0:linux-unix", "1:cisco"]
+            later_read_states(&mut runtime, &store, &[b"sw1 closed.\r\nsw9#"]),
+            ["0:linux-unix"]
+        );
+        assert!(runtime.pending_remote.is_some());
+        assert_eq!(
+            later_read_states(&mut runtime, &store, &[b"\r\nsw9#"]),
+            ["1:cisco"]
         );
     }
 
