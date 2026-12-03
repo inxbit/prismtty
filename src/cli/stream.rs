@@ -1,5 +1,5 @@
 use std::cmp::Reverse;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
 use std::os::fd::RawFd;
 #[cfg(any(target_os = "linux", test))]
@@ -590,7 +590,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     }
     prepare_layout_state(&mut session, &chunk_filter, &first_chunk);
     session.push(writer, &trace, &first_chunk)?;
-    if let Some(warning) = session.slow_rule_warning() {
+    while let Some(warning) = session.slow_rule_warning() {
         super::diagnostic(format_args!("{warning}"));
     }
     if let Some(reason) = should_flush_input_echo(
@@ -725,7 +725,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         }
         prepare_layout_state(&mut session, &chunk_filter, &chunk);
         session.push(writer, &trace, &chunk)?;
-        if let Some(warning) = session.slow_rule_warning() {
+        while let Some(warning) = session.slow_rule_warning() {
             super::diagnostic(format_args!("{warning}"));
         }
         if let Some(reason) = should_flush_input_echo(
@@ -767,6 +767,10 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         session.push(writer, &trace, &AnsiChunk::new(trailing))?;
     }
     session.finish(writer, &trace)?;
+    // A last line with no newline is matched only now.
+    while let Some(warning) = session.slow_rule_warning() {
+        super::diagnostic(format_args!("{warning}"));
+    }
     writer.flush()?;
     session.report_current();
 
@@ -886,6 +890,9 @@ struct HighlightSession<'a> {
     rule_identities: RuleIdentityRegistry,
     rejected_profile_sets: VecDeque<Vec<String>>,
     slow_rule_warned: bool,
+    /// The places (`StreamingHighlighter::rule_errors`) of the rules whose
+    /// match error has been reported.
+    reported_rule_errors: HashSet<usize>,
     #[cfg(any(target_os = "linux", test))]
     child_exit_seen: Option<Arc<AtomicBool>>,
 }
@@ -941,6 +948,7 @@ impl<'a> HighlightSession<'a> {
             rule_identities,
             rejected_profile_sets: VecDeque::new(),
             slow_rule_warned: false,
+            reported_rule_errors: HashSet::new(),
             #[cfg(any(target_os = "linux", test))]
             child_exit_seen: None,
         })
@@ -1056,6 +1064,7 @@ impl<'a> HighlightSession<'a> {
         self.rejected_profile_sets.clear();
         self.streaming.replace_highlighter_generation(highlighter);
         self.slow_rule_warned = false;
+        self.reported_rule_errors.clear();
         Ok(())
     }
 
@@ -1090,25 +1099,32 @@ impl<'a> HighlightSession<'a> {
         Ok(())
     }
 
-    /// One-time warning naming the slowest rule once its cumulative matching
-    /// time crosses [`SLOW_RULE_WARN_THRESHOLD`]. A pathological (usually
-    /// imported) regex degrades throughput so badly it reads as a hang; naming
-    /// the rule points the user at `--benchmark` instead of stalling silently.
+    /// The next rule warning not given yet. Each rule that a match error
+    /// switched off is named once, and then comes the one-time warning naming
+    /// the slowest rule once its cumulative matching time crosses
+    /// [`SLOW_RULE_WARN_THRESHOLD`]. A pathological (usually imported) regex
+    /// degrades throughput so badly it reads as a hang; naming the rule points
+    /// the user at `--benchmark` instead of stalling silently. One read can
+    /// call for several warnings, so call this until it returns `None`.
     fn slow_rule_warning(&mut self) -> Option<String> {
         self.slow_rule_warning_at(SLOW_RULE_WARN_THRESHOLD)
     }
 
     fn slow_rule_warning_at(&mut self, threshold: Duration) -> Option<String> {
-        if self.slow_rule_warned {
-            return None;
-        }
-        if let Some(rule) = self.streaming.first_rule_error() {
-            self.slow_rule_warned = true;
+        let unreported = self
+            .streaming
+            .rule_errors()
+            .find(|(index, _rule)| !self.reported_rule_errors.contains(index));
+        if let Some((index, rule)) = unreported {
+            self.reported_rule_errors.insert(index);
             let description = escape_untrusted(rule.description);
             let error = escape_untrusted(rule.last.unwrap_or("PCRE2 match error"));
             return Some(format!(
                 "prismtty: rule '{description}' stopped after a bounded regex match error: {error} (inspect with --benchmark)"
             ));
+        }
+        if self.slow_rule_warned {
+            return None;
         }
         let rule = self.streaming.slowest_rule()?;
         if rule.duration < threshold {
@@ -2402,6 +2418,7 @@ mod tests {
 
         write_config("f#0000ff");
         session.slow_rule_warned = true;
+        session.reported_rule_errors.insert(0);
         session
             .reload_with_store(
                 &mut rendered,
@@ -2411,7 +2428,7 @@ mod tests {
             )
             .expect("valid reload succeeds");
         assert!(
-            !session.slow_rule_warned,
+            !session.slow_rule_warned && session.reported_rule_errors.is_empty(),
             "new generation may emit a fresh warning"
         );
         rendered.clear();
@@ -4908,6 +4925,186 @@ mod tests {
             .push(&mut writer, &trace, &chunk)
             .expect("push succeeds");
         assert!(fresh.slow_rule_warning().is_none());
+    }
+
+    /// A rule file where a line of `a` and a line of `b` each make one rule
+    /// hit its match limit, for a session to load and reload.
+    fn pathological_rules_config() -> tempfile::NamedTempFile {
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(
+            config.path(),
+            "rules:\n  - description: first pathological rule\n    regex: '^(a+)+$'\n    \
+             color: f#ff0000\n  - description: second pathological rule\n    \
+             regex: '^(b+)+$'\n    color: f#00ff00\n",
+        )
+        .expect("config writes");
+        config
+    }
+
+    fn pathological_rules_session(
+        options: &crate::cli::args::Options,
+    ) -> super::HighlightSession<'_> {
+        super::HighlightSession::new(
+            options,
+            crate::profiles::ProfileStore::builtin(),
+            false,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds")
+    }
+
+    /// 8 KiB of `letter`, then `!`: one of the pathological rules runs out
+    /// of its match limit on it.
+    fn pathological_line(letter: u8) -> crate::highlight::AnsiChunk {
+        let mut line = vec![letter; 8 * 1024];
+        line.extend_from_slice(b"!\n");
+        crate::highlight::AnsiChunk::new(line)
+    }
+
+    /// Every rule warning the session gives now, with the slow-rule
+    /// threshold at `threshold`.
+    fn rule_warnings(
+        session: &mut super::HighlightSession<'_>,
+        threshold: std::time::Duration,
+    ) -> Vec<String> {
+        std::iter::from_fn(|| session.slow_rule_warning_at(threshold)).collect()
+    }
+
+    // A rule that a match error switches off is named once, and each such
+    // rule is named. The warning about a slow rule is a message of its own:
+    // a match error does not silence it.
+    #[test]
+    fn a_match_error_does_not_silence_another_rule_or_the_slow_rule_warning() {
+        let config = pathological_rules_config();
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let mut session = pathological_rules_session(&options);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut writer = Vec::new();
+        let never = std::time::Duration::MAX;
+
+        session
+            .push(&mut writer, &trace, &pathological_line(b'a'))
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, never);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "prismtty: rule 'first pathological rule' stopped after a bounded regex match error: "
+            ),
+            "{warnings:?}"
+        );
+        // The rule is off now, and the same line again names nothing.
+        session
+            .push(&mut writer, &trace, &pathological_line(b'a'))
+            .expect("push succeeds");
+        assert_eq!(rule_warnings(&mut session, never), Vec::<String>::new());
+
+        session
+            .push(&mut writer, &trace, &pathological_line(b'b'))
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, never);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "prismtty: rule 'second pathological rule' stopped after a bounded regex match error: "
+            ),
+            "{warnings:?}"
+        );
+
+        let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("matching; a slow regex is degrading throughput"),
+            "{warnings:?}"
+        );
+        assert_eq!(
+            rule_warnings(&mut session, std::time::Duration::ZERO),
+            Vec::<String>::new(),
+            "the slow-rule warning fires once"
+        );
+    }
+
+    // The other order: a slow-rule warning given first does not silence a
+    // match error that comes after it.
+    #[test]
+    fn the_slow_rule_warning_does_not_silence_a_match_error() {
+        let config = pathological_rules_config();
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let mut session = pathological_rules_session(&options);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut writer = Vec::new();
+
+        session
+            .push(
+                &mut writer,
+                &trace,
+                &crate::highlight::AnsiChunk::from_slice(b"status up\n"),
+            )
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].contains("matching; a slow regex is degrading throughput"),
+            "{warnings:?}"
+        );
+
+        session
+            .push(&mut writer, &trace, &pathological_line(b'a'))
+            .expect("push succeeds");
+        let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(
+            warnings[0].starts_with(
+                "prismtty: rule 'first pathological rule' stopped after a bounded regex match error: "
+            ),
+            "{warnings:?}"
+        );
+    }
+
+    // One read can give both messages, the match error first. A reload
+    // starts a new generation, whose rules are tried, named and timed anew.
+    #[test]
+    fn one_read_can_give_a_match_error_and_the_slow_rule_warning() {
+        let config = pathological_rules_config();
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let mut session = pathological_rules_session(&options);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut writer = Vec::new();
+
+        for generation in ["first", "reloaded"] {
+            session
+                .push(&mut writer, &trace, &pathological_line(b'a'))
+                .expect("push succeeds");
+            let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+            assert_eq!(warnings.len(), 2, "{generation}: {warnings:?}");
+            assert!(
+                warnings[0].starts_with(
+                    "prismtty: rule 'first pathological rule' stopped after a bounded regex match error: "
+                ),
+                "{generation}: {warnings:?}"
+            );
+            assert!(
+                warnings[1].contains("matching; a slow regex is degrading throughput"),
+                "{generation}: {warnings:?}"
+            );
+            session
+                .reload_with_store(
+                    &mut writer,
+                    &trace,
+                    crate::profiles::ProfileStore::builtin(),
+                    &[],
+                )
+                .expect("reload succeeds");
+        }
     }
 
     #[test]

@@ -63,6 +63,19 @@ All notable changes to PrismTTY are documented here.
   they are led by `.`. The rule's pattern is 5 bytes longer, so a
   configuration of your own that fit beside the generic profile with fewer
   than 5 bytes to spare no longer fits.
+- One rule message no longer hides the others. Once PrismTTY had named a rule
+  that a match error switched off, it named no other such rule in that
+  session, and it never gave the warning that a rule has spent five seconds
+  matching. Once it had given that warning, it named no rule that a match
+  error switched off. So the output decided which message you saw: the long
+  IPv6 zone above hid the warning about a slow rule of your own. Versions
+  1.2.0 to 1.6.2 have the bug. Each rule that a match error switches off is
+  now named once, also when the error comes on a last line that has no
+  newline, which was never reported. The slow-rule warning is still given
+  once, and one read can give both. A successful reload starts both over, as
+  before. The messages read as before and go to stderr: a program that pipes
+  PrismTTY's stderr and does not read it holds up the output once that pipe is
+  full, which a rule file with hundreds of failing rules can now do.
 
 ### Release and QA
 
