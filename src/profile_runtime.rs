@@ -5687,6 +5687,39 @@ mod tests {
     }
 
     #[test]
+    fn paid_close_evidence_counts_a_prompt_after_the_paid_line_once() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh sw1");
+        // Controls, the same before the filter: the prompt after the paid
+        // line, in the read that completes it, is a first sighting and the
+        // next one opens the device.
+        assert_eq!(
+            later_read_states(
+                &mut initial.clone(),
+                &store,
+                &[
+                    b"logout\r\n",
+                    b"Connection to sw1 closed.\r\nsw1#\r\n",
+                    b"sw1#\r\n"
+                ]
+            ),
+            ["0:linux-unix", "0:linux-unix", "1:cisco"]
+        );
+        // A connection typed after the close line began: the begun line
+        // still pays, the typed attempt stays, and its prompt counts.
+        let mut runtime = initial.clone();
+        assert_eq!(
+            later_read_states(&mut runtime, &store, &[b"logout\r\n", b"Connection to "]),
+            ["0:linux-unix", "0:linux-unix"]
+        );
+        runtime.observe_input(b"ssh sw9\r");
+        assert_eq!(
+            later_read_states(&mut runtime, &store, &[b"sw1 closed.\r\nsw9#", b"\r\nsw9#"]),
+            ["0:linux-unix", "1:cisco"]
+        );
+    }
+
+    #[test]
     fn marker_tail_an_exit_read_contributes_no_banner_bytes() {
         let store = ProfileStore::builtin();
         let three_juniper_frames = || {
