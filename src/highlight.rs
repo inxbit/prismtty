@@ -7329,7 +7329,7 @@ rules:
     }
 
     #[test]
-    fn heap_limit_error_quarantines_and_names_the_rule_once() {
+    fn heap_limit_error_quarantines_the_rule_and_records_one_error() {
         let regex = format!("(*NO_JIT){}(?<r>a(?&r)?b)", "()".repeat(5_000));
         let config = PrismConfig::from_chromaterm_yaml(&format!(
             "rules:\n  - description: bounded interpreter heap\n    regex: '{regex}'\n    color: bold\n"
