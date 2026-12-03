@@ -345,8 +345,8 @@ session is ending; a later recorded one does not replace it. If none is
 recorded by that check, PrismTTY gives the signals back to their previous
 actions, except for the formerly default macOS stop actions described below.
 Give-back and any reinstallation of PrismTTY's handlers each use one `sigaction`
-per signal, so a signal during either transition can take the action being
-installed or reach PrismTTY's handler. The installed action is normally the
+per signal, so a signal during either transition can take the given-back
+action or reach PrismTTY's handler. The given-back action is normally the
 previous action, with the same macOS stop-action exception. SIGUSR1 and SIGUSR2
 are given back last and never once such a signal is recorded. When such a
 signal is recorded just after they were given back, PrismTTY first puts its
@@ -363,9 +363,11 @@ An inherited ignored action remains ignored, and an inherited caught handler
 can still run with its own mask and behavior. A direct continue makes PrismTTY
 recheck raw mode and terminal size but is not forwarded to the wrapped
 command. Several continues can coalesce into one such recheck. One continue
-sent after both PrismTTY and its command have been observed stopped resumes the
-supervised stop; a continue delivered before or across the stop may require
-another continue.
+sent after both PrismTTY and its command have been observed stopped normally
+resumes the supervised stop. macOS can report a stop a moment before the
+process is suspended; a continue sent in that moment can be lost by the system,
+and another continue then resumes it. A continue delivered before or across
+the stop may also require another continue.
 
 On macOS, when SIGTSTP, SIGTTIN or SIGTTOU was inherited with its default
 action, PrismTTY leaves a small caught handler after the session instead of

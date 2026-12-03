@@ -40,6 +40,12 @@ const HEARTBEAT_FREEZE_WINDOW: Duration = Duration::from_millis(160);
 /// starts outside that window is not truncated and the whole transition can
 /// be asserted.
 const POST_EXEC_SETTLE: Duration = Duration::from_millis(2000);
+/// macOS can report a stop that a process raised itself (the wrapper's
+/// supervised stop) a moment before the process is suspended, and a continue
+/// sent in that moment is lost: the process stays suspended until another
+/// continue. A test that sends one continue waits this long after it has seen
+/// the stop.
+const OBSERVED_STOP_SETTLE: Duration = Duration::from_millis(50);
 
 struct PtyChildGuard {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -1783,6 +1789,7 @@ fn foreground_stop_near_teardown_does_not_strand_the_wrapper() {
             process_is_stopped(pid) || !process_exists(pid)
         });
         if process_is_stopped(pid) {
+            thread::sleep(OBSERVED_STOP_SETTLE);
             // SAFETY: target is the exact stopped wrapper.
             unsafe {
                 libc::kill(pid, libc::SIGCONT);
@@ -1980,7 +1987,6 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
         .expect("resize outer PTY while wrapper is stopped");
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    let progress_after_continue = resumed_lines(&progress_path);
     assert!(
         wait_for_condition(Duration::from_secs(5), is_raw),
         "ptty did not reapply raw mode after SIGCONT"
@@ -1991,6 +1997,7 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
         }),
         "resized PTY was not propagated after the wrapper resumed"
     );
+    let progress_after_continue = resumed_lines(&progress_path);
     assert!(
         wait_for_condition(Duration::from_secs(2), || {
             resumed_lines(&progress_path) > progress_after_continue

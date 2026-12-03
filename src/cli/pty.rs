@@ -165,9 +165,9 @@ const END_LIMIT: Duration = Duration::from_secs(4);
 ///
 /// An End recorded before `stop`'s final check is taken by the watcher or by
 /// `stop`. Give-back and any reinstallation each use one `sigaction` per
-/// signal, so another signal can take the action being installed or the
-/// session handler in between. That installed action is normally the previous
-/// action, with the macOS post-session stop exception above. SIGUSR1 and
+/// signal, so another signal can take the given-back action or the session
+/// handler in between. The given-back action is normally the previous action,
+/// with the macOS post-session stop exception above. SIGUSR1 and
 /// SIGUSR2 are given back last, and never once an End is recorded (see
 /// `MessageGate`). A
 /// handler that records only after the final check has no taker; that End
@@ -3929,9 +3929,13 @@ impl SessionSignalWatcher {
                     // Shutdown or an End can let the source finish and close
                     // its reader before this wake is written. A normal join
                     // confirms that the closed reader completed the wake.
+                    // The join is bounded only because dropping the source at
+                    // the end of `handle_session_signals` is the one place
+                    // that closes the reader: every blocking call of the
+                    // watcher is behind it by then.
                     if let Some(thread) = self.thread.take() {
                         if thread.join().is_err() {
-                            self.failure.begin(error);
+                            self.failure.begin(io::Error::other(WATCHER_PANIC_MESSAGE));
                         }
                         joined = true;
                     } else {
@@ -4099,6 +4103,8 @@ fn cleanup_child_after_watcher_failure(
     terminal_session.stop().unwrap_or(cleanup_error).into()
 }
 
+const WATCHER_PANIC_MESSAGE: &str = "signal watcher stopped unexpectedly (panic)";
+
 fn handle_session_signals(
     mut source: impl SessionSignalSource,
     shutdown: &AtomicBool,
@@ -4147,7 +4153,7 @@ fn run_session_signal_watcher(
     let error = match result {
         Ok(Ok(())) => return,
         Ok(Err(error)) => error,
-        Err(_) => io::Error::other("signal watcher stopped unexpectedly (panic)"),
+        Err(_) => io::Error::other(WATCHER_PANIC_MESSAGE),
     };
     failure.begin(error);
     #[cfg(test)]
@@ -5159,6 +5165,21 @@ mod tests {
         printed
     }
 
+    /// Some developer machines run security tooling that continues a freshly
+    /// executed process when it stops (see `POST_EXEC_SETTLE` in
+    /// tests/pty_signals.rs; measured here up to about half a second after
+    /// the start). A probe that stops itself waits this long first, so that
+    /// only its parent continues it.
+    #[cfg(target_os = "macos")]
+    const PROBE_STOP_SETTLE: Duration = Duration::from_millis(2000);
+
+    /// macOS can report a stop that a process raised itself a moment before
+    /// the process is suspended, and a continue sent in that moment is lost:
+    /// the process stays suspended until another continue. The parent sends
+    /// its one continue only after this wait.
+    #[cfg(target_os = "macos")]
+    const OBSERVED_STOP_SETTLE: Duration = Duration::from_millis(50);
+
     #[cfg(target_os = "macos")]
     static CAUGHT_SIGCONT_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
@@ -5186,6 +5207,7 @@ mod tests {
         let Some(state) = probe_state("sigcont_disposition_probe") else {
             return;
         };
+        std::thread::sleep(PROBE_STOP_SETTLE);
         CAUGHT_SIGCONT_COUNT.store(0, Ordering::SeqCst);
         super::DIRECT_CONTINUE_COUNT.store(0, Ordering::SeqCst);
         let action = match state.as_str() {
@@ -5258,6 +5280,7 @@ mod tests {
         if probe_state("sigcont_stopped_probe_that_never_finishes").is_none() {
             return;
         }
+        std::thread::sleep(PROBE_STOP_SETTLE);
         std::thread::spawn(|| {
             std::thread::sleep(Duration::from_secs(2));
             // SAFETY: this test-only last resort prevents a red-run child
@@ -5373,6 +5396,7 @@ mod tests {
                 String::from_utf8_lossy(&stderr_bytes)
             );
         } else if stopped {
+            std::thread::sleep(OBSERVED_STOP_SETTLE);
             // SAFETY: pid is the exact stopped child and this is the one
             // supported continue sent after observed stopped status.
             unsafe {
@@ -5488,7 +5512,7 @@ mod tests {
             "wrong bounded failure: {message}"
         );
         assert!(
-            started.elapsed() < Duration::from_secs(1),
+            started.elapsed() < PROBE_STOP_SETTLE + Duration::from_secs(1),
             "probe completion limit was not enforced: {:?}",
             started.elapsed()
         );
@@ -6875,6 +6899,17 @@ mod tests {
         );
         if state == "end" {
             super::PENDING_END.record(libc::SIGTERM);
+        } else if state == "panic" {
+            // The reader is closed now. Put a thread that panicked outside
+            // the watcher's own catch in the place of the finished one.
+            let finished = watcher.thread.take().expect("watcher thread");
+            finished.join().expect("source finished without a panic");
+            let panicked = std::thread::spawn(|| panic!("injected watcher panic"));
+            assert!(
+                holds_within(Duration::from_secs(2), || panicked.is_finished()),
+                "injected panic did not finish"
+            );
+            watcher.thread = Some(panicked);
         }
 
         let error = watcher.stop();
@@ -6895,6 +6930,16 @@ mod tests {
         let printed = run_probe("shutdown_wake_epipe_probe", "failure");
         assert!(
             printed.contains("stored watcher failure") && !printed.contains("Broken pipe"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_reports_a_watcher_panic_as_a_panic() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "panic");
+        assert!(
+            printed.contains("signal watcher stopped unexpectedly (panic)")
+                && !printed.contains("Broken pipe"),
             "{printed}"
         );
     }

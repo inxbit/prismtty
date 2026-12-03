@@ -32,12 +32,14 @@ All notable changes to PrismTTY are documented here.
   deadline is unchanged.
 
   One SIGCONT sent after both PrismTTY and its command have been observed
-  stopped resumes the supervised stop. A continue delivered before or across
-  the stop can require another continue. Continue observation and raw-mode
-  restoration remain asynchronous, so input can still echo or a canonical
-  read can occur during the cooked interval. A caller's caught handler and
-  signal mask can delay delivery, and PrismTTY does not make that handler
-  safe.
+  stopped normally resumes the supervised stop. macOS can report a stop a
+  moment before the process is suspended; a continue sent in that moment can
+  be lost by the system, and another continue then resumes it. A continue
+  delivered before or across the stop can also require another continue.
+  Continue observation and raw-mode restoration remain asynchronous, so input
+  can still echo or a canonical read can occur during the cooked interval. A
+  caller's caught handler and signal mask can delay delivery, and PrismTTY
+  does not make that handler safe.
 
   For a formerly default SIGTSTP, SIGTTIN or SIGTTOU, macOS now keeps a small
   caught stop handler after the session. It raises SIGSTOP, so it also stops
