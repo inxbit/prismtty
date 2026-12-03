@@ -7113,6 +7113,7 @@ mod tests {
 
     #[test]
     fn watcher_failure_after_child_registration_probe() {
+        use std::io::Read;
         use std::os::fd::AsRawFd;
 
         if probe_state("watcher_failure_after_child_registration_probe").is_none() {
@@ -7157,9 +7158,47 @@ mod tests {
         let mut watcher =
             super::SessionSignalWatcher::start(Arc::clone(&raw_mode), true).expect("watcher");
 
-        let (mut child, _child_pty) = spawn_command("sh", &["-c", "trap '' HUP; sleep 30"]);
+        let (mut child, child_pty) =
+            spawn_command("sh", &["-c", "trap '' HUP; echo ready; sleep 30"]);
         let child_pid = child.process_id().expect("child pid") as libc::pid_t;
         super::set_forward_child_pid(child_pid);
+
+        let mut child_output = child_pty
+            .master
+            .try_clone_reader()
+            .expect("child PTY reader");
+        let (ready_sender, ready_receiver) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut output = Vec::new();
+            let mut buffer = [0; 64];
+            loop {
+                match child_output.read(&mut buffer) {
+                    Ok(0) => break,
+                    Ok(read) => {
+                        output.extend_from_slice(&buffer[..read]);
+                        if output
+                            .windows(b"ready".len())
+                            .any(|window| window == b"ready")
+                        {
+                            let _ = ready_sender.send(true);
+                            return;
+                        }
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(_) => break,
+                }
+            }
+            let _ = ready_sender.send(false);
+        });
+        // If readiness times out, the reader may remain blocked until this
+        // isolated probe process exits.
+        assert!(
+            matches!(
+                ready_receiver.recv_timeout(Duration::from_secs(2)),
+                Ok(true)
+            ),
+            "child did not report readiness within 2 seconds of installing its hangup trap"
+        );
 
         let closable = super::RAW_MODE_SIGNAL_PIPE.disarm();
         assert!(closable, "no signal handler was in flight");
@@ -7177,16 +7216,14 @@ mod tests {
             "watcher stored no error"
         );
         let observed = watcher.failure_error().expect("watcher error");
-        let returned = super::cleanup_child_on_err::<(), _>(Err(observed), &mut child)
+        super::cleanup_child_on_err::<(), _>(Err(observed), &mut child)
             .expect_err("failure remains an error");
-        let joined = watcher.stop().unwrap_or(returned);
+        let joined = watcher.stop().expect("watcher stop returned no error");
         let restored = super::terminal_attrs(terminal.as_raw_fd()).expect("terminal attrs");
         let cooked = restored.c_lflag & (libc::ICANON | libc::ECHO)
             == terminal_state.original.c_lflag & (libc::ICANON | libc::ECHO);
-        // The watcher's failure path kills the group and the cleanup reaps
-        // its leader. Another killed member stays in the group until its new
-        // parent reaps it: on Linux runners it was still there at this point
-        // and gone microseconds later.
+        // On Linux runners the group was still signalable immediately after
+        // cleanup and gone at the next check.
         let child_gone = holds_within(Duration::from_secs(2), || {
             !super::process_group_exists(child_pid)
         });
@@ -7202,7 +7239,7 @@ mod tests {
         let (status, printed, timed_out) = run_ending_probe_within(
             "watcher_failure_after_child_registration_probe",
             "active EOF",
-            Duration::from_secs(10),
+            Duration::from_secs(12),
         );
         assert!(!timed_out && status.success(), "{status:?} {printed}");
         assert!(
