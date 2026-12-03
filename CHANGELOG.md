@@ -21,9 +21,105 @@ All notable changes to PrismTTY are documented here.
   line; one read of the same bytes did not take it as one. If the client never
   prints its close line, or a device or program on it printed the `logout`, the
   next close line is taken as the missing one; when that was the outer
-  connection's own close, its colors stay. Versions 0.2.1 to 1.6.4 have the bug
+  connection's own close, its colors stay. Versions 0.2.1 to 1.6.6 have the bug
   (1.6.2 measured, the earlier ones read from their code); up to 1.1.1 any
   close line did it, for two nested devices with different colors.
+
+## 1.6.6 - 2026-12-03
+
+### Fixed
+
+- Since 1.3.0 on macOS, a SIGCONT delivered while PrismTTY's session handler
+  was in flight or being removed could end the wrapper by signal 19 or leave
+  it stopped while it appeared to be running. Since 1.2.0, a SIGTSTP,
+  SIGTTIN or SIGTTOU delivered near the end of a session could also take the
+  default action during handler give-back, losing the requested stop or
+  ending the wrapper. PrismTTY now leaves the inherited SIGCONT action
+  unchanged and observes delivered continues with kqueue. An inherited
+  ignored action remains ignored through the wrapped command's exec, and an
+  inherited caught handler can still run. Direct continues recheck raw mode
+  and terminal size but are not forwarded to the wrapped command; several
+  deliveries can coalesce into one recheck. Each macOS PTY session uses one
+  additional close-on-exec descriptor for the kqueue.
+
+  On its ordinary path, a watcher-source failure prevents or cleans up the
+  child, retries cooked restoration, joins the watcher and returns the first
+  source error; an End published separately can decide the result instead. Its
+  last resort exits 1 after eight seconds. It cannot run while a process-wide
+  SIGSTOP holds the process, and fires on resume if the deadline passed. If it
+  fires first, PrismTTY can leave a registered child. If it fires while spawn
+  has forked but has not returned a pid, that unregistered child cannot be
+  targeted and can remain until its own terminal or parent-loss behavior ends
+  it. If every terminal restore fails or one never returns, terminal mode
+  remains unknown and can be raw. The ordinary four-second ending-signal
+  deadline is unchanged.
+
+  Normally, one SIGCONT sent after both PrismTTY and its command have been
+  observed stopped resumes the supervised stop. macOS can report a stop a
+  moment before the process is suspended; a continue sent in that moment can
+  be lost by the system, and another continue then resumes it. A continue
+  delivered before or across the stop can also require another continue.
+  Continue observation and raw-mode restoration remain asynchronous, so input
+  can still echo or a canonical read can occur during the cooked interval. A
+  caller's caught handler and signal mask can delay delivery, and PrismTTY
+  does not make that handler safe.
+
+  For a formerly default SIGTSTP, SIGTTIN or SIGTTOU, macOS now keeps a small
+  caught stop handler after the session. It raises SIGSTOP, so it also stops
+  orphaned process groups, a waiter sees SIGSTOP rather than the original
+  signal, repeated deliveries can stop more than once, and SA_RESTART can
+  change an interrupted call's result. The caught action remains after an
+  in-process `cli::run` returns and is inherited by a later fork until exec.
+  Checked on macOS 15 on Apple silicon and on x86-64, and on macOS 26 on
+  Apple silicon. Other macOS versions, and macOS 26 on x86-64, have not been
+  verified for this change.
+
+### Release and QA
+
+- The `a_job_left_behind_keeps_the_colors_until_it_is_gone` test now waits for
+  a second foreground read before requiring local colors to return. A sampled
+  read that also drains its command line can credit an older pending line, and
+  the product does not promise credit to the new command in that read. No
+  product behavior changed.
+
+## 1.6.5 - 2026-12-03
+
+### Fixed
+
+- Since 1.2.0, when more than one rule hit a bounded regex match error in a
+  `profiles test` fixture, the command named only the first and stopped before
+  writing the rendered bytes from the operation that found it or anything
+  later. It now writes the whole rendered fixture, then fails once and names
+  each rule once in rule order with the same message a session uses. A match
+  error still switches that rule off for the rest of the fixture, and a line
+  longer than 64 KiB is still split across fixture chunks.
+- Since 1.0.6, the generic profile colored the zone of a scoped IPv6 address
+  as a syslog severity when the interface name looked like a severity tag.
+  Since 1.0.8, which colors IPv6 addresses, that split such an address into
+  two colors. Such zones now keep the address color. Real syslog tags keep
+  their severity colors at line start and after whitespace, log-prefix colons
+  and timestamps, including IOS XR four-part tags. An IPv6 zone still holds at
+  most 16 punctuation-led parts after its first.
+- In 1.6.3 and 1.6.4, a custom rule that started with a PCRE2 assertion could
+  be refused when quoted text inside it looked like a resource limit setting.
+  Quoted `(*NO_JIT)` text there could also make the rule use the interpreter
+  when the JIT compiler was available. The leading-item scan now stops at
+  syntax that cannot be a PCRE2 start item. An actual leading match, depth,
+  recursion or heap setting above PrismTTY's own limit is still refused.
+
+### Release and QA
+
+- The privacy scan no longer ends in a traceback when a tracked path in its
+  binary-file pass has become a directory or is a checked-out submodule.
+  Versions 1.3.13 to 1.6.4 have the bug. A non-regular entry is now closed and
+  skipped, and the other files still decide the result. The scan also finds
+  an address outside the documentation ranges in the name of any tracked or
+  untracked nonignored file, and in the stored target of a tracked symbolic
+  link. IPv4 addresses in tracked names and link targets passed from 0.2.6 to
+  1.6.4, and IPv6 addresses passed from 1.2.0 to 1.6.4. Documentation-range
+  addresses remain allowed. A symbolic link is still never followed, a link
+  in place of a parent directory still makes the path unreadable, and ignored
+  untracked paths are still outside the scan.
 
 ## 1.6.4 - 2026-12-02
 
