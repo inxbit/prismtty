@@ -58,13 +58,14 @@ examples that preserve only the token shape needed to reproduce the issue.
   PrismTTY's own at the start of its pattern is refused when its rules are
   compiled: at start, and at a reload or a profile switch during a session,
   which is then ignored while the old rules stay. The heap limit is for one
-  match of one rule: a rule that colors its whole match and runs without the
-  JIT compiler keeps the memory of its largest match for as long as its
-  rules stay loaded, so many such rules together can still hold a lot of
-  memory (about 2 GB was measured with 470 rules, inside the limits of 512
-  rules and 256 KiB of patterns). Limit and other runtime match errors are
-  counted in rule telemetry, and each rule a match error switches off is named
-  once between successful reloads.
+  match of one rule. A rule that runs without the JIT compiler, by its own
+  `(*NO_JIT)` or because the JIT compiler refuses it, frees the memory of its
+  matches each time it has searched a piece of output, so a file of many such
+  rules does not hold it many times over (470 such rules, inside the limits of
+  512 rules and 256 KiB of patterns, peaked at about 25 MB; about 2 GB before
+  that change). Limit and other runtime match errors are counted in rule
+  telemetry, and each rule a match error switches off is named once between
+  successful reloads.
   These limits are defense in depth, not proof that every accepted pattern is
   cheap: expensive patterns (for example unanchored lookaheads such as
   `(?=.*foo)`) can still consume substantial CPU on long lines. PrismTTY also

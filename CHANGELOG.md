@@ -4,6 +4,24 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- One rule message no longer hides the others. Once PrismTTY had named a rule
+  that a match error switched off, it named no other such rule in that
+  session, and it never gave the warning that a rule has spent five seconds
+  matching. Once it had given that warning, it named no rule that a match
+  error switched off. So the output decided which message you saw: up to 1.6.2
+  a long IPv6 zone hid the warning about a slow rule of your own. Versions
+  1.2.0 to 1.6.3 have the bug. Each rule that a match error switches off is
+  now named once, when the read, the drawing of held-back typing or the end of
+  stream that found the error is done. The output of that read now reaches the
+  terminal in front of the message; before, the message could come first. The
+  slow-rule warning is still given once, and one read can give both. A
+  successful reload starts the messages over. A message can still be lost when
+  PrismTTY itself is ended by a signal or when stderr cannot be written.
+
+## 1.6.3 - 2026-12-02
+
 ### Security
 
 - Since 1.2.0, a rule file could raise PrismTTY's PCRE2 match or depth limit.
@@ -17,10 +35,13 @@ All notable changes to PrismTTY are documented here.
   rule could take PrismTTY to about 186 MB before the depth limit stopped it,
   and the same rule now stops at about 14 MB. The heap limit is for one match
   of one rule. A rule that colors its whole match and runs without the JIT
-  compiler keeps the memory of its largest match for as long as its rules stay
-  loaded, so a rule file made of many such rules can still hold a lot of
-  memory: about 2 GB was measured with 470 rules, inside the limits of 512
-  rules and 256 KiB of patterns, before and after this change.
+  compiler also kept the memory of its largest match for as long as its rules
+  stayed loaded, so a rule file made of many such rules held it many times
+  over: about 2 GB was measured with 470 rules, inside the limits of 512 rules
+  and 256 KiB of patterns. Such a rule, and one the JIT compiler refuses, now
+  frees that memory each time it has searched a piece of output, and the same
+  file peaked at about 25 MB. Rules that run with the JIT compiler are
+  searched as before.
 
 ### Fixed
 
@@ -63,19 +84,6 @@ All notable changes to PrismTTY are documented here.
   they are led by `.`. The rule's pattern is 5 bytes longer, so a
   configuration of your own that fit beside the generic profile with fewer
   than 5 bytes to spare no longer fits.
-- One rule message no longer hides the others. Once PrismTTY had named a rule
-  that a match error switched off, it named no other such rule in that
-  session, and it never gave the warning that a rule has spent five seconds
-  matching. Once it had given that warning, it named no rule that a match
-  error switched off. So the output decided which message you saw: the long
-  IPv6 zone above hid the warning about a slow rule of your own. Versions
-  1.2.0 to 1.6.2 have the bug. Each rule that a match error switches off is
-  now named once, when the read, the drawing of held-back typing or the end of
-  stream that found the error is done. The output of that read now reaches the
-  terminal in front of the message; before, the message could come first. The
-  slow-rule warning is still given once, and one read can give both. A
-  successful reload starts the messages over. A message can still be lost when
-  PrismTTY itself is ended by a signal or when stderr cannot be written.
 
 ### Release and QA
 
