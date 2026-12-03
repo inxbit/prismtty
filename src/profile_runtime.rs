@@ -142,7 +142,6 @@ enum TrackedLineEvidence {
 #[derive(Clone, Copy, Debug)]
 struct ReleasedOutputContext {
     first_line_is_ordinary: bool,
-    keep_first_line_evidence: bool,
     force_profile_detection: bool,
     skip_first_line_prompt_detection: bool,
     // Leading bytes a held line kept from the exit read: not evidence.
@@ -152,7 +151,6 @@ struct ReleasedOutputContext {
 impl ReleasedOutputContext {
     const PLAIN: Self = Self {
         first_line_is_ordinary: false,
-        keep_first_line_evidence: true,
         force_profile_detection: false,
         skip_first_line_prompt_detection: false,
         exit_read_bytes: 0,
@@ -1353,7 +1351,6 @@ impl ProfileRuntime {
             &released,
             ReleasedOutputContext {
                 first_line_is_ordinary,
-                keep_first_line_evidence: true,
                 // The complete part and this tail came from one read. If the
                 // complete part did not pop a profile, its line end must also
                 // trigger detection for the tail as one read would.
@@ -1440,7 +1437,6 @@ impl ProfileRuntime {
                     &rest_text,
                     ReleasedOutputContext {
                         first_line_is_ordinary: false,
-                        keep_first_line_evidence: true,
                         exit_read_bytes: 0,
                         ..context
                     },
@@ -1605,17 +1601,6 @@ impl ProfileRuntime {
                 self.clear_pending_prompt();
                 return None;
             }
-        }
-
-        if context.first_line_is_ordinary
-            && !context.keep_first_line_evidence
-            && text.contains(is_line_terminator)
-        {
-            self.clear_output_window();
-            self.output_window.push_str(text);
-            self.output_window_lower
-                .push_str(&text.to_ascii_lowercase());
-            self.output_bytes_since_detection = text.len();
         }
 
         if self.pending_remote.as_ref().is_some_and(|pending| {
@@ -2941,19 +2926,11 @@ fn release_complete_output(
         }
         UnfinishedOutputLine::Ordinary(evidence) => {
             released.extend_from_slice(first);
-            (
-                true,
-                evidence != TrackedLineEvidence::ClearOnCompletion,
-                evidence == TrackedLineEvidence::PromptAfterExit,
-            )
+            (true, evidence == TrackedLineEvidence::PromptAfterExit)
         }
         UnfinishedOutputLine::Overlong(evidence) => {
             released.extend_from_slice(first);
-            (
-                true,
-                evidence != TrackedLineEvidence::ClearOnCompletion,
-                evidence == TrackedLineEvidence::PromptAfterExit,
-            )
+            (true, evidence == TrackedLineEvidence::PromptAfterExit)
         }
         UnfinishedOutputLine::Blanks(mut text, evidence)
         | UnfinishedOutputLine::Candidate(mut text, evidence) => {
@@ -2965,17 +2942,12 @@ fn release_complete_output(
             }
             if !owed_close_still_due {
                 released.extend_from_slice(text.as_bytes());
-                (
-                    true,
-                    evidence != TrackedLineEvidence::ClearOnCompletion,
-                    evidence == TrackedLineEvidence::PromptAfterExit,
-                )
+                (true, evidence == TrackedLineEvidence::PromptAfterExit)
             } else {
                 let shape = unfinished_line_shape(text.trim_end_matches(is_line_terminator));
                 released.extend_from_slice(text.as_bytes());
                 (
                     shape == UnfinishedLineShape::Overlong,
-                    evidence != TrackedLineEvidence::ClearOnCompletion,
                     shape == UnfinishedLineShape::Overlong
                         && evidence == TrackedLineEvidence::PromptAfterExit,
                 )
@@ -2987,9 +2959,8 @@ fn release_complete_output(
         released,
         ReleasedOutputContext {
             first_line_is_ordinary: first_line_is_ordinary.0,
-            keep_first_line_evidence: first_line_is_ordinary.1,
             force_profile_detection: false,
-            skip_first_line_prompt_detection: first_line_is_ordinary.2,
+            skip_first_line_prompt_detection: first_line_is_ordinary.1,
             exit_read_bytes,
         },
     )
