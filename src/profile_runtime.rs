@@ -1571,9 +1571,9 @@ impl ProfileRuntime {
         if !close_markers.is_empty() {
             // The close line of an exit whose `logout` came in an earlier
             // read ends nothing more, whichever host it names, as in one
-            // read. The rest of this read is evidence as in any later read,
-            // and the detection pass below drops that line with the other
-            // complete lines.
+            // read. This whole read, that line included, is evidence as in
+            // any later read: the detection pass below scans it and then
+            // drops that line with the other complete lines.
             let close_line_due = self
                 .logout_close_due
                 .take()
