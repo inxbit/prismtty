@@ -35,8 +35,12 @@ All notable changes to PrismTTY are documented here.
   directories while they exist, and PrismTTY writes PID files and the `reload`
   marker only after creating them. Renaming or replacing an existing runtime
   directory no longer redirects a running session. If that directory is
-  deleted, the session checks and uses one created in the same location so live
-  reload continues.
+  deleted, the session detects that on a later output chunk, not at once. While
+  the location cannot be used, it retries at most once per second and live
+  reload is unavailable. Once the session can check and use a directory created
+  in the same location, live reload can continue. On Linux, detection requires
+  the removed open directory to report a link count of zero; a file system that
+  keeps the count above zero is not covered.
 
 ### Fixed
 
