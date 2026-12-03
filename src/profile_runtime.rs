@@ -407,8 +407,13 @@ pub(crate) struct ProfileRuntime {
     /// A `logout` ended the top connection, leaving this stack generation,
     /// and the close line its client prints after it has not come yet: the
     /// first close marker since, if it is not a `logout`, is that line. Any
-    /// key, and any other push or pop, ends the wait.
+    /// input ends the wait for a later line; a push or pop ends all tracking.
     logout_close_due: Option<u64>,
+    /// The unfinished line that had already begun when `logout` popped its
+    /// connection. It is completed only for close-marker inspection. An empty
+    /// string means it exceeded the close-marker window and is discarded
+    /// through its terminator.
+    logout_close_partial: Option<String>,
     /// What the client of a pending telnet attempt announced.
     pending_telnet_escape: Option<TelnetEscape>,
     /// The time the exit rule reads; `None` is the system clock. Tests set
@@ -475,6 +480,7 @@ impl ProfileRuntime {
             telnet_announcement_partial: String::new(),
             stack_generation: 0,
             logout_close_due: None,
+            logout_close_partial: None,
             pending_telnet_escape: None,
             clock: None,
             untrusted_prompt: None,
@@ -1057,6 +1063,7 @@ impl ProfileRuntime {
         }
         self.command_watch = None;
         self.transition_rollback = Some(self.transition_state());
+        self.clear_logout_close_tracking();
         self.stack.clear();
         // Frames the clear removed may hold an exit intent or a telnet
         // exchange; neither may outlive them.
@@ -1148,6 +1155,43 @@ impl ProfileRuntime {
         visible_output: &[u8],
         store: &ProfileStore,
     ) -> Option<Vec<String>> {
+        if self.logout_close_partial.is_some() {
+            let Some(line_end) = visible_output
+                .iter()
+                .position(|byte| matches!(byte, b'\r' | b'\n'))
+            else {
+                self.extend_logout_close_partial(visible_output);
+                return None;
+            };
+            let rest_from = if visible_output[line_end] == b'\r'
+                && visible_output.get(line_end + 1) == Some(&b'\n')
+            {
+                line_end + 2
+            } else {
+                line_end + 1
+            };
+            self.extend_logout_close_partial(&visible_output[..rest_from]);
+            let completed = self.logout_close_partial.take().unwrap_or_default();
+            let marker = (!completed.is_empty())
+                .then(|| observed_close_markers(&completed).into_iter().next())
+                .flatten();
+            if let Some(marker) = marker {
+                self.logout_close_due = None;
+                self.clear_output_window();
+                self.clear_pending_prompt();
+                if marker.kind == CloseMarkerKind::Logout {
+                    let mut reconstructed = completed;
+                    reconstructed.push_str(&String::from_utf8_lossy(&visible_output[rest_from..]));
+                    return self.observe_output_inner(reconstructed.as_bytes(), store);
+                }
+            }
+            let rest = &visible_output[rest_from..];
+            if rest.is_empty() {
+                return None;
+            }
+            return self.observe_output_inner(rest, store);
+        }
+
         let text = String::from_utf8_lossy(visible_output);
         if text.is_empty() {
             return None;
@@ -1239,8 +1283,9 @@ impl ProfileRuntime {
             CLOSE_MARKER_WINDOW_LIMIT,
         ));
         if !close_markers.is_empty() {
-            let unfinished_close_started =
-                unterminated_line_can_become_close_marker(&self.output_window_lower);
+            let unfinished_close =
+                unterminated_line_that_can_become_close_marker(&self.output_window_lower)
+                    .map(str::to_owned);
             // The close line of an exit whose `logout` came in an earlier
             // read ends nothing more, whichever host it names, as in one
             // read.
@@ -1280,8 +1325,7 @@ impl ProfileRuntime {
                 self.pending_remote = None;
                 self.clear_output_window();
                 self.clear_pending_prompt();
-                return self
-                    .pop_profiles_closed_from(&close_markers[marker..], unfinished_close_started);
+                return self.pop_profiles_closed_from(&close_markers[marker..], unfinished_close);
             }
             if pending_match.is_some() {
                 self.pending_remote = None;
@@ -1293,8 +1337,7 @@ impl ProfileRuntime {
                 self.pending_remote = None;
                 self.clear_output_window();
                 self.clear_pending_prompt();
-                return self
-                    .pop_profiles_closed_from(&close_markers[marker..], unfinished_close_started);
+                return self.pop_profiles_closed_from(&close_markers[marker..], unfinished_close);
             }
             // OpenSSH names the HostName an ssh_config alias resolves to, not
             // the typed alias. With no remote command typed inside this
@@ -1313,8 +1356,7 @@ impl ProfileRuntime {
             if let Some(marker) = untracked_close {
                 self.clear_output_window();
                 self.clear_pending_prompt();
-                return self
-                    .pop_profiles_closed_from(&close_markers[marker..], unfinished_close_started);
+                return self.pop_profiles_closed_from(&close_markers[marker..], unfinished_close);
             }
             // Likewise an alias attempt that no output resolved ends on the
             // close naming its HostName; left pending, the next prompt would
@@ -1494,7 +1536,7 @@ impl ProfileRuntime {
         self.pending_prompt_profiles = rollback.pending_prompt_profiles;
         self.pending_prompt_hits = rollback.pending_prompt_hits;
         // A connection a `logout` ended may be back: its close line ends it.
-        self.logout_close_due = None;
+        self.clear_logout_close_tracking();
         if let Some(rejected_remote) = rejected_remote {
             // A transition banner confirms this nested connection exists even
             // though its highlighter could not be built. Keep a no-op frame
@@ -1527,6 +1569,7 @@ impl ProfileRuntime {
         // pending remote evidence, and baseline locking; only discard detection
         // bytes and a rollback proposal produced under the old generation.
         self.transition_rollback = None;
+        self.clear_logout_close_tracking();
         self.clear_output_window();
         self.clear_pending_prompt();
     }
@@ -2097,6 +2140,7 @@ impl ProfileRuntime {
             .iter()
             .position(|frame| frame.profiles == profiles)
         {
+            self.clear_logout_close_tracking();
             self.stack.truncate(stack_index);
             self.stack_generation += 1;
             self.telnet_exchange = None;
@@ -2105,6 +2149,7 @@ impl ProfileRuntime {
             return Some(self.active_profiles.clone());
         }
         if profiles == self.baseline_profiles {
+            self.clear_logout_close_tracking();
             self.stack.clear();
             self.stack_generation += 1;
             self.telnet_exchange = None;
@@ -2127,6 +2172,7 @@ impl ProfileRuntime {
     }
 
     fn pop_profile(&mut self) -> Option<Vec<String>> {
+        self.clear_logout_close_tracking();
         self.active_evidence = ActiveEvidence::Weak;
         self.exit_intent = None;
         self.stack_generation += 1;
@@ -2152,7 +2198,7 @@ impl ProfileRuntime {
     fn pop_profiles_closed_from(
         &mut self,
         markers: &[ObservedCloseMarker],
-        unfinished_close_started: bool,
+        unfinished_close: Option<String>,
     ) -> Option<Vec<String>> {
         let before = self.active_profiles.clone();
         self.pop_profile();
@@ -2165,9 +2211,13 @@ impl ProfileRuntime {
                 .is_some_and(|marker| marker.kind != CloseMarkerKind::Logout)
             {
                 later = &later[1..];
-            } else if !unfinished_close_started {
+            } else {
                 // A later read may bring it. Another pop here ends the wait.
                 self.logout_close_due = Some(self.stack_generation);
+                if let Some(unfinished_close) = unfinished_close {
+                    self.logout_close_partial = Some(unfinished_close);
+                    self.last_output_line.clear();
+                }
             }
         }
         while let Some(marker) = self.stack.last().and_then(|frame| {
@@ -2192,6 +2242,7 @@ impl ProfileRuntime {
         remote_attempt: RemoteAttempt,
         unresolved_detection: bool,
     ) {
+        self.clear_logout_close_tracking();
         self.local_client = None;
         if self.stack.len() >= PROFILE_STACK_LIMIT {
             // The first frame is the route back to the local baseline. Preserve
@@ -2227,6 +2278,26 @@ impl ProfileRuntime {
     fn clear_pending_prompt(&mut self) {
         self.pending_prompt_profiles = None;
         self.pending_prompt_hits = 0;
+    }
+
+    fn clear_logout_close_tracking(&mut self) {
+        self.logout_close_due = None;
+        self.logout_close_partial = None;
+    }
+
+    fn extend_logout_close_partial(&mut self, output: &[u8]) {
+        let Some(partial) = self.logout_close_partial.as_mut() else {
+            return;
+        };
+        if partial.is_empty() {
+            return;
+        }
+        let text = String::from_utf8_lossy(output);
+        if partial.len().saturating_add(text.len()) > CLOSE_MARKER_WINDOW_LIMIT {
+            partial.clear();
+        } else {
+            partial.push_str(&text.to_ascii_lowercase());
+        }
     }
 
     fn clear_output_window(&mut self) {
@@ -2604,16 +2675,13 @@ fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
         .collect()
 }
 
-/// Whether the unterminated last line can still become a close marker.
+/// The bounded unterminated last line when it can still become a close marker.
 /// `logout` is deliberately absent: a second one starts another exit.
-fn unterminated_line_can_become_close_marker(text: &str) -> bool {
-    let line = text
-        .rsplit(is_line_terminator)
-        .next()
-        .unwrap_or(text)
-        .trim_start();
+fn unterminated_line_that_can_become_close_marker(text: &str) -> Option<&str> {
+    let unfinished = text.rsplit(is_line_terminator).next().unwrap_or(text);
+    let line = unfinished.trim_start();
     if line.is_empty() {
-        return false;
+        return None;
     }
     const CLOSE_LINE_STARTS: &[&str] = &[
         "connection to ",
@@ -2627,9 +2695,17 @@ fn unterminated_line_can_become_close_marker(text: &str) -> bool {
         "terminating...",
         "thanks for using picocom",
     ];
-    CLOSE_LINE_STARTS
+    let possible = CLOSE_LINE_STARTS
         .iter()
-        .any(|start| start.starts_with(line) || line.starts_with(start))
+        .any(|start| start.starts_with(line) || line.starts_with(start));
+    if !possible {
+        return None;
+    }
+    if unfinished.len() > CLOSE_MARKER_WINDOW_LIMIT {
+        Some("")
+    } else {
+        Some(line)
+    }
 }
 
 /// The host an ssh close line names. Through a shared connection (OpenSSH's
@@ -4151,15 +4227,38 @@ mod tests {
         let store = ProfileStore::builtin();
 
         let same_host = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
-        assert_every_two_read_cut_matches_whole(
-            &store,
-            "one ssh exit to the same host",
-            &same_host,
-            "logout\r\nConnection to sw1 closed.\r\n",
-            "logout\r\nConnection to sw1 closed.\r\n".len(),
-            1,
-            &["generic", "juniper"],
-        );
+        for (case, output) in [
+            (
+                "one plain ssh exit to the same host",
+                "logout\r\nConnection to sw1 closed.\r\n",
+            ),
+            (
+                "one shared ssh exit to the same host",
+                "logout\r\nShared connection to sw1 closed.\r\n",
+            ),
+            (
+                "one bracketed ssh exit to the same host",
+                "logout\r\n[Connection to sw1 closed by foreign host]\r\n",
+            ),
+            (
+                "a short unrelated line before the ssh close",
+                "logout\r\ns\r\nConnection to sw1 closed.\r\n",
+            ),
+            (
+                "a longer unrelated line before the ssh close",
+                "logout\r\nstatus\r\nConnection to sw1 closed.\r\n",
+            ),
+        ] {
+            assert_every_two_read_cut_matches_whole(
+                &store,
+                case,
+                &same_host,
+                output,
+                output.len(),
+                1,
+                &["generic", "juniper"],
+            );
+        }
         let nested_telnet = juniper_then_cisco(&store, "telnet", "router-a", "core-sw");
         assert_every_two_read_cut_matches_whole(
             &store,
@@ -4177,6 +4276,173 @@ mod tests {
         // rather than widening this change. The scoped every-cut tests below
         // stop before the outer close line and cover this branch's partial
         // child close.
+    }
+
+    #[test]
+    fn a_shared_close_tail_is_not_mistaken_for_a_separate_plain_close() {
+        let store = ProfileStore::builtin();
+        let output = b"logout\r\nShared connection to sw1 closed.\r\n";
+        let cut = b"logout\r\nShared".len();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        runtime.observe_output(&output[..cut], &store);
+        runtime.observe_output(&output[cut..], &store);
+
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+    }
+
+    #[test]
+    fn a_short_non_close_line_does_not_separate_logout_from_its_close() {
+        let store = ProfileStore::builtin();
+        let output = b"logout\r\ns\r\nConnection to sw1 closed.\r\n";
+        let cut = b"logout\r\ns".len();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        runtime.observe_output(&output[..cut], &store);
+        runtime.observe_output(&output[cut..], &store);
+
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+    }
+
+    #[test]
+    fn a_split_second_logout_keeps_trailing_parent_prompt_state() {
+        let store = ProfileStore::builtin();
+        let mut initial = juniper_in_juniper(&store, "ssh router-a", "ssh router-b");
+        initial.observe_input(b"ssh router-c\r");
+        initial.observe_output(b"Cisco IOS Software\n", &store);
+        initial.accept_transition();
+
+        let mut whole = initial.clone();
+        whole.observe_output(b"logout\r\n", &store);
+        whole.observe_output(b"logout\r\nlab@router-a> ", &store);
+
+        let mut split = initial;
+        split.observe_output(b"logout\r\nl", &store);
+        split.observe_output(b"ogout\r\nlab@router-a> ", &store);
+
+        assert_eq!(split.stack_len(), whole.stack_len());
+        assert_eq!(split.active_profiles(), whole.active_profiles());
+        assert_eq!(
+            split.stack.last().map(|frame| frame.prompt_seen),
+            whole.stack.last().map(|frame| frame.prompt_seen)
+        );
+        assert_eq!(
+            split.stack.last().map(|frame| frame.prompt_seen),
+            Some(true)
+        );
+    }
+
+    // If the read ends inside a possible close line, later input ends only the
+    // wait for a separate line. The rest of this line still belongs to the exit
+    // whose `logout` preceded it.
+    #[test]
+    fn input_does_not_separate_the_two_parts_of_an_owed_close_line() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        runtime.observe_output(b"logout\r\nConnection to sw1 clo", &store);
+        runtime.observe_input(b"x");
+        assert_eq!(runtime.observe_output(b"sed.\r\n", &store), None);
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+
+        runtime.observe_input(b"exit\r");
+        assert_eq!(
+            runtime.observe_output(b"Connection to sw1 closed.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    // Once an unfinished candidate completes as ordinary output, input between
+    // the reads means a later, complete close line is handled normally.
+    #[test]
+    fn input_before_a_non_close_partial_leaves_the_next_close_line_unpaired() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        runtime.observe_output(b"logout\r\ns", &store);
+        runtime.observe_input(b"x");
+        assert_eq!(
+            runtime.observe_output(b"\r\nConnection to sw1 closed.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    // An ambiguous close-line prefix is kept out of profile and prompt
+    // detection until its physical line ends. Once it is ordinary output, a
+    // later close line is still paired with the earlier `logout`.
+    #[test]
+    fn an_unfinished_close_candidate_is_used_only_for_close_marker_scanning() {
+        let store = ProfileStore::builtin();
+        for (prefix, remainder) in [("C", "isco IOS Software"), ("s", "w1>")] {
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            runtime.observe_output(format!("logout\r\n{prefix}").as_bytes(), &store);
+
+            assert_eq!(
+                runtime.observe_output(
+                    format!("{remainder}\r\nConnection to sw1 closed.\r\n").as_bytes(),
+                    &store
+                ),
+                None,
+                "{prefix}{remainder}"
+            );
+            assert_eq!(runtime.stack_len(), 1, "{prefix}{remainder}");
+            assert_eq!(
+                runtime.active_profiles(),
+                names(&["generic", "juniper"]),
+                "{prefix}{remainder}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_overlong_unfinished_close_candidate_is_discarded_through_its_line_end() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"logout\r\nC", &store);
+        runtime.observe_output(
+            "x".repeat(super::CLOSE_MARKER_WINDOW_LIMIT).as_bytes(),
+            &store,
+        );
+
+        assert_eq!(runtime.logout_close_partial.as_deref(), Some(""));
+        assert_eq!(
+            runtime.observe_output(b"\r\nConnection to sw1 closed.\r\n", &store),
+            None
+        );
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+    }
+
+    #[test]
+    fn an_unfinished_candidate_already_overlong_at_logout_is_discarded() {
+        let store = ProfileStore::builtin();
+        for (unfinished, remainder) in [
+            (
+                format!(
+                    "Connection to {}",
+                    "x".repeat(super::CLOSE_MARKER_WINDOW_LIMIT)
+                ),
+                "Connection to sw1 closed.\r\n",
+            ),
+            (
+                format!("{}C", " ".repeat(super::CLOSE_MARKER_WINDOW_LIMIT)),
+                "onnection to sw1 closed.\r\n",
+            ),
+        ] {
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            runtime.observe_output(format!("logout\r\n{unfinished}").as_bytes(), &store);
+            assert_eq!(runtime.logout_close_partial.as_deref(), Some(""));
+
+            runtime.observe_input(b"x");
+            assert_eq!(runtime.observe_output(remainder.as_bytes(), &store), None);
+            assert_eq!(runtime.stack_len(), 1);
+            assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+        }
     }
 
     #[test]
@@ -4510,32 +4776,60 @@ mod tests {
 
         runtime.observe_input(b"exit\r");
         assert_eq!(
-            runtime.observe_output(b"logout\r\n", &store),
+            runtime.observe_output(b"logout\r\nConnection to core-sw clo", &store),
             Some(names(&["generic", "juniper"]))
         );
         runtime.reject_transition();
         assert_eq!(runtime.stack_len(), 2);
+        assert_eq!(runtime.logout_close_due, None);
+        assert_eq!(runtime.logout_close_partial, None);
         assert_eq!(
-            runtime.observe_output(b"Connection to core-sw closed.\r\n", &store),
+            runtime.observe_output(b"sed.\r\nConnection to core-sw closed.\r\n", &store),
             Some(names(&["generic", "juniper"]))
         );
         assert_eq!(runtime.stack_len(), 1);
     }
 
-    // A reload keeps the stack as it is, and with it the wait for the close
-    // line of the exit whose `logout` came before it.
+    // A reload keeps the stack but discards output evidence from the old
+    // generation, including a partial close line and its wait.
     #[test]
-    fn a_reload_between_logout_and_its_close_line_keeps_them_one_exit() {
+    fn a_reload_drops_pending_close_line_tracking() {
         let store = ProfileStore::builtin();
         let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
         runtime.observe_input(b"exit\r");
-        runtime.observe_output(b"logout\r\n", &store);
+        runtime.observe_output(b"logout\r\nConnection to sw1 clo", &store);
+        assert!(runtime.logout_close_due.is_some());
+        assert!(runtime.logout_close_partial.is_some());
+
         runtime.accept_reload_generation();
+        assert_eq!(runtime.logout_close_due, None);
+        assert_eq!(runtime.logout_close_partial, None);
         assert_eq!(
-            runtime.observe_output(b"Connection to sw1 closed.\r\n", &store),
-            None
+            runtime.observe_output(b"sed.\r\nConnection to sw1 closed.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
         );
-        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    #[test]
+    fn a_stack_push_or_pop_drops_pending_close_line_tracking() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"logout\r\nC", &store);
+        assert!(runtime.logout_close_partial.is_some());
+
+        runtime.push_frame(super::RemoteAttempt {
+            policy: super::ClosePolicy::Generic,
+            target: None,
+        });
+        assert_eq!(runtime.logout_close_due, None);
+        assert_eq!(runtime.logout_close_partial, None);
+
+        runtime.observe_output(b"logout\r\nC", &store);
+        assert!(runtime.logout_close_partial.is_some());
+        let _ = runtime.pop_profile();
+        assert_eq!(runtime.logout_close_due, None);
+        assert_eq!(runtime.logout_close_partial, None);
     }
 
     // Only the first close marker after a `logout` can be its close line. A
