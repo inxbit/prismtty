@@ -184,14 +184,19 @@ non-blank line within 256 bytes, with no time limit, and every telnet in the
 chain must have announced its escape character (`Escape character is '^]'.`). A
 telnet that drops with a bare `Connection closed.` keeps its colors. The close
 messages PrismTTY already recognized, such as `Connection to NAME closed.` or
-`Connection closed by foreign host.`, still end a connection as before. These
-lines are trusted, and the bytes after the prompt cannot show which program
-printed them: a device, or a logout script on it, that prints the bracket and
-the exact parent prompt while you are still connected, such as a saved session
-log, switches the colors early, as does one that prints the bracket and the
-exact parent prompt and then exactly the bytes you type. Only colors change,
-except that with `--show-profile` and an unread stderr, the confirming read, and
-terminal output with it, waits until stderr drains.
+`Connection closed by foreign host.`, still end a connection as before, and
+`Shared connection to NAME closed.`, which ssh prints through a shared
+connection (ControlMaster), now does too. These lines are trusted, and the bytes
+after the prompt cannot show which program printed them: a device, or a logout
+script on it, that prints the bracket and the exact parent prompt while you are
+still connected, such as a saved session log, switches the colors early, as does
+one that prints the bracket and the exact parent prompt and then exactly the
+bytes you type. A program you run inside a connection that shows ssh's own close
+line on a line of its own, such as a tool that runs ssh for you on a jump host,
+can end that connection's colors early in the same way when no `ssh` was typed
+inside that connection. Only colors change, except that with `--show-profile`
+and an unread stderr, the confirming read, and terminal output with it, waits
+until stderr drains.
 
 After a command you run at the local shell switches the colors, such as `cat` of
 a saved device log, the laptop's colors may come back after the shell's next
