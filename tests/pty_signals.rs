@@ -2854,9 +2854,8 @@ fn held_back_last_word_is_drawn_once_when_the_command_exits_leaving_a_job() {
 /// The lowest descriptor the wrapper under [`TIGHT_DESCRIPTOR_LIMIT`] may
 /// still get: descriptors 3 to one below it are taken when it starts.
 const TIGHT_DESCRIPTOR_FLOOR: libc::c_int = 55;
-/// A limit on open descriptors that leaves the wrapper just what it needs,
-/// including the retained runtime and pid directory descriptors.
-const TIGHT_DESCRIPTOR_LIMIT: libc::rlim_t = 66;
+/// A limit on open descriptors that leaves the wrapper just what it needs.
+const TIGHT_DESCRIPTOR_LIMIT: libc::rlim_t = 64;
 /// The wrapped command for the tight-limit test: it counts the descriptors
 /// from 3 to below the floor that it inherited (the caller's descriptors
 /// reach the command), then prints its word and exits 23.

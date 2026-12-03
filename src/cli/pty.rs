@@ -1784,12 +1784,10 @@ fn run_session(
     let output_on_terminal = io::stdout().is_terminal();
     let live_output = interactive || output_on_terminal;
     let plain_output = output_is_saved_as_written(interactive, output_on_terminal);
-    // Everything that can reject the invocation runs before the child exists,
-    // so a typo in a flag or a broken config never runs part of the command,
-    // and a reload warning prints before the terminal goes raw.
+    // Configuration validation runs before the child exists, so a typo in a
+    // flag or a broken config never runs part of the command.
     let mut prepared = prepare_session(&options, live_output)?;
     let trace = IoTrace::open(options.trace_io.as_deref())?;
-    let (_registration, reload_watcher) = register_for_reload();
 
     let program = cwd_relative_program(command_name);
     let mut builder = CommandBuilder::new(&program);
@@ -1905,6 +1903,10 @@ fn run_session(
     let mut resize_watcher =
         cleanup_child_on_err(PtyResizeWatcher::start(pair.master), &mut child)?;
     let mut reader = end_reads_at_child_exit(reader, reader_fd, child_exit, &mut prepared);
+    // Live reload is optional. Register only after the session and wrapped
+    // command have every file they need, so a tight limit disables reload
+    // instead of preventing the command from starting.
+    let reload_watcher = register_for_reload();
 
     let mut stdout = WaitWhenWouldBlock {
         inner: io::stdout(),

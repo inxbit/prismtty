@@ -2968,6 +2968,40 @@ fn runtime_dir_override_keeps_its_permissions() {
     assert_eq!(mode(&missing), 0o700);
 }
 
+// A strict umask may remove owner read permission from directories PrismTTY
+// creates. It repairs its new runtime directory and pids.d before using them,
+// without changing an existing override's mode.
+#[cfg(unix)]
+#[test]
+fn new_runtime_dirs_are_repaired_under_a_strict_umask() {
+    use std::os::unix::process::CommandExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let runtime = temp.path().join("new").join("runtime");
+    let mut process = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"));
+    process
+        .env("HOME", temp.path())
+        .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", &runtime);
+    // SAFETY: umask is async-signal-safe and runs in the forked child before exec.
+    unsafe {
+        process.pre_exec(|| {
+            libc::umask(0o477);
+            Ok(())
+        });
+    }
+    let mut command = Command::from_std(process);
+
+    command
+        .write_stdin("192.0.2.44 down\n")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("reload disabled").not());
+
+    assert_eq!(mode(&runtime), 0o700);
+    assert_eq!(mode(&runtime.join("pids.d")), 0o700);
+}
+
 // A session killed outright, or ended by a signal in pipe mode, never removes
 // its pid file. Registration prunes the leftovers, so pids.d stays bounded by
 // the sessions still alive instead of growing until someone runs --reload.
