@@ -6,6 +6,39 @@ use std::process::{Command as StdCommand, Stdio};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_with_max_rss(child: &mut std::process::Child) -> (i32, u64) {
+    let mut status = 0;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    loop {
+        // SAFETY: `status` and `usage` point to writable storage for `wait4`,
+        // and `child.id()` names the child this test just spawned.
+        let waited = unsafe {
+            libc::wait4(
+                child.id() as libc::pid_t,
+                &mut status,
+                0,
+                usage.as_mut_ptr(),
+            )
+        };
+        if waited >= 0 {
+            // SAFETY: a successful `wait4` initialized the complete rusage.
+            let usage = unsafe { usage.assume_init() };
+            #[cfg(target_os = "macos")]
+            let max_rss = usage.ru_maxrss as u64;
+            #[cfg(target_os = "linux")]
+            let max_rss = usage.ru_maxrss as u64 * 1024;
+            return (status, max_rss);
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted,
+            "wait4: {error}"
+        );
+    }
+}
+
 #[test]
 fn generated_help_lists_core_flags_and_profile_commands() {
     let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
@@ -176,6 +209,64 @@ fn stdin_mode_highlights_with_forced_profile() {
         .stdout(predicate::str::contains("192.0.2.1"))
         .stdout(predicate::str::contains("down"))
         .stdout(predicate::str::contains("\u{1b}["));
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn many_interpreter_whole_match_rules_do_not_retain_each_rules_match_data() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const RULE_COUNT: usize = 64;
+    const MAX_RSS_BYTES: u64 = 96 * 1024 * 1024;
+
+    let work = tempfile::tempdir().expect("work directory");
+    let runtime = work.path().join("runtime");
+    fs::create_dir(&runtime).expect("runtime directory");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))
+        .expect("runtime directory permissions");
+    let config_path = work.path().join("rules.yml");
+    let mut config = fs::File::create(&config_path).expect("rules file");
+    writeln!(config, "rules:").expect("rules header");
+    let captures = "()".repeat(180);
+    for index in 0..RULE_COUNT {
+        writeln!(
+            config,
+            "  - description: interpreter rule {index}\n    regex: '(*NO_JIT){captures}(?<r>a(?&r)?b)(?# {index})'\n    color: bold"
+        )
+        .expect("rule writes");
+    }
+    drop(config);
+
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+        .args(["--config"])
+        .arg(&config_path)
+        .env("HOME", work.path())
+        .env("XDG_CONFIG_HOME", work.path())
+        .env("PRISMTTY_RUNTIME_DIR", &runtime)
+        .env("TMPDIR", work.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("prismtty starts");
+    let mut input = vec![b'a'; 400];
+    input.extend(std::iter::repeat_n(b'b', 400));
+    input.push(b'\n');
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(&input)
+        .expect("input writes");
+
+    let (status, max_rss) = wait_with_max_rss(&mut child);
+
+    assert!(libc::WIFEXITED(status), "child status was {status:#x}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "child status was {status:#x}");
+    assert!(
+        max_rss < MAX_RSS_BYTES,
+        "{RULE_COUNT} interpreter rules peaked at {max_rss} bytes, limit is {MAX_RSS_BYTES} bytes"
+    );
 }
 
 // Another program can leave `O_NONBLOCK` set on the pipe or terminal prismtty
@@ -2698,6 +2789,140 @@ fn trace_path_is_rejected_before_wrapped_command_runs() {
         .assert()
         .failure();
     assert!(!marker.exists(), "the wrapped command ran before the check");
+}
+
+/// Runs `ptty --trace-io <trace> <command>` with `umask` set in the child
+/// alone: the umask belongs to the whole process, which the tests share.
+#[cfg(unix)]
+fn traced_run_under_umask(
+    dir: &std::path::Path,
+    umask: u32,
+    trace: &std::path::Path,
+    command: &[&str],
+) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+
+    let mut ptty = StdCommand::new(assert_cmd::cargo::cargo_bin("ptty"));
+    ptty.env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", dir.join("runtime"))
+        .env("PRISMTTY_TEST_MARKER", dir.join("marker"))
+        .arg("--trace-io")
+        .arg(trace)
+        .args(command)
+        .stdin(Stdio::null());
+    // SAFETY: umask is async-signal-safe and runs in the forked child before exec.
+    unsafe {
+        ptty.pre_exec(move || {
+            libc::umask(umask as libc::mode_t);
+            Ok(())
+        });
+    }
+    ptty.output().expect("ptty runs")
+}
+
+// A umask that takes the owner's bits away made a new trace file 0400 or
+// 000. The exact-mode check then refused the file PrismTTY had just created,
+// and the file it left behind refused the next run too.
+#[test]
+#[cfg(unix)]
+fn new_trace_file_is_0600_and_written_whatever_the_umask() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // " OUT umask-trace" as the trace writes it.
+    const TRACED: &str = " OUT 75 6d 61 73 6b 2d 74 72 61 63 65\n";
+    let mut failures = Vec::new();
+    for umask in [0o022, 0o377, 0o777] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let trace = temp.path().join("trace.log");
+        // The second run opens the file the first one created.
+        for run in 1..=2 {
+            let output =
+                traced_run_under_umask(temp.path(), umask, &trace, &["printf", "umask-trace"]);
+            let mode = fs::metadata(&trace)
+                .ok()
+                .map(|metadata| metadata.permissions().mode() & 0o777);
+            let traced = fs::read_to_string(&trace)
+                .map(|contents| contents.matches(TRACED).count())
+                .unwrap_or(0);
+            if !output.status.success() || mode != Some(0o600) || traced != run {
+                failures.push(format!(
+                    "umask {umask:03o}, run {run}: {}, mode {}, {traced} traced lines, stderr {:?}",
+                    output.status,
+                    mode.map_or("none".to_string(), |mode| format!("{mode:03o}")),
+                    String::from_utf8_lossy(&output.stderr),
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// An existing trace path is checked as it is, whatever the umask: a file
+// that is not 0600 is refused and left as it was, and a symbolic link is
+// refused without its target being created or written.
+#[test]
+#[cfg(unix)]
+fn existing_trace_path_is_checked_as_it_is_under_a_restrictive_umask() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let marker = temp.path().join("marker");
+    let mode = |path: &std::path::Path| {
+        fs::symlink_metadata(path)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777
+    };
+
+    for loose in [0o400, 0o644] {
+        let trace = temp.path().join(format!("trace-{loose:03o}.log"));
+        fs::write(&trace, "existing\n").expect("trace writes");
+        fs::set_permissions(&trace, fs::Permissions::from_mode(loose)).expect("mode sets");
+
+        let output =
+            traced_run_under_umask(temp.path(), 0o377, &trace, &["sh", "-c", WRITE_MARKER]);
+
+        assert!(
+            !output.status.success(),
+            "a {loose:03o} trace file was accepted"
+        );
+        assert!(!marker.exists(), "the wrapped command ran");
+        assert_eq!(mode(&trace), loose, "the trace file's mode was changed");
+        assert_eq!(
+            fs::read_to_string(&trace).expect("trace reads"),
+            "existing\n"
+        );
+    }
+
+    let target = temp.path().join("target.log");
+    fs::write(&target, "original\n").expect("target writes");
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("mode sets");
+    let missing = temp.path().join("missing.log");
+    let link = temp.path().join("trace-link.log");
+    let dangling = temp.path().join("trace-dangling.log");
+    symlink(&target, &link).expect("symlink creates");
+    symlink(&missing, &dangling).expect("symlink creates");
+    for path in [&link, &dangling] {
+        let output = traced_run_under_umask(temp.path(), 0o377, path, &["sh", "-c", WRITE_MARKER]);
+
+        assert!(
+            !output.status.success(),
+            "a symbolic link was accepted: {}",
+            path.display()
+        );
+        assert!(!marker.exists(), "the wrapped command ran");
+    }
+    assert_eq!(
+        fs::read_to_string(&target).expect("target reads"),
+        "original\n"
+    );
+    assert_eq!(mode(&target), 0o600);
+    assert!(
+        fs::symlink_metadata(&missing).is_err(),
+        "the dangling link's target was created"
+    );
 }
 
 #[test]

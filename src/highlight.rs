@@ -70,6 +70,8 @@ const MAX_TENTATIVE_UTF8_SUFFIX_BYTES: usize = 2;
 const PCRE2_JIT_STACK_LIMIT_BYTES: usize = 32 * 1024;
 const PCRE2_MATCH_LIMIT: usize = 100_000;
 const PCRE2_DEPTH_LIMIT: usize = 1_000;
+/// Maximum interpreter heap PCRE2 may use for one match, in KiB.
+const PCRE2_HEAP_LIMIT_KIB: usize = 4 * 1024;
 const MAX_COMPILED_RULES: usize = 512;
 /// Longest visible prompt (ASCII whitespace trimmed) that `looks_like_prompt_tail`
 /// accepts. A prompt candidate end is never ASCII whitespace, so no candidate end
@@ -893,6 +895,8 @@ struct CompiledRule {
     identity: RuleIdentity,
     description: String,
     regex: Regex,
+    /// Whether PCRE2 produced JIT code for this rule.
+    uses_jit: bool,
     /// Whether what the rule matches depends on where its search starts.
     search_start_matters: bool,
     style: CompiledStyle,
@@ -2744,40 +2748,110 @@ fn compile_rule(
     rule: RuleSpec,
     identities: &mut RuleIdentityRegistry,
 ) -> Result<CompiledRule, HighlightError> {
+    let disables_jit = validate_rule_resource_limits(&rule)?;
     let identity = identities.identity_for(&rule);
     let description = rule.description;
     let bounded_pattern = format!(
-        "(*LIMIT_MATCH={PCRE2_MATCH_LIMIT})(*LIMIT_DEPTH={PCRE2_DEPTH_LIMIT}){}",
+        "(*LIMIT_MATCH={PCRE2_MATCH_LIMIT})(*LIMIT_DEPTH={PCRE2_DEPTH_LIMIT})(*LIMIT_HEAP={PCRE2_HEAP_LIMIT_KIB}){}",
         rule.regex
     );
-    let regex = RegexBuilder::new()
-        .multi_line(true)
-        .crlf(true)
-        .jit_if_available(true)
-        .max_jit_stack_size(Some(PCRE2_JIT_STACK_LIMIT_BYTES))
-        .build(&bounded_pattern)
-        .map_err(|source| HighlightError::Regex {
-            description: escape_untrusted(&description),
-            // The offset in `source` counts the limits in front. Compile the
-            // rule as written to report where it fails in the user's text.
-            source: RegexBuilder::new()
-                .multi_line(true)
-                .crlf(true)
-                .build(&rule.regex)
-                .err()
-                .unwrap_or(source),
-        })?;
+    let compile = |jit| {
+        RegexBuilder::new()
+            .multi_line(true)
+            .crlf(true)
+            .jit(jit)
+            .max_jit_stack_size(Some(PCRE2_JIT_STACK_LIMIT_BYTES))
+            .build(&bounded_pattern)
+    };
+    let compile_error = |source| HighlightError::Regex {
+        description: escape_untrusted(&description),
+        // The offset in `source` counts the limits in front. Compile the
+        // rule as written to report where it fails in the user's text.
+        source: RegexBuilder::new()
+            .multi_line(true)
+            .crlf(true)
+            .build(&rule.regex)
+            .err()
+            .unwrap_or(source),
+    };
+    let (regex, uses_jit) = if disables_jit {
+        (compile(false).map_err(compile_error)?, false)
+    } else {
+        match compile(true) {
+            Ok(regex) => (regex, true),
+            Err(error) if matches!(error.kind(), pcre2::ErrorKind::JIT) => {
+                (compile(false).map_err(compile_error)?, false)
+            }
+            Err(error) => return Err(compile_error(error)),
+        }
+    };
     let style = resolve_capture_references(&description, rule.style, &regex)?;
     Ok(CompiledRule {
         identity,
         description,
         regex,
+        uses_jit,
         search_start_matters: SEARCH_START_ITEMS
             .iter()
             .any(|item| rule.regex.contains(item)),
         style,
         exclusive: rule.exclusive,
     })
+}
+
+fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<bool, HighlightError> {
+    let mut disables_jit = false;
+    let mut rest = rule.regex.as_str();
+    while let Some(after_open) = rest.strip_prefix("(*") {
+        let Some(end) = after_open.find(')') else {
+            break;
+        };
+        let item = &after_open[..end];
+        let (name, value) = item
+            .split_once('=')
+            .map_or((item, None), |(name, value)| (name, Some(value)));
+        if name == "NO_JIT" {
+            // PCRE2 reports successful JIT compilation for this directive but
+            // deliberately produces no JIT code. The leading-item scan keeps
+            // the rule on the interpreter path where its match data is freed.
+            disables_jit = true;
+        }
+        let ceiling = match name {
+            "LIMIT_MATCH" => Some(PCRE2_MATCH_LIMIT),
+            "LIMIT_DEPTH" | "LIMIT_RECURSION" => Some(PCRE2_DEPTH_LIMIT),
+            "LIMIT_HEAP" => Some(PCRE2_HEAP_LIMIT_KIB),
+            // A later PCRE2 may add a limit under a new name. One this code
+            // cannot check is refused, not passed through.
+            _ if name.starts_with("LIMIT_") => {
+                return Err(configuration_validation_error(format!(
+                    "rule '{}': the pattern's {name} setting is not a limit PrismTTY can check",
+                    rule.description,
+                )));
+            }
+            _ => None,
+        };
+        if let Some(ceiling) = ceiling {
+            if !value.is_some_and(|value| decimal_digits_at_most(value, ceiling)) {
+                return Err(configuration_validation_error(format!(
+                    "rule '{}': the pattern's {name} setting must be a decimal number no greater than {ceiling}",
+                    rule.description,
+                )));
+            }
+        }
+        rest = &after_open[end + 1..];
+    }
+    Ok(disables_jit)
+}
+
+fn decimal_digits_at_most(value: &str, ceiling: usize) -> bool {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let significant = value.trim_start_matches('0');
+    significant.is_empty()
+        || significant
+            .parse::<usize>()
+            .is_ok_and(|value| value <= ceiling)
 }
 
 fn configuration_validation_error(message: String) -> HighlightError {
@@ -2986,13 +3060,17 @@ fn match_rule(
     let mut match_count = 0;
     let mut match_error = None;
     let mut errors = 0;
-    let mut locations = match &rule.style {
-        CompiledStyle::Whole(_) => None,
+    let mut locations = match (&rule.style, rule.uses_jit) {
+        (CompiledStyle::Whole(_), true) => None,
         // pcre2's `captures_iter` allocates a fresh match-data block (and, with
         // a JIT stack limit set, a fresh JIT stack) for every match attempt.
-        // Every rule runs on every line, so reuse one capture block per call;
-        // whole-match rules use the regex's own pooled match data below.
-        CompiledStyle::Captures(_) => Some(rule.regex.capture_locations()),
+        // Reuse one capture block per call. Capture rules need its offsets;
+        // interpreter whole-match rules keep it local so PCRE2 frees their
+        // backtracking frames when this call returns. Proven JIT whole-match
+        // rules keep the regex's pooled fast path below.
+        (CompiledStyle::Whole(_), false) | (CompiledStyle::Captures(_), _) => {
+            Some(rule.regex.capture_locations())
+        }
     };
     let mut last_end = 0;
     let mut last_match = None;
@@ -7275,6 +7353,83 @@ rules:
             .expect("failed rule recorded");
         assert_eq!(failed.description, "bounded pathological rule");
         assert_eq!(failed.count, 1, "failed rule must not be retried");
+    }
+
+    #[test]
+    fn heap_limit_error_quarantines_the_rule_and_records_one_error() {
+        let regex = format!("(*NO_JIT){}(?<r>a(?&r)?b)", "()".repeat(5_000));
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: bounded interpreter heap\n    regex: '{regex}'\n    color: bold\n"
+        ))
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rule compiles");
+        let mut input = vec![b'a'; 400];
+        input.extend(std::iter::repeat_n(b'b', 400));
+        input.push(b'\n');
+
+        let error = highlighter
+            .try_highlight_bytes(&input)
+            .expect_err("the heap limit stops the batch match");
+        assert_eq!(error.description, "bounded interpreter heap");
+        assert!(error.message.contains("heap limit exceeded"), "{error}");
+
+        let mut streaming = StreamingHighlighter::new_with_benchmark(highlighter);
+        let _ = streaming.push(&input);
+        let _ = streaming.push(&input);
+        let failed = streaming
+            .benchmark_report()
+            .expect("benchmark enabled")
+            .first_rule_error()
+            .expect("failed rule recorded");
+
+        assert_eq!(failed.description, "bounded interpreter heap");
+        assert_eq!(failed.count, 1, "failed rule must not be retried");
+        assert!(
+            failed
+                .last
+                .is_some_and(|last| last.contains("heap limit exceeded")),
+            "{:?}",
+            failed.last
+        );
+    }
+
+    #[test]
+    fn rules_without_jit_code_use_the_interpreter_match_path() {
+        let mut yaml = String::from(
+            "rules:\n  - description: explicit interpreter rule\n    regex: '(*UTF)(*NO_JIT)x'\n    color: bold\n",
+        );
+        // The JIT refuses `\C` in UTF mode. A PCRE2 built to never accept
+        // `\C` refuses the pattern itself, so the rule is left out there.
+        let backslash_c_compiles = pcre2::bytes::RegexBuilder::new().build(r"(*UTF)\C").is_ok();
+        if backslash_c_compiles {
+            yaml.push_str(
+                "  - description: JIT-refused rule\n    regex: '(*UTF)\\C'\n    color: underline\n",
+            );
+        }
+        let config = PrismConfig::from_chromaterm_yaml(&yaml).expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+
+        assert_eq!(
+            highlighter.rules.len(),
+            1 + usize::from(backslash_c_compiles)
+        );
+        assert!(highlighter.rules.iter().all(|rule| !rule.uses_jit));
+        assert_eq!(highlighter.style_spans(b"x").len(), 1);
+    }
+
+    #[test]
+    fn ordinary_jit_rules_keep_the_pooled_match_path_when_available() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: ordinary rule\n    regex: x\n    color: bold\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rule compiles");
+        let jit_builds = pcre2::bytes::RegexBuilder::new()
+            .jit(true)
+            .build("x")
+            .is_ok();
+
+        assert_eq!(highlighter.rules[0].uses_jit, jit_builds);
     }
 
     // A rule in UTF mode cannot be searched across a byte that is not UTF-8:

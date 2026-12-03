@@ -6,6 +6,24 @@ All notable changes to PrismTTY are documented here.
 
 ### Security
 
+- Since 1.2.0, a rule file could raise PrismTTY's PCRE2 match or depth limit.
+  A rule's own `(*LIMIT_MATCH=...)` or `(*LIMIT_DEPTH=...)` at the start of
+  its pattern came after PrismTTY's, and PCRE2 used the later one. A rule that
+  sets `LIMIT_MATCH`, `LIMIT_DEPTH`, `LIMIT_RECURSION` or `LIMIT_HEAP` above
+  PrismTTY's own limit is now refused when its rules are compiled: at start,
+  and at a reload or a profile switch during a session, which is then ignored
+  while the old rules stay. A lower setting still works. A match that PCRE2
+  runs without its JIT compiler now also has a heap limit of 4,096 KiB: one
+  rule could take PrismTTY to about 186 MB before the depth limit stopped it,
+  and the same rule now stops at about 14 MB. The heap limit is for one match
+  of one rule. A rule that colors its whole match and runs without the JIT
+  compiler also kept the memory of its largest match for as long as its rules
+  stayed loaded, so a rule file made of many such rules held it many times
+  over: about 2 GB was measured with 470 rules, inside the limits of 512 rules
+  and 256 KiB of patterns. Such a rule, and one the JIT compiler refuses, now
+  frees that memory each time it has searched a piece of output, and the same
+  file peaked at about 25 MB. Rules that run with the JIT compiler are
+  searched as before.
 - Since 1.0.0, a process that could rename entries in the runtime directory,
   or in a parent directory it could write to, could make a starting session or
   `prismtty --reload` delete the files of another directory, or empty a file
@@ -35,6 +53,50 @@ All notable changes to PrismTTY are documented here.
   no `ssh` was typed inside that connection: until now only the plain line did
   that. Versions 1.0.7 to 1.6.2 have the bug (1.6.1 and 1.6.2 measured with a
   real shared connection, the earlier ones read from their code).
+- Under a umask that takes the owner's bits away, such as 0377 or 0777,
+  `--trace-io` refused the trace file PrismTTY had just created: the file was
+  made 0400 or 000, the check that a trace file is 0600 failed, the wrapped
+  command did not run, and the file was left behind, so the next run was
+  refused too. Versions 0.2.6 to 1.6.2 have the bug. When nothing is at the
+  path, PrismTTY now creates the file there and sets it to 0600 through the
+  file it opened, whatever the umask. A file or symbolic link already at the
+  path is checked as before and never changed, so a 0400 or 000 file left by
+  an earlier version is still refused: delete it.
+- The generic profile's IPv6 address rule is no longer switched off for the
+  session by one line that holds an IPv6 address with a zone of many parts,
+  such as a request path in a web server's log that holds `fe80::1` and then
+  the zone `%a.a.a.a` and so on. Measured with PCRE2 10.46 on an Apple silicon
+  Mac and one-letter parts: with JIT, 817 or more parts after the zone's first
+  (a line of 1,643 bytes) made the rule run out of its JIT stack. Where PCRE2
+  runs without JIT (a library built without it, or a system that refuses it),
+  331 parts (671 bytes) made it run out of its depth limit. PrismTTY then
+  printed `rule 'IPv6 address' stopped after a bounded regex match error` and
+  colored no IPv6 address after that read until a reload. Versions 1.3.1 to
+  1.6.2 have the bug. A zone now holds at most 16 parts after its first, each
+  led by `-`, `.` or `_`. Zones with 16 or fewer such parts are colored as
+  before. In a longer one, the address and at most the zone's first 16 parts
+  are colored when the parts are led by `-` or `_`, and only the address when
+  they are led by `.`. The rule's pattern is 5 bytes longer, so a
+  configuration of your own that fit beside the generic profile with fewer
+  than 5 bytes to spare no longer fits.
+
+### Release and QA
+
+- The privacy scan no longer passes a private address in most text that git
+  reads as binary. Its address checks use `git grep -I`, which skips such
+  files: text with a NUL byte in its first 8000 bytes, as a telnet capture has
+  after a bare carriage return, text in UTF-16, and text that `.gitattributes`
+  marks `binary` or `-diff`. The IPv4 check skipped them from 0.2.6 on, the
+  IPv6 check from 1.2.0 on. Now a file git reads as binary fails the scan,
+  which names it, unless its first bytes mark it as a PNG, whose text chunks
+  are read as before, a WebP image, an MP4 or QuickTime file with an ftyp box,
+  a TrueType, OpenType or WOFF font, or a zip, gzip, xz, zstd or bzip2
+  archive. A text file that begins with those bytes is still not read. An
+  empty file still passes.
+- The privacy scan finds a host name under `.corp`, `.internal`, `.lab`,
+  `.lan`, `.local` or `.localdomain` in any case. From 0.2.6 on, a name in
+  capitals passed, and Kerberos realms and directory domains are often written
+  that way. A home directory path in capitals is found too.
 
 ## 1.6.2 - 2026-12-02
 
