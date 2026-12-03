@@ -19,15 +19,16 @@ All notable changes to PrismTTY are documented here.
   deliveries can coalesce into one recheck. Each macOS PTY session uses one
   additional close-on-exec descriptor for the kqueue.
 
-  A watcher-source failure now prevents or cleans up a child, retries cooked
-  restoration during ordinary cleanup, joins the watcher and returns the
-  first source error. Its last resort exits 1 after eight seconds. It cannot
-  run while a process-wide SIGSTOP holds the process, and fires on resume if
-  the deadline passed. If every terminal restore fails or one never returns,
-  terminal mode remains unknown and can be raw. If the
-  deadline fires while spawn has forked but has not returned a pid, that
-  unregistered child cannot be targeted and can remain until its own terminal
-  or parent-loss behavior ends it. The ordinary four-second ending-signal
+  On its ordinary path, a watcher-source failure prevents or cleans up the
+  child, retries cooked restoration, joins the watcher and returns the first
+  source error; an End published separately can decide the result instead. Its
+  last resort exits 1 after eight seconds. It cannot run while a process-wide
+  SIGSTOP holds the process, and fires on resume if the deadline passed. If it
+  fires first, PrismTTY can leave a registered child. If it fires while spawn
+  has forked but has not returned a pid, that unregistered child cannot be
+  targeted and can remain until its own terminal or parent-loss behavior ends
+  it. If every terminal restore fails or one never returns, terminal mode
+  remains unknown and can be raw. The ordinary four-second ending-signal
   deadline is unchanged.
 
   One SIGCONT sent after both PrismTTY and its command have been observed

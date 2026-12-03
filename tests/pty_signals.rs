@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::Child;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread;
@@ -1802,6 +1802,91 @@ fn foreground_stop_near_teardown_does_not_strand_the_wrapper() {
     assert_eq!(exit, Some(0), "foreground teardown stop smoke failed");
 }
 
+#[test]
+fn ordinary_true_sessions_exit_zero_under_two_sigcont_floods() {
+    const SESSIONS: usize = 200;
+    const FLOOD_LIMIT: Duration = Duration::from_millis(20);
+    let config_dir = tempfile::tempdir().expect("flood config directory");
+    let config = config_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty flood config");
+
+    for session in 0..SESSIONS {
+        let pair = native_pty_system()
+            .openpty(PtySize::default())
+            .expect("openpty");
+        let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+        builder.arg("-c");
+        builder.arg(&config);
+        builder.arg("/usr/bin/true");
+        let mut child = pair
+            .slave
+            .spawn_command(builder)
+            .expect("spawn interactive ptty");
+        drop(pair.slave);
+        let pid = child.process_id().expect("wrapper pid") as libc::pid_t;
+        let sends = Arc::new(AtomicUsize::new(0));
+        let (finished_tx, finished_rx) = mpsc::sync_channel(2);
+        let helpers: Vec<_> = (0..2)
+            .map(|_| {
+                let helper_sends = Arc::clone(&sends);
+                let helper_finished = finished_tx.clone();
+                thread::spawn(move || {
+                    let deadline = Instant::now() + FLOOD_LIMIT;
+                    while Instant::now() < deadline {
+                        // SAFETY: pid is the exact wrapper this session
+                        // spawned and remains unreaped until both helpers end.
+                        if unsafe { libc::kill(pid, libc::SIGCONT) } == 0 {
+                            helper_sends.fetch_add(1, Ordering::Relaxed);
+                        }
+                        thread::yield_now();
+                    }
+                    let _ = helper_finished.send(());
+                })
+            })
+            .collect();
+        drop(finished_tx);
+        for _ in 0..2 {
+            finished_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("SIGCONT helper exceeded its deadline");
+        }
+        for helper in helpers {
+            helper.join().expect("join SIGCONT helper");
+        }
+        assert!(sends.load(Ordering::Relaxed) > 0, "session {session}");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll wrapper") {
+                break Some(status.exit_code());
+            }
+            if Instant::now() >= deadline {
+                break None;
+            }
+            thread::sleep(Duration::from_millis(5));
+        };
+        if status.is_none() {
+            // SAFETY: exact owned wrapper cleanup. Continue first so a
+            // stopped wrapper can take the uncatchable signal.
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let reap_deadline = Instant::now() + CLEANUP_WAIT_LIMIT;
+            let mut reaped = false;
+            while Instant::now() < reap_deadline {
+                if child.try_wait().ok().flatten().is_some() {
+                    reaped = true;
+                    break;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            assert!(reaped, "session {session} wrapper was not reaped");
+        }
+        assert_eq!(status, Some(0), "session {session} exited incorrectly");
+    }
+}
+
 /// SIGSTOP cannot be caught, so the wrapper stops without restoring the
 /// terminal, and a shell resets the terminal to its own cooked mode while the
 /// job is stopped. Once continued in the foreground the wrapper must enter raw
@@ -1826,16 +1911,18 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
     let marker_dir = tempfile::tempdir().expect("signal child marker directory");
     let child_pid_path = marker_dir.path().join("child.pid");
     let continue_path = marker_dir.path().join("continued");
+    let progress_path = marker_dir.path().join("progress");
     let size_path = marker_dir.path().join("size");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.env("PRISMTTY_CONTINUED", &continue_path);
+    builder.env("PRISMTTY_PROGRESS", &progress_path);
     builder.env("PRISMTTY_SIZE", &size_path);
     builder.arg("sh");
     builder.arg("-c");
     builder.arg(
-        "trap '' INT; trap 'echo continued >> \"$PRISMTTY_CONTINUED\"' CONT; echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; while true; do stty size > \"$PRISMTTY_SIZE\"; sleep 0.05; done",
+        "trap '' INT; trap 'echo continued >> \"$PRISMTTY_CONTINUED\"' CONT; echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; while true; do stty size > \"$PRISMTTY_SIZE\"; echo resumed >> \"$PRISMTTY_PROGRESS\"; sleep 0.05; done",
     );
     let child = pair
         .slave
@@ -1893,6 +1980,7 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
         .expect("resize outer PTY while wrapper is stopped");
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+    let progress_after_continue = resumed_lines(&progress_path);
     assert!(
         wait_for_condition(Duration::from_secs(5), is_raw),
         "ptty did not reapply raw mode after SIGCONT"
@@ -1901,9 +1989,14 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
         wait_for_condition(Duration::from_secs(5), || {
             std::fs::read_to_string(&size_path).is_ok_and(|size| size.trim() == "32 98")
         }),
-        "direct continue did not wake the resize watcher"
+        "resized PTY was not propagated after the wrapper resumed"
     );
-    thread::sleep(Duration::from_millis(100));
+    assert!(
+        wait_for_condition(Duration::from_secs(2), || {
+            resumed_lines(&progress_path) > progress_after_continue
+        }),
+        "wrapped child made no progress after the direct continue"
+    );
     assert_eq!(
         resumed_lines(&continue_path),
         0,

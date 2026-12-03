@@ -292,17 +292,21 @@ cleanly. PrismTTY acts on the first such signal recorded before the final
 pending-signal check in its shutdown handoff, including one recorded while the
 session is ending; a later recorded one does not replace it. If none is
 recorded by that check, PrismTTY gives the signals back to their previous
-actions. Give-back and any reinstallation of PrismTTY's handlers each use one
-`sigaction` per signal, so a signal during either transition can take its
-previous action or reach PrismTTY's handler, except that SIGUSR1 and SIGUSR2 are
-given back last and never once such a signal is recorded. When such a signal is
-recorded just after they were given back, PrismTTY first puts its handler back
-on those of them it had caught, unless that sigaction fails; one of them that is
-being delivered as that happens can still take its previous action. A handler
+actions, except for the formerly default macOS stop actions described below.
+Give-back and any reinstallation of PrismTTY's handlers each use one `sigaction`
+per signal, so a signal during either transition can take the action being
+installed or reach PrismTTY's handler. The installed action is normally the
+previous action, with the same macOS stop-action exception. SIGUSR1 and SIGUSR2
+are given back last and never once such a signal is recorded. When such a
+signal is recorded just after they were given back, PrismTTY first puts its
+handler back on those of them it had caught, unless that sigaction fails; one
+of them that is being delivered as that happens can still take its previous
+action. A handler
 that entered earlier but records such a signal only after the final check has no
 taker; that signal does not change the session's otherwise determined result.
-After give-back completes without reinstallation, later signals take their
-previous actions. On macOS, PrismTTY never changes the inherited SIGCONT
+After give-back completes without reinstallation, later signals take the
+actions it installed: their previous actions except for those macOS stop
+actions. On macOS, PrismTTY never changes the inherited SIGCONT
 action during a PTY session and observes delivered continues through kqueue.
 An inherited ignored action remains ignored, and an inherited caught handler
 can still run with its own mask and behavior. A direct continue makes PrismTTY

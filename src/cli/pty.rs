@@ -151,8 +151,9 @@ const END_LIMIT: Duration = Duration::from_secs(4);
 /// The handoff of an End, in one session:
 ///
 /// 1. No End: nothing recorded. `SessionSignalWatcher::stop` gives the
-///    signals back to their previous actions; from then on a signal takes
-///    that action, as in 1.4.1.
+///    signals back to their previous actions, except that on macOS a formerly
+///    default SIGTSTP, SIGTTIN or SIGTTOU gets the post-session stop action;
+///    from then on a signal takes the action installed by give-back.
 /// 2. Recorded, not taken: the first `record` wins. If recorded before
 ///    `stop`'s final check, the watcher or `stop` takes it; `stop` may
 ///    already be giving dispositions back.
@@ -164,9 +165,11 @@ const END_LIMIT: Duration = Duration::from_secs(4);
 ///
 /// An End recorded before `stop`'s final check is taken by the watcher or by
 /// `stop`. Give-back and any reinstallation each use one `sigaction` per
-/// signal, so another signal can take its previous action in between; but
-/// SIGUSR1 and SIGUSR2 are given back last, and never once an End is
-/// recorded (see `MessageGate`). A
+/// signal, so another signal can take the action being installed or the
+/// session handler in between. That installed action is normally the previous
+/// action, with the macOS post-session stop exception above. SIGUSR1 and
+/// SIGUSR2 are given back last, and never once an End is recorded (see
+/// `MessageGate`). A
 /// handler that records only after the final check has no taker; that End
 /// does not change the session's otherwise determined result.
 struct PendingEnd {
@@ -3494,6 +3497,8 @@ fn terminal_attrs(fd: RawFd) -> io::Result<libc::termios> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SessionSignalItem {
     PipeByte(u8),
+    // Only the macOS kqueue source and the tests produce this item.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
     Continue,
 }
 
@@ -3517,6 +3522,8 @@ static SIGNAL_SOURCE_WAIT_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
 static SIGNAL_SOURCE_WAIT_PAUSE_ENTERED: AtomicBool = AtomicBool::new(false);
 #[cfg(test)]
 static SIGNAL_SOURCE_WAIT_PAUSE_RELEASED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static DIRECT_CONTINUE_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 #[cfg(test)]
 fn injected_signal_source_wait_failure() -> Option<SessionSignalBatch> {
@@ -3918,13 +3925,17 @@ impl SessionSignalWatcher {
         let mut joined = false;
         if self.write_fd >= 0 {
             if let Err(error) = write_shutdown_wake(self.write_fd) {
-                if error.raw_os_error() == Some(libc::EPIPE) && PENDING_END.get().is_some() {
-                    // The End path can close the reader just before its
-                    // thread returns. Join confirms that no blocked source
-                    // wait remains before EPIPE is accepted.
+                if error.raw_os_error() == Some(libc::EPIPE) {
+                    // Shutdown or an End can let the source finish and close
+                    // its reader before this wake is written. A normal join
+                    // confirms that the closed reader completed the wake.
                     if let Some(thread) = self.thread.take() {
-                        let _ = thread.join();
+                        if thread.join().is_err() {
+                            self.failure.begin(error);
+                        }
                         joined = true;
+                    } else {
+                        self.failure.begin(error);
                     }
                 } else {
                     self.failure.begin(error);
@@ -4302,6 +4313,8 @@ fn handle_session_signal_source(
 }
 
 fn process_direct_continue(raw_mode_state: &Mutex<RawModeLifecycle>) {
+    #[cfg(test)]
+    DIRECT_CONTINUE_COUNT.fetch_add(1, Ordering::SeqCst);
     if let Err(error) = reassert_raw_mode_from_signal_state(raw_mode_state) {
         warn(format_args!(
             "prismtty: could not reapply raw terminal mode: {error}"
@@ -5174,6 +5187,7 @@ mod tests {
             return;
         };
         CAUGHT_SIGCONT_COUNT.store(0, Ordering::SeqCst);
+        super::DIRECT_CONTINUE_COUNT.store(0, Ordering::SeqCst);
         let action = match state.as_str() {
             "default" => libc::SIG_DFL,
             "ignored" => libc::SIG_IGN,
@@ -5205,13 +5219,23 @@ mod tests {
         unsafe {
             libc::kill(libc::getpid(), libc::SIGCONT);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            holds_within(Duration::from_secs(2), || {
+                super::DIRECT_CONTINUE_COUNT.load(Ordering::SeqCst) >= 1
+            }),
+            "watcher did not observe the running continue"
+        );
         let running_count = CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst);
         // SAFETY: target is this probe process and the watcher catches SIGTSTP.
         unsafe {
             libc::kill(libc::getpid(), libc::SIGTSTP);
         }
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(
+            holds_within(Duration::from_secs(2), || {
+                super::DIRECT_CONTINUE_COUNT.load(Ordering::SeqCst) >= 2
+            }),
+            "watcher did not observe the post-stop continue"
+        );
         let resumed_count = CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst);
         let _ = watcher.stop();
         let after = signal_action_for_test(libc::SIGCONT);
@@ -5229,29 +5253,98 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
-    fn run_stopped_sigcont_probe(state: &str) -> String {
+    #[test]
+    fn sigcont_stopped_probe_that_never_finishes() {
+        if probe_state("sigcont_stopped_probe_that_never_finishes").is_none() {
+            return;
+        }
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            // SAFETY: this test-only last resort prevents a red-run child
+            // from surviving an unbounded parent helper.
+            unsafe { libc::_exit(77) }
+        });
+        // SAFETY: the parent helper observes this exact child stop and sends
+        // one continue before applying its completion deadline.
+        unsafe {
+            libc::raise(libc::SIGSTOP);
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_stopped_sigcont_probe(probe: &str, state: &str, finish_limit: Duration) -> String {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
+
+        fn drain(pipe: &mut impl Read, output: &mut Vec<u8>) {
+            let mut bytes = [0_u8; 4096];
+            loop {
+                match pipe.read(&mut bytes) {
+                    Ok(0) => return,
+                    Ok(read) => output.extend_from_slice(&bytes[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => panic!("read probe output: {error}"),
+                }
+            }
+        }
+
+        fn reap_after_kill(
+            child: &mut std::process::Child,
+            stdout: &mut impl Read,
+            stderr: &mut impl Read,
+            stdout_bytes: &mut Vec<u8>,
+            stderr_bytes: &mut Vec<u8>,
+        ) -> Option<std::process::ExitStatus> {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                drain(stdout, stdout_bytes);
+                drain(stderr, stderr_bytes);
+                if let Some(status) = child.try_wait().expect("poll killed disposition probe") {
+                    drain(stdout, stdout_bytes);
+                    drain(stderr, stderr_bytes);
+                    return Some(status);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
 
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, path)| path);
-        let child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
-                &format!("{module}::sigcont_disposition_probe"),
+                &format!("{module}::{probe}"),
                 "--nocapture",
                 "--test-threads=1",
             ])
-            .env(PROBE, format!("sigcont_disposition_probe:{state}"))
+            .env(PROBE, format!("{probe}:{state}"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .expect("run disposition probe");
+        let mut stdout = child.stdout.take().expect("probe stdout");
+        let mut stderr = child.stderr.take().expect("probe stderr");
+        super::set_fd_nonblocking(stdout.as_raw_fd()).expect("nonblocking probe stdout");
+        super::set_fd_nonblocking(stderr.as_raw_fd()).expect("nonblocking probe stderr");
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
         let pid = child.id() as libc::pid_t;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut stopped = false;
+        let mut ended_before_stop = None;
         while Instant::now() < deadline {
+            drain(&mut stdout, &mut stdout_bytes);
+            drain(&mut stderr, &mut stderr_bytes);
             let mut status = 0;
             // SAFETY: status is valid and pid is the exact child started above.
             let waited =
@@ -5261,7 +5354,8 @@ mod tests {
                     stopped = true;
                     break;
                 }
-                panic!("disposition probe ended before its supervised stop: {status}");
+                ended_before_stop = Some(status);
+                break;
             }
             assert!(
                 waited >= 0,
@@ -5270,24 +5364,81 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        if stopped {
+        if ended_before_stop.is_some() {
+            drain(&mut stdout, &mut stdout_bytes);
+            drain(&mut stderr, &mut stderr_bytes);
+            panic!(
+                "probe {state} ended before its supervised stop: status={ended_before_stop:?} stdout={} stderr={}",
+                String::from_utf8_lossy(&stdout_bytes),
+                String::from_utf8_lossy(&stderr_bytes)
+            );
+        } else if stopped {
             // SAFETY: pid is the exact stopped child and this is the one
             // supported continue sent after observed stopped status.
             unsafe {
                 libc::kill(pid, libc::SIGCONT);
             }
         } else {
-            // SAFETY: exact owned child cleanup.
+            // SAFETY: exact owned child cleanup. Continue first so a stopped
+            // process can take the uncatchable signal.
             unsafe {
                 libc::kill(pid, libc::SIGCONT);
                 libc::kill(pid, libc::SIGKILL);
             }
+            let status = reap_after_kill(
+                &mut child,
+                &mut stdout,
+                &mut stderr,
+                &mut stdout_bytes,
+                &mut stderr_bytes,
+            );
+            panic!(
+                "probe {state} did not reach its supervised stop: status={status:?} stdout={} stderr={}",
+                String::from_utf8_lossy(&stdout_bytes),
+                String::from_utf8_lossy(&stderr_bytes)
+            );
         }
-        let output = child.wait_with_output().expect("wait disposition probe");
-        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+
+        let finish_deadline = Instant::now() + finish_limit;
+        let mut timed_out = false;
+        let status = loop {
+            drain(&mut stdout, &mut stdout_bytes);
+            drain(&mut stderr, &mut stderr_bytes);
+            if let Some(status) = child.try_wait().expect("poll disposition probe") {
+                break Some(status);
+            }
+            if Instant::now() >= finish_deadline {
+                timed_out = true;
+                // SAFETY: exact owned child cleanup. Continue first in case a
+                // faulty probe stopped again before its deadline.
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                break reap_after_kill(
+                    &mut child,
+                    &mut stdout,
+                    &mut stderr,
+                    &mut stdout_bytes,
+                    &mut stderr_bytes,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drain(&mut stdout, &mut stdout_bytes);
+        drain(&mut stderr, &mut stderr_bytes);
+        let printed = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        if timed_out {
+            panic!(
+                "probe {state} did not finish within {finish_limit:?}: status={status:?} stdout={printed} stderr={}",
+                String::from_utf8_lossy(&stderr_bytes)
+            );
+        }
+        let status = status.expect("completed probe was not reaped");
         assert!(
-            stopped && output.status.success() && output.status.signal().is_none(),
-            "probe {state}: {output:?}"
+            status.success() && status.signal().is_none(),
+            "probe {state}: status={status:?} stdout={printed} stderr={}",
+            String::from_utf8_lossy(&stderr_bytes)
         );
         printed
     }
@@ -5296,7 +5447,11 @@ mod tests {
     #[test]
     fn macos_sigcont_dispositions_stay_unchanged_and_ignore_reaches_exec() {
         for state in ["default", "ignored", "caught"] {
-            let printed = run_stopped_sigcont_probe(state);
+            let printed = run_stopped_sigcont_probe(
+                "sigcont_disposition_probe",
+                state,
+                Duration::from_secs(5),
+            );
             assert!(
                 printed.contains("unchanged=true saved=false")
                     && printed.contains("exec_ignored=true"),
@@ -5309,6 +5464,34 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stopped_sigcont_probe_fails_within_its_completion_limit() {
+        let started = Instant::now();
+        let result = std::panic::catch_unwind(|| {
+            run_stopped_sigcont_probe(
+                "sigcont_stopped_probe_that_never_finishes",
+                "parked",
+                Duration::from_millis(200),
+            )
+        });
+        let panic = result.expect_err("non-finishing probe unexpectedly succeeded");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic");
+        assert!(
+            message.contains("did not finish within 200ms"),
+            "wrong bounded failure: {message}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "probe completion limit was not enforced: {:?}",
+            started.elapsed()
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -6662,6 +6845,73 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_wake_epipe_probe() {
+        let Some(state) = probe_state("shutdown_wake_epipe_probe") else {
+            return;
+        };
+        let mut watcher = super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        )
+        .expect("watcher");
+        if state == "failure" {
+            watcher
+                .failure
+                .begin(std::io::Error::other("stored watcher failure"));
+        } else if state == "end" {
+            *super::forward_child_lock() = super::ReapState::Reaped(0);
+        }
+
+        watcher.shutdown.store(true, Ordering::SeqCst);
+        super::write_shutdown_wake(watcher.write_fd).expect("wake source after shutdown");
+        assert!(
+            holds_within(Duration::from_secs(2), || {
+                watcher
+                    .thread
+                    .as_ref()
+                    .is_some_and(std::thread::JoinHandle::is_finished)
+            }),
+            "watcher source did not finish before stop"
+        );
+        if state == "end" {
+            super::PENDING_END.record(libc::SIGTERM);
+        }
+
+        let error = watcher.stop();
+        println!(
+            "state={state} error={error:?} outcome={:?}",
+            super::published_end_outcome()
+        );
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_after_normal_source_exit_is_success() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "normal");
+        assert!(printed.contains("state=normal error=None"), "{printed}");
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_preserves_a_stored_watcher_failure() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "failure");
+        assert!(
+            printed.contains("stored watcher failure") && !printed.contains("Broken pipe"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_still_lets_a_recorded_end_decide() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "end");
+        assert!(
+            printed.contains("state=end error=None")
+                && printed.contains("signal: 15")
+                && printed.contains("leader_status: Some(0)")
+                && printed.contains("NormalEnd"),
+            "{printed}"
+        );
+    }
+
+    #[test]
     fn watcher_source_failure_keeps_first_error_and_restore_context() {
         let terminal = super::RawModeState {
             stdin_fd: -1,
@@ -6870,6 +7120,10 @@ mod tests {
             joined,
             !super::process_group_exists(child_pid)
         );
+        // This probe is the session leader of that terminal. Closing the
+        // master here would hang the terminal up and end the probe by SIGHUP
+        // before it can exit 0 (seen on Linux), so keep it open to the end.
+        std::mem::forget(terminal_pair);
     }
 
     #[test]
