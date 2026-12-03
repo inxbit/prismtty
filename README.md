@@ -520,6 +520,12 @@ cleans temporary files, a session detects the deletion on a later output chunk,
 not at once. While the location cannot be used, it retries at most once per
 second and live reload is unavailable. Once the session can check and use a
 directory created in the same location, later reload requests reach it again.
+A reload requested while the location cannot be used, or before the session
+finds the new directory, is normally taken when the session recovers. It can be
+missed because the session compares the request's time with a time it already
+recorded, initially the time of its own registration, and a new directory on
+another file system can keep coarser or older times. Asking again after the
+session has recovered works as usual.
 On Linux, detection requires the removed open directory to report a link count
 of zero. A file system that keeps the count above zero is not covered.
 PrismTTY owns `pids.d` and `reload` in that directory: it creates `pids.d` if
