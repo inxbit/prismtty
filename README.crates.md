@@ -173,7 +173,9 @@ to NAME closed by foreign host]`, where NAME is the host you typed in the `ssh`,
 prompt you were at when you opened that connection, ending within the first 512
 bytes after the echo of your exit line (bytes as received, escape sequences not
 counted), with both lines within 3 seconds. A complete prompt line confirms at
-once, unless it follows an Enter alone. A waiting prompt confirms when the next line you type there, with at least
+once, unless it follows an Enter alone. Output in the read that brings that
+prompt is not used to recognize a device: a banner the parent prints there
+counts when it arrives again. A waiting prompt confirms when the next line you type there, with at least
 one character before its Enter, is followed by exactly the bytes you typed, with
 nothing else shown in between and your Enter matched by a carriage return or a
 line feed. The colors change at that line end: the prompt line and the part of
@@ -217,7 +219,10 @@ gitstatusd, does not hold the colors back. The colors stay as before while the
 shell has any job in the background or stopped, for commands that run no job of
 their own (builtins, job control off), after a line that starts with `exec`, and
 for sessions opened by typing `ssh`, `mosh`, `telnet`, `screen`, `cu`, `minicom`
-or `picocom`. When a job has made a check decline and then ends, the colors do
+or `picocom`. The `screen` that ships with macOS prints `[detached]` when you
+detach, which is not a close line PrismTTY knows (`[screen is terminating]` and
+`[detached from NAME]` are), so the colors of a device shown inside it can stay
+at the laptop's prompt after a detach. When a job has made a check decline and then ends, the colors do
 not come back while nothing more is drawn: the next check comes with the same
 prompt drawn again, with the end of a later command, or with your next key if it
 was the listing of the shell's processes that did not prove the shell alone. A
@@ -503,6 +508,13 @@ directory keeps its mode. A symbolic link, or a directory that your group or
 other users can write to, is refused, which only turns off live reload for that
 session. PrismTTY makes its own default directory private to you (mode 0700)
 before it is used.
+On macOS, an access control list (ACL) counts as well: an existing directory is
+also refused when an ACL entry lets someone other than its owner add or delete
+entries in it or change its owner or its permissions, or lets them write,
+delete, or change the times, the extended attributes, the owner or the
+permissions of the files created in it. PrismTTY removes the allow entries that
+its default directory, a
+directory it creates, or `pids.d` inherited before it creates files in them.
 Each session checks the runtime directory when it starts and keeps using that
 same directory while it still exists, even if the directory is renamed or
 replaced. If it is deleted while sessions run, for example by a program that
