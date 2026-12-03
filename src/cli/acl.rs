@@ -24,6 +24,7 @@ const ACL_APPEND_DATA: libc::c_int = 1 << 5;
 const ACL_ADD_SUBDIRECTORY: libc::c_int = 1 << 5;
 const ACL_DELETE_CHILD: libc::c_int = 1 << 6;
 const ACL_WRITE_ATTRIBUTES: libc::c_int = 1 << 8;
+const ACL_WRITE_EXTATTRIBUTES: libc::c_int = 1 << 10;
 const ACL_WRITE_SECURITY: libc::c_int = 1 << 12;
 const ACL_CHANGE_OWNER: libc::c_int = 1 << 13;
 const ACL_ENTRY_FILE_INHERIT: libc::c_int = 1 << 5;
@@ -38,11 +39,14 @@ const DIRECTORY_WRITE_PERMISSIONS: [libc::c_int; 5] = [
     ACL_CHANGE_OWNER,
 ];
 
-const FILE_WRITE_PERMISSIONS: [libc::c_int; 6] = [
+// Writing a resource fork through an extended attribute changes the
+// modification time, so that right counts as well.
+const FILE_WRITE_PERMISSIONS: [libc::c_int; 7] = [
     ACL_WRITE_DATA,
     ACL_APPEND_DATA,
     ACL_DELETE,
     ACL_WRITE_ATTRIBUTES,
+    ACL_WRITE_EXTATTRIBUTES,
     ACL_WRITE_SECURITY,
     ACL_CHANGE_OWNER,
 ];

@@ -53,12 +53,13 @@ All notable changes to PrismTTY are documented here.
   off for that session, with the usual warning) when an ACL entry lets
   someone other than its owner add or delete entries in it or change its
   owner or its permissions, or gives them, on the files created in it, the
-  right to write, delete, or change the times, the owner or the permissions.
-  An existing directory is never changed; one whose ACL only denies, only
-  lets others read, names only its owner, or reaches only its
-  subdirectories is accepted as before. From its own default directory, a
-  directory it creates, and `pids.d`, PrismTTY removes every allow entry
-  before it creates files in them. Such an entry is added by a folder's
+  right to write, delete, or change the times, the extended attributes, the
+  owner or the permissions. The mode and the ACL of an existing directory
+  are left as they are; one whose ACL only denies, only lets others read,
+  names only its owner, or reaches only its subdirectories is accepted as
+  before. From its own default directory, a directory it creates, and
+  `pids.d`, PrismTTY removes every allow entry before it creates files in
+  them. Such an entry is added by a folder's
   owner, by an administrator, or by an account they gave that right; the
   temporary folders of a stock macOS carry none. Linux is unchanged.
 

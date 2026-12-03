@@ -1610,6 +1610,37 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn macos_acl_runtime_override_refuses_file_inherit_write_extended_attributes() {
+        // Writing a resource fork through an extended attribute changes a
+        // file's modification time, which a session reads from the marker.
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(temp.path());
+        let runtime = temp.path().join("runtime");
+        std::fs::create_dir(&runtime).expect("runtime directory creates");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("runtime directory mode sets");
+        crate::cli::acl::add_entry_for_test(
+            &runtime,
+            "everyone allow list,search,writeextattr,file_inherit",
+        );
+
+        let before = crate::cli::acl::listing_for_test(&runtime);
+        assert!(
+            before.contains(" allow list,search,writeextattr,file_inherit"),
+            "expected ACL missing: {before}"
+        );
+        let error = super::request_reload_in_dir(&runtime, super::DirOrigin::Override, |_| true)
+            .expect_err("file-inherited write extended attributes is refused");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("writable by other users"));
+        assert_eq!(crate::cli::acl::listing_for_test(&runtime), before);
+        assert!(!runtime.join("reload").exists());
+        assert!(!runtime.join(super::PID_DIR_NAME).exists());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
     fn macos_acl_runtime_override_refuses_only_inherit_file_write_attributes() {
         let temp = tempfile::tempdir().expect("tempdir creates");
         crate::cli::acl::remove_acl_for_test(temp.path());

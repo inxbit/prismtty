@@ -498,8 +498,9 @@ before it is used.
 On macOS, an access control list (ACL) counts as well: an existing directory is
 also refused when an ACL entry lets someone other than its owner add or delete
 entries in it or change its owner or its permissions, or lets them write,
-delete, or change the times, the owner or the permissions of the files created
-in it. PrismTTY removes the allow entries that its default directory, a
+delete, or change the times, the extended attributes, the owner or the
+permissions of the files created in it. PrismTTY removes the allow entries that
+its default directory, a
 directory it creates, or `pids.d` inherited before it creates files in them.
 Each session checks the runtime directory when it starts and keeps using that
 same directory while it still exists, even if the directory is renamed or
