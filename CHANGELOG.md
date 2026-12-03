@@ -27,6 +27,20 @@ All notable changes to PrismTTY are documented here.
   syntax that cannot be a PCRE2 start item. An actual leading match, depth,
   recursion or heap setting above PrismTTY's own limit is still refused.
 
+### Release and QA
+
+- The privacy scan no longer ends in a traceback when a tracked path in its
+  binary-file pass has become a directory or is a checked-out submodule.
+  Versions 1.3.13 to 1.6.4 have the bug. A non-regular entry is now closed and
+  skipped, and the other files still decide the result. The scan also finds
+  an address outside the documentation ranges in the name of any tracked or
+  untracked nonignored file, and in the stored target of a tracked symbolic
+  link. IPv4 addresses in tracked names and link targets passed from 0.2.6 to
+  1.6.4, and IPv6 addresses passed from 1.2.0 to 1.6.4. Documentation-range
+  addresses remain allowed. A symbolic link is still never followed, a link
+  in place of a parent directory still makes the path unreadable, and ignored
+  untracked paths are still outside the scan.
+
 ## 1.6.4 - 2026-12-02
 
 ### Security

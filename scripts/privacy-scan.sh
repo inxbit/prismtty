@@ -42,9 +42,12 @@ tracked_or_untracked = subprocess.run(
 if tracked_or_untracked.returncode != 0:
     sys.stderr.buffer.write(tracked_or_untracked.stderr)
     sys.exit(tracked_or_untracked.returncode)
+listed_paths = [
+    path for path in tracked_or_untracked.stdout.split(b"\0") if path
+]
 capture_paths = [
     path
-    for path in tracked_or_untracked.stdout.split(b"\0")
+    for path in listed_paths
     if capture_path_pattern.search(path)
 ]
 if capture_paths:
@@ -264,9 +267,18 @@ def text_lines(field):
 
 # No address is longer than 45 characters. The IPv6 pattern takes time
 # quadratic in the length of a run of the characters an address is made of, so
-# a longer run is taken out of PNG text, and of the name of the PNG file,
-# before the pattern sees it.
+# a longer run is taken out of PNG text, names and link targets before the
+# pattern sees it.
 overlong_address_pattern = re.compile(r"[0-9A-Fa-f:.]{65,}")
+
+embedded_ipv4_findings = []
+embedded_ipv6_findings = []
+for raw_path in listed_paths:
+    path = os.fsdecode(raw_path)
+    if outside_documentation_ipv4(path):
+        embedded_ipv4_findings.append(f"{path}:embedded:")
+    if outside_documentation_ipv6(overlong_address_pattern.sub(" ", path)):
+        embedded_ipv6_findings.append(f"{path}:embedded:")
 
 text_files = subprocess.run(
     ["git", "grep", "--untracked", "--exclude-standard", "-I", "-l", "-z", "-e", "^", "--", "."],
@@ -287,28 +299,34 @@ binary_paths = sorted(
 
 
 def open_in_repository(root, raw_path):
-    """A descriptor for the file at a path git lists, or None when the path
-    cannot be opened as git grep would read it. No part of the path may be a
-    symbolic link: each directory is opened from the one above it, so a link
-    put in the place of a directory leads nowhere. No open waits on a pipe
-    or a device, whichever part of the path one stands in for."""
+    """A descriptor for the file at a path git lists, or its stored link
+    target. No parent may be a symbolic link: each directory is opened from
+    the one above it, so a link put in the place of a directory leads nowhere.
+    The final link is read but never followed. No open waits on a pipe or a
+    device, whichever part of the path one stands in for."""
     *parents, name = raw_path.split(b"/")
     unfollowed = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
     directory = os.dup(root)
     try:
-        for parent in parents:
-            below = os.open(parent, unfollowed | os.O_DIRECTORY, dir_fd=directory)
-            os.close(directory)
-            directory = below
-        return os.open(name, unfollowed, dir_fd=directory)
-    except OSError:
-        return None
+        try:
+            for parent in parents:
+                below = os.open(parent, unfollowed | os.O_DIRECTORY, dir_fd=directory)
+                os.close(directory)
+                directory = below
+        except OSError:
+            return None, None
+        try:
+            return os.open(name, unfollowed, dir_fd=directory), None
+        except OSError:
+            try:
+                return None, os.readlink(name, dir_fd=directory)
+            except OSError:
+                return None, None
     finally:
         os.close(directory)
 
 
-# Each line of PNG text is checked as it is read, on its own: the name of the
-# file is checked once, so what a line costs does not grow with the path.
+# Each line of PNG text is checked as it is read, on its own.
 # The path and host search numbers the lines it is sent, and `first_lines`
 # says which file a number belongs to.
 marker_matches = tempfile.TemporaryFile()
@@ -320,20 +338,28 @@ marker_search = subprocess.Popen(
 lines_sent = 0
 first_lines = []
 first_line_paths = []
-embedded_ipv4_findings = []
-embedded_ipv6_findings = []
 repository = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
 for raw_path in binary_paths:
     path = os.fsdecode(raw_path)
     # Like git grep, this reads regular files only, and reaches them through
     # directories only: a link is never followed out of the repository.
-    descriptor = open_in_repository(repository, raw_path)
+    descriptor, raw_link_target = open_in_repository(repository, raw_path)
+    if raw_link_target is not None:
+        link_target = os.fsdecode(raw_link_target)
+        if outside_documentation_ipv4(link_target):
+            embedded_ipv4_findings.append(f"{path}:embedded:{link_target}")
+        if outside_documentation_ipv6(
+            overlong_address_pattern.sub(" ", link_target)
+        ):
+            embedded_ipv6_findings.append(f"{path}:embedded:{link_target}")
+        continue
     if descriptor is None:
         continue
+    status = os.fstat(descriptor)
+    if not stat.S_ISREG(status.st_mode):
+        os.close(descriptor)
+        continue
     with os.fdopen(descriptor, "rb") as binary_file:
-        status = os.fstat(descriptor)
-        if not stat.S_ISREG(status.st_mode):
-            continue
         head = binary_file.read(len(PNG_SIGNATURE))
         if head != PNG_SIGNATURE:
             head += binary_file.read(4)
@@ -363,12 +389,6 @@ for raw_path in binary_paths:
             if not first_line_paths or first_line_paths[-1] != path:
                 first_lines.append(lines_sent + 1)
                 first_line_paths.append(path)
-                # A file with text is named in what is reported, so its name
-                # is held to the same rule as the names of text files.
-                if outside_documentation_ipv4(path):
-                    embedded_ipv4_findings.append(f"{path}:embedded:")
-                if outside_documentation_ipv6(overlong_address_pattern.sub(" ", path)):
-                    embedded_ipv6_findings.append(f"{path}:embedded:")
             lines_sent += 1
             marker_search.stdin.write(text.encode("utf-8") + b"\n")
             if outside_documentation_ipv4(text):
@@ -403,6 +423,7 @@ result = subprocess.run(
         "--untracked",
         "--exclude-standard",
         "-n",
+        "-z",
         "-I",
         "-E",
         r"(^|[^0-9])([0-9]{1,3}\.){3}[0-9]{1,3}([^0-9]|$)",
@@ -420,9 +441,13 @@ if result.returncode not in (0, 1):
     sys.stderr.write(result.stderr)
     sys.exit(result.returncode)
 
-findings = [
-    line for line in result.stdout.splitlines() if outside_documentation_ipv4(line)
-] + embedded_ipv4_findings
+findings = []
+for record in result.stdout.split("\n"):
+    path, _, rest = record.partition("\0")
+    number, _, content = rest.partition("\0")
+    if outside_documentation_ipv4(content):
+        findings.append(f"{path}:{number}:{content}")
+findings += embedded_ipv4_findings
 
 if findings:
     print("IPv4 address outside documentation ranges found:")
@@ -460,7 +485,7 @@ findings = []
 for record in result.stdout.split("\n"):
     path, _, rest = record.partition("\0")
     number, _, content = rest.partition("\0")
-    if outside_documentation_ipv6(path, content):
+    if outside_documentation_ipv6(content):
         findings.append(f"{path}:{number}:{content}")
 findings += embedded_ipv6_findings
 
