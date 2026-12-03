@@ -410,8 +410,10 @@ pub(crate) struct ProfileRuntime {
     /// input ends the wait for a later line; a push or pop ends all tracking.
     logout_close_due: Option<u64>,
     /// The unfinished line that had already begun when `logout` popped its
-    /// connection. It is completed only for close-marker inspection. An empty
-    /// string means it exceeded the close-marker window and is discarded
+    /// connection, as printed. It is held back while it can still become a
+    /// close line. Completed into one, it is the line that exit owed; as soon
+    /// as it cannot become one, it is read as ordinary output. An empty
+    /// string means it exceeded the close-marker window and is skipped
     /// through its terminator.
     logout_close_partial: Option<String>,
     /// What the client of a pending telnet attempt announced.
@@ -1155,41 +1157,70 @@ impl ProfileRuntime {
         visible_output: &[u8],
         store: &ProfileStore,
     ) -> Option<Vec<String>> {
-        if self.logout_close_partial.is_some() {
-            let Some(line_end) = visible_output
+        if let Some(kept) = self.logout_close_partial.take() {
+            let line_end = visible_output
                 .iter()
-                .position(|byte| matches!(byte, b'\r' | b'\n'))
-            else {
-                self.extend_logout_close_partial(visible_output);
+                .position(|byte| matches!(byte, b'\r' | b'\n'));
+            let rest_from = line_end.map_or(visible_output.len(), |end| {
+                if visible_output[end] == b'\r' && visible_output.get(end + 1) == Some(&b'\n') {
+                    end + 2
+                } else {
+                    end + 1
+                }
+            });
+            let rest = &visible_output[rest_from..];
+            if kept.is_empty() {
+                // The line outgrew the close line window: it is skipped up to
+                // its end.
+                if line_end.is_none() {
+                    self.logout_close_partial = Some(kept);
+                    return None;
+                }
+                if rest.is_empty() {
+                    return None;
+                }
+                return self.observe_output_inner(rest, store);
+            }
+            let mut line = kept;
+            line.push_str(&String::from_utf8_lossy(&visible_output[..rest_from]));
+            let lower = line.to_ascii_lowercase();
+            let can_be_close_line = unterminated_line_that_can_become_close_marker(
+                lower.trim_end_matches(is_line_terminator),
+            )
+            .is_some();
+            let too_long = line.len() > CLOSE_MARKER_WINDOW_LIMIT;
+            if line_end.is_none() {
+                if !can_be_close_line {
+                    // It is a prompt or other output after all: read it whole,
+                    // like any other output.
+                    return self.observe_output_inner(line.as_bytes(), store);
+                }
+                self.logout_close_partial = Some(if too_long { String::new() } else { line });
                 return None;
-            };
-            let rest_from = if visible_output[line_end] == b'\r'
-                && visible_output.get(line_end + 1) == Some(&b'\n')
-            {
-                line_end + 2
-            } else {
-                line_end + 1
-            };
-            self.extend_logout_close_partial(&visible_output[..rest_from]);
-            let completed = self.logout_close_partial.take().unwrap_or_default();
-            let marker = (!completed.is_empty())
-                .then(|| observed_close_markers(&completed).into_iter().next())
-                .flatten();
+            }
+            if can_be_close_line && too_long {
+                if rest.is_empty() {
+                    return None;
+                }
+                return self.observe_output_inner(rest, store);
+            }
+            let marker = observed_close_markers(&lower).into_iter().next();
             if let Some(marker) = marker {
                 self.logout_close_due = None;
                 self.clear_output_window();
                 self.clear_pending_prompt();
-                if marker.kind == CloseMarkerKind::Logout {
-                    let mut reconstructed = completed;
-                    reconstructed.push_str(&String::from_utf8_lossy(&visible_output[rest_from..]));
-                    return self.observe_output_inner(reconstructed.as_bytes(), store);
+                if marker.kind != CloseMarkerKind::Logout {
+                    // The line the earlier `logout` owed: it ends nothing more.
+                    if rest.is_empty() {
+                        return None;
+                    }
+                    return self.observe_output_inner(rest, store);
                 }
             }
-            let rest = &visible_output[rest_from..];
-            if rest.is_empty() {
-                return None;
-            }
-            return self.observe_output_inner(rest, store);
+            // Another `logout`, or a line that is no close line: read it
+            // whole, with what follows it.
+            line.push_str(&String::from_utf8_lossy(rest));
+            return self.observe_output_inner(line.as_bytes(), store);
         }
 
         let text = String::from_utf8_lossy(visible_output);
@@ -1283,9 +1314,19 @@ impl ProfileRuntime {
             CLOSE_MARKER_WINDOW_LIMIT,
         ));
         if !close_markers.is_empty() {
-            let unfinished_close =
-                unterminated_line_that_can_become_close_marker(&self.output_window_lower)
-                    .map(str::to_owned);
+            // Kept as printed: what turns out to be no close line is read
+            // again as ordinary output.
+            let unfinished_close = unterminated_line_that_can_become_close_marker(
+                &self.output_window_lower,
+            )
+            .map(|line| {
+                self.output_window
+                    .len()
+                    .checked_sub(line.len())
+                    .and_then(|start| self.output_window.get(start..))
+                    .unwrap_or(line)
+                    .to_owned()
+            });
             // The close line of an exit whose `logout` came in an earlier
             // read ends nothing more, whichever host it names, as in one
             // read.
@@ -2283,21 +2324,6 @@ impl ProfileRuntime {
     fn clear_logout_close_tracking(&mut self) {
         self.logout_close_due = None;
         self.logout_close_partial = None;
-    }
-
-    fn extend_logout_close_partial(&mut self, output: &[u8]) {
-        let Some(partial) = self.logout_close_partial.as_mut() else {
-            return;
-        };
-        if partial.is_empty() {
-            return;
-        }
-        let text = String::from_utf8_lossy(output);
-        if partial.len().saturating_add(text.len()) > CLOSE_MARKER_WINDOW_LIMIT {
-            partial.clear();
-        } else {
-            partial.push_str(&text.to_ascii_lowercase());
-        }
     }
 
     fn clear_output_window(&mut self) {
@@ -4372,11 +4398,11 @@ mod tests {
         assert_eq!(runtime.stack_len(), 0);
     }
 
-    // An ambiguous close-line prefix is kept out of profile and prompt
-    // detection until its physical line ends. Once it is ordinary output, a
-    // later close line is still paired with the earlier `logout`.
+    // A line that only starts like a close line is held back while it can
+    // still become one, then read as ordinary output. A later close line is
+    // still paired with the earlier `logout`.
     #[test]
-    fn an_unfinished_close_candidate_is_used_only_for_close_marker_scanning() {
+    fn a_line_that_only_starts_like_a_close_line_does_not_end_the_wait() {
         let store = ProfileStore::builtin();
         for (prefix, remainder) in [("C", "isco IOS Software"), ("s", "w1>")] {
             let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
@@ -4399,11 +4425,93 @@ mod tests {
         }
     }
 
+    // The parent's prompt follows a `logout` that no close line follows. A
+    // read that ends inside it, where its first characters could still be
+    // the start of a close line, must leave the prompt as readable as one
+    // read does: the prompt is seen, it is the last output line, and the
+    // typed `ssh` after it is tracked from that prompt.
+    #[test]
+    fn a_prompt_cut_where_it_could_still_be_a_close_line_is_read_as_a_prompt() {
+        let store = ProfileStore::builtin();
+        let start = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let state = |runtime: &ProfileRuntime| {
+            (
+                runtime.stack_len(),
+                runtime.active_profiles(),
+                runtime.stack.last().map(|frame| frame.prompt_seen),
+                runtime.last_output_line.clone(),
+                runtime.pending_parent_prompt.is_some(),
+                runtime.logout_close_partial.clone(),
+            )
+        };
+        for prompt in [
+            "sw1> ",
+            "cab@sw1> ",
+            "lab@sw1> ",
+            "tab@sw1> ",
+            "[lab@sw1 ~]$ ",
+            "connor@sw1> ",
+        ] {
+            let output = format!("logout\r\n{prompt}");
+            let run = |cut: Option<usize>| {
+                let mut runtime = start.clone();
+                runtime.observe_input(b"exit\r");
+                match cut {
+                    Some(cut) => {
+                        runtime.observe_output(&output.as_bytes()[..cut], &store);
+                        runtime.observe_output(&output.as_bytes()[cut..], &store);
+                    }
+                    None => {
+                        runtime.observe_output(output.as_bytes(), &store);
+                    }
+                }
+                let at_prompt = state(&runtime);
+                runtime.observe_input(b"ssh sw9\r");
+                runtime.observe_output(
+                    b"ssh sw9\r\n--- JUNOS 22.4R3 Kernel 64-bit\r\nlab@sw9> ",
+                    &store,
+                );
+                (at_prompt, state(&runtime))
+            };
+            let whole = run(None);
+            assert_eq!(whole.0.2, Some(true), "{prompt:?}");
+            assert_eq!(whole.0.3, prompt, "{prompt:?}");
+            assert_eq!(whole.0.5, None, "{prompt:?}");
+            assert_eq!(whole.1.0, 2, "{prompt:?}");
+            for cut in "logout\r\n".len()..output.len() {
+                assert_eq!(run(Some(cut)), whole, "{prompt:?} cut at byte {cut}");
+            }
+        }
+    }
+
+    // What cannot be a close line any more is not held back, however much of
+    // it comes without a line end.
+    #[test]
+    fn output_that_stops_looking_like_a_close_line_is_not_held_back() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"logout\r\nC", &store);
+        assert_eq!(runtime.logout_close_partial.as_deref(), Some("C"));
+        runtime.observe_output(
+            "x".repeat(super::CLOSE_MARKER_WINDOW_LIMIT).as_bytes(),
+            &store,
+        );
+
+        assert_eq!(runtime.logout_close_partial, None);
+        assert!(runtime.last_output_line.starts_with("Cxxx"));
+        assert_eq!(
+            runtime.observe_output(b"\r\nConnection to sw1 closed.\r\n", &store),
+            None
+        );
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+    }
+
     #[test]
     fn an_overlong_unfinished_close_candidate_is_discarded_through_its_line_end() {
         let store = ProfileStore::builtin();
         let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
-        runtime.observe_output(b"logout\r\nC", &store);
+        runtime.observe_output(b"logout\r\nConnection to ", &store);
         runtime.observe_output(
             "x".repeat(super::CLOSE_MARKER_WINDOW_LIMIT).as_bytes(),
             &store,
