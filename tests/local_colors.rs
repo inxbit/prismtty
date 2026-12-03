@@ -892,6 +892,40 @@ impl Session {
         }
     }
 
+    /// Runs a command through two separately observed foreground reads, so
+    /// the second one is credited after the command has become current.
+    fn run_seen_credited(&mut self, first: &str, second: &str) {
+        assert!(!first.contains(second) && !second.contains(first));
+        self.type_keys(format!("sh -c 'echo {first}; read x; echo {second}; read y'\r").as_bytes());
+        let deadline = Instant::now() + WAIT_LIMIT;
+        for marker in [first, second] {
+            while marker_line(&self.plain_lines(), marker).is_none() {
+                assert!(
+                    Instant::now() < deadline,
+                    "{}: timed out waiting for {marker:?}: {:?}",
+                    self.name(),
+                    self.text()
+                );
+                thread::sleep(Duration::from_millis(20));
+            }
+            self.type_keys(b"\r");
+        }
+        loop {
+            let text = self.plain_lines();
+            let at = marker_line(&text, second).expect("the second line was seen");
+            if text[at..].contains(self.prompt()) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{}: timed out waiting for the prompt after {second:?}: {:?}",
+                self.name(),
+                self.text()
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     /// Ends the job that wrote `job.pid`: it is this test's own process.
     fn kill_job(&self) {
         let pid = self.wait_pid("job.pid");
@@ -1487,9 +1521,11 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
                 // A disowned job is no longer the shell's to tell of.
                 session.wait_redrawn_after(ending, "gatejob");
             }
-            session.run_seen("TWO");
+            session.run_seen_credited("READY42", "TWO");
             session.type_keys(b"echo NEXT$((40+2))\r");
             session.wait_for("NEXT42", 1);
+            // This proves the colors are back by the NEXT42 output, not that
+            // typing NEXT caused the restore.
             assert_eq!(
                 session.profile_before("NEXT42"),
                 "generic",
@@ -2013,7 +2049,7 @@ fn a_line_typed_after_output_that_followed_the_prompt_is_not_checked() {
         // A builtin at a drawn prompt changes nothing.
         session.type_keys(b"echo NEXT$((40+2))\r");
         session.wait_for("NEXT42", 1);
-        session.run_seen("TWO");
+        session.run_seen_credited("READY42", "TWO");
         assert_eq!(
             session.profile_before("TWO"),
             "generic, cisco",
