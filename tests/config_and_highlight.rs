@@ -3427,6 +3427,184 @@ fn validation_failures_are_reported_in_their_own_words() {
     );
 }
 
+#[test]
+fn leading_resource_directives_cannot_raise_prismtty_limits() {
+    let cases = [
+        ("(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
+        ("(*NO_JIT)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
+        ("(*UTF)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
+        (
+            "(*FUTURE_START_ITEM)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        ("(*LIMIT_DEPTH=1001)x", "LIMIT_DEPTH", "1000"),
+        ("(*LIMIT_RECURSION=1001)x", "LIMIT_RECURSION", "1000"),
+        ("(*LIMIT_HEAP=4097)x", "LIMIT_HEAP", "4096"),
+        ("(*LIMIT_MATCH=10x)x", "LIMIT_MATCH", "100000"),
+        ("(*LIMIT_MATCH=)x", "LIMIT_MATCH", "100000"),
+        ("(*LIMIT_MATCH=100001)x", "LIMIT_MATCH", "100000"),
+        (
+            "(*LIMIT_MATCH=99999999999999999999999999999999)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        // A lower setting first does not open the way for a higher one.
+        (
+            "(*LIMIT_MATCH=10)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        ("(*LIMIT_DEPTH=10)(*LIMIT_HEAP=4097)x", "LIMIT_HEAP", "4096"),
+    ];
+
+    for (regex, directive, ceiling) in cases {
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: guarded rule\n    regex: '{regex}'\n    color: bold\n"
+        ))
+        .expect("yaml parses");
+        let message = Highlighter::from_config(config)
+            .expect_err("the resource directive is refused")
+            .to_string();
+
+        assert!(message.contains("guarded rule"), "{regex}: {message}");
+        assert!(message.contains(directive), "{regex}: {message}");
+        assert!(message.contains(ceiling), "{regex}: {message}");
+        assert!(!message.contains("failed to compile"), "{regex}: {message}");
+    }
+}
+
+// A later PCRE2 may add a limit under a new name. One this code cannot check
+// is refused, not passed through.
+#[test]
+fn a_leading_limit_setting_prismtty_does_not_know_is_refused() {
+    let config = PrismConfig::from_chromaterm_yaml(
+        "rules:\n  - description: guarded rule\n    regex: '(*LIMIT_FUTURE=5)x'\n    color: bold\n",
+    )
+    .expect("yaml parses");
+    let message = Highlighter::from_config(config)
+        .expect_err("the unknown limit setting is refused")
+        .to_string();
+
+    assert!(message.contains("guarded rule"), "{message}");
+    assert!(message.contains("LIMIT_FUTURE"), "{message}");
+    assert!(!message.contains("failed to compile"), "{message}");
+}
+
+#[test]
+fn leading_limit_settings_at_or_below_prismtty_s_limits_load() {
+    for regex in [
+        "(*LIMIT_MATCH=100000)x",
+        "(*LIMIT_MATCH=000100000)x",
+        "(*LIMIT_MATCH=0)x",
+        "(*LIMIT_DEPTH=1000)x",
+        "(*LIMIT_RECURSION=1000)x",
+        "(*LIMIT_HEAP=4096)x",
+        "(*LIMIT_DEPTH=10)(*LIMIT_HEAP=64)(*NO_JIT)x",
+    ] {
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: lowered rule\n    regex: '{regex}'\n    color: bold\n"
+        ))
+        .expect("yaml parses");
+
+        Highlighter::from_config(config)
+            .unwrap_or_else(|error| panic!("{regex} should load: {error}"));
+    }
+}
+
+#[test]
+fn a_rule_can_lower_its_match_limit() {
+    let config = PrismConfig::from_chromaterm_yaml(
+        r##"
+rules:
+  - description: lower match limit
+    regex: '(*LIMIT_MATCH=10)(*NO_JIT)^(a+)+$'
+    color: bold
+"##,
+    )
+    .expect("yaml parses");
+    let highlighter = Highlighter::from_config(config).expect("the lower limit compiles");
+    let mut input = vec![b'a'; 40];
+    input.push(b'X');
+
+    let error = highlighter
+        .try_highlight_bytes(&input)
+        .expect_err("the lower match limit acts");
+
+    assert_eq!(error.description, "lower match limit");
+    assert!(error.message.contains("match limit exceeded"), "{error}");
+}
+
+#[test]
+fn one_interpreter_match_has_a_heap_limit() {
+    let regex = format!("(*NO_JIT){}(?<r>a(?&r)?b)", "()".repeat(5_000));
+    let config = PrismConfig::from_chromaterm_yaml(&format!(
+        "rules:\n  - description: bounded interpreter heap\n    regex: '{regex}'\n    color: bold\n"
+    ))
+    .expect("yaml parses");
+    let highlighter = Highlighter::from_config(config).expect("the heap test rule compiles");
+    let mut input = vec![b'a'; 400];
+    input.extend(std::iter::repeat_n(b'b', 400));
+
+    let error = highlighter
+        .try_highlight_bytes(&input)
+        .expect_err("the heap limit stops the match");
+
+    assert_eq!(error.description, "bounded interpreter heap");
+    assert!(error.message.contains("heap limit exceeded"), "{error}");
+}
+
+#[test]
+fn valid_leading_pcre2_items_still_compile() {
+    for item in [
+        "(*UTF)",
+        "(*UCP)",
+        "(*NO_JIT)",
+        "(*CR)",
+        "(*LF)",
+        "(*CRLF)",
+        "(*ANYCRLF)",
+        "(*ANY)",
+        "(*NUL)",
+        "(*BSR_ANYCRLF)",
+        "(*BSR_UNICODE)",
+        "(*NOTEMPTY)",
+        "(*NOTEMPTY_ATSTART)",
+        "(*NO_AUTO_POSSESS)",
+        "(*NO_DOTSTAR_ANCHOR)",
+        "(*NO_START_OPT)",
+    ] {
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: valid leading item\n    regex: '{item}x'\n    color: bold\n"
+        ))
+        .expect("yaml parses");
+
+        Highlighter::from_config(config)
+            .unwrap_or_else(|error| panic!("{item} should compile: {error}"));
+    }
+}
+
+#[test]
+fn compile_error_offsets_still_point_into_the_user_pattern() {
+    for item in ["(*NO_JIT)", "(*UTF)", "(*CR)", "(*BSR_UNICODE)"] {
+        let regex = format!("{item}(?<");
+        let expected = pcre2::bytes::RegexBuilder::new()
+            .multi_line(true)
+            .crlf(true)
+            .build(&regex)
+            .expect_err("the user pattern is invalid")
+            .offset();
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: offset rule\n    regex: '{regex}'\n    color: bold\n"
+        ))
+        .expect("yaml parses");
+        let error = Highlighter::from_config(config).expect_err("the rule does not compile");
+        let prismtty::highlight::HighlightError::Regex { source, .. } = error;
+
+        assert_eq!(source.offset(), expected, "{regex}");
+    }
+}
+
 // A rule that does fail to compile is still named with its PCRE2 error, also
 // when that error is the very one the validation failures used to borrow.
 #[test]
@@ -3544,6 +3722,87 @@ fn every_builtin_profile_highlights_a_representative_fixture() {
             output.contains("\x1b["),
             "profile {profile} did not highlight sample: {output:?}"
         );
+    }
+}
+
+#[test]
+fn shipped_profiles_stay_within_match_limits_without_jit() {
+    use prismtty::config::load_profile_file;
+
+    let fixtures: &[(&str, &[u8])] = &[
+        ("arista", include_bytes!("../fixtures/replay/arista.txt")),
+        ("arubacx", include_bytes!("../fixtures/replay/arubacx.txt")),
+        (
+            "cisco-ios",
+            include_bytes!("../fixtures/replay/cisco-ios.txt"),
+        ),
+        (
+            "cisco-nexus",
+            include_bytes!("../fixtures/replay/cisco-nexus.txt"),
+        ),
+        (
+            "cisco-tab-completion",
+            include_bytes!("../fixtures/replay/cisco-tab-completion.txt"),
+        ),
+        (
+            "fortinet",
+            include_bytes!("../fixtures/replay/fortinet.txt"),
+        ),
+        ("juniper", include_bytes!("../fixtures/replay/juniper.txt")),
+        (
+            "linux-unix",
+            include_bytes!("../fixtures/replay/linux-unix.txt"),
+        ),
+        (
+            "palo-alto",
+            include_bytes!("../fixtures/replay/palo-alto.synthetic.txt"),
+        ),
+        (
+            "versa",
+            include_bytes!("../fixtures/replay/versa.synthetic.txt"),
+        ),
+    ];
+    let mut store = ProfileStore::builtin();
+    let custom_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/profiles/custom-router.example.yml"
+    );
+    let custom = load_profile_file(custom_path).expect("example profile loads");
+    let custom_name = custom.meta.name.clone();
+    store.insert_profile(
+        custom.meta.name,
+        custom.meta.inherits,
+        custom.meta.detection,
+        custom.rules,
+    );
+
+    for profile in [
+        "generic",
+        "arista",
+        "arubacx",
+        "cisco",
+        "fortinet",
+        "juniper",
+        "linux-unix",
+        "palo-alto",
+        "versa",
+        custom_name.as_str(),
+    ] {
+        let mut config =
+            PrismConfig::from_profiles(&store, &[profile]).expect("shipped profile loads");
+        for rule in &mut config.rules {
+            rule.regex.insert_str(0, "(*NO_JIT)");
+        }
+        let highlighter = Highlighter::from_config(config)
+            .unwrap_or_else(|error| panic!("profile {profile} compiles without JIT: {error}"));
+
+        for (fixture, input) in fixtures {
+            highlighter
+                .try_highlight_bytes(input)
+                .unwrap_or_else(|error| {
+                    panic!("profile {profile} failed on fixture {fixture}: {error}")
+                });
+        }
     }
 }
 
