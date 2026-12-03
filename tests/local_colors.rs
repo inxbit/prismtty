@@ -88,6 +88,9 @@ while IFS= read -r line; do
         exec 4<>"$CLOSE_GATE_FILE"
         IFS= read -r _ <&4
       fi
+      # With SHARED_CLOSE set, the only line a client that went through a
+      # shared connection (OpenSSH's ControlMaster) prints as it closes.
+      if [ -n "$SHARED_CLOSE" ]; then printf 'Shared connection to sw1 closed.\n'; exit 0; fi
       # With SAME_READ_CLOSE set, the close line and the laptop's prompt in
       # one write, as one read may bring both.
       if [ -n "$SAME_READ_CLOSE" ]; then
@@ -1320,6 +1323,54 @@ fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
                 .position(|report| report == "generic, juniper")
                 .expect("juniper")..];
             assert_eq!(after, ["generic, juniper", "generic"], "{name}");
+        }
+    }
+}
+
+/// `ssh` typed at the shell opens a connection that only its close line
+/// ends: no job watch runs across it. Through a shared connection
+/// (OpenSSH's ControlMaster) that line is `Shared connection to HOST
+/// closed.`, and the device here prints no `logout` before it. The plain
+/// line is the control.
+#[test]
+fn a_device_left_over_a_shared_ssh_connection_gives_the_colors_back() {
+    for (env, close) in [
+        (&[][..], "Connection to sw1 closed."),
+        (
+            &[("SHARED_CLOSE", "1")][..],
+            "Shared connection to sw1 closed.",
+        ),
+    ] {
+        for (kind, shell) in shells() {
+            let mut session = Session::start_with(kind, &shell, "single", env);
+            let name = format!("{} {close:?}", session.name());
+            let prompts = session.prompts();
+            session.type_keys(b"ssh sw1\r");
+            session.wait_for("lab@sw1> ", 1);
+            session.type_keys(b"show version\r");
+            session.wait_for("Hostname: sw1", 1);
+            assert_eq!(
+                session.profile_before("Hostname: sw1"),
+                "generic, juniper",
+                "{name}: {:?}",
+                session.reports()
+            );
+            session.wait_for("lab@sw1> ", 2);
+            session.type_keys(b"exit\r");
+            session.wait_for(session.prompt(), prompts + 1);
+            assert!(
+                session.plain_lines().contains(&format!("\n{close}\n")),
+                "{name}: {:?}",
+                session.tail()
+            );
+            session.type_keys(b"echo NEXT$((40+2))\r");
+            session.wait_for("NEXT42", 1);
+            assert_eq!(
+                session.profile_before("NEXT42"),
+                "generic",
+                "{name}: {:?}",
+                session.reports()
+            );
         }
     }
 }

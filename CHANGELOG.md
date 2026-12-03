@@ -6,6 +6,19 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
+- After you left a device over a shared ssh connection (OpenSSH's
+  ControlMaster, such as `ControlMaster auto` in `~/.ssh/config`), the
+  device's colors stayed at the laptop's prompt and on the lines after it.
+  Through a shared connection ssh prints `Shared connection to NAME closed.`
+  instead of `Connection to NAME closed.`, and with a device that prints no
+  `logout` before it PrismTTY saw no end of the connection. That line now ends
+  the connections the plain one does. As with the plain line, a device that
+  prints it while you are still connected switches the colors early, and so
+  can a program you run inside a connection that shows ssh's own close line on
+  a line of its own, such as a tool that runs ssh for you on a jump host, when
+  no `ssh` was typed inside that connection: until now only the plain line did
+  that. Versions 1.0.7 to 1.6.2 have the bug (1.6.1 and 1.6.2 measured with a
+  real shared connection, the earlier ones read from their code).
 - Under a umask that takes the owner's bits away, such as 0377 or 0777,
   `--trace-io` refused the trace file PrismTTY had just created: the file was
   made 0400 or 000, the check that a trace file is 0600 failed, the wrapped
