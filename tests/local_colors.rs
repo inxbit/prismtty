@@ -20,6 +20,29 @@ use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 /// Only a hang should reach it; a loaded runner can stall for seconds.
 const WAIT_LIMIT: Duration = Duration::from_secs(60);
 const REPORT: &str = "prismtty: profiles selected: ";
+/// How zsh tells that a job stopped on terminal input.
+const STOP_NOTICE: &str = "suspended (tty input)";
+/// How long, on macOS, a background client may take to stop on terminal
+/// input, from the moment its pid is known, before
+/// `Session::wait_stop_repairing` takes its stop for lost. Measured on a
+/// loaded Mac (990 stops in 45 runs of this file, three at a time, load
+/// averages 13.7 to 27.5): at most 350 ms, 153 ms at the 99th percentile,
+/// so none of those stops would have been nudged. A nudge sent while a
+/// stop is under way could itself be the SIGCONT that loses it; the next
+/// nudge repairs that.
+#[cfg(target_os = "macos")]
+const NUDGE_AFTER: Duration = Duration::from_secs(5);
+/// The spacing of the nudges after `NUDGE_AFTER`.
+#[cfg(target_os = "macos")]
+const NUDGE_EVERY: Duration = Duration::from_secs(1);
+/// How long the output must rest, once a nudged client is stopped, before
+/// `Session::wait_stop_repairing` returns. Measured on a loaded Mac (300
+/// stops of zsh's clients in 30 runs of this file, three at a time, load
+/// averages 51 to 113): zsh's notice and prompt were drawn, and the output
+/// changed for the last time, at most 74 ms after the stop was seen (33 ms
+/// at the 99th percentile).
+#[cfg(target_os = "macos")]
+const QUIET_AFTER_REPAIR: Duration = Duration::from_secs(1);
 
 /// How long, in seconds, a fake that leaves the shell's jobs lives at most
 /// (the orphan, the helper's process, the Python clients), so a test that
@@ -31,14 +54,13 @@ const REPORT: &str = "prismtty: profiles selected: ";
 /// The shell's own jobs set no alarm. They read with a plain `read` and are
 /// run once, as a client is: bash 5's `read -t` waits in select, where
 /// SIGTTIN never stops a background reader, and a fake that ran itself
-/// again to set an alarm was, on macOS, found asleep in its read and not
-/// stopped, after the shell had reported it stopped on terminal input, in
-/// about 2 of 100 runs of one test (1 of 600 when run once). They
-/// normally end when the session ends: a reader of the terminal by its
-/// hangup, a job at a gate when the gate is opened. That is no guarantee: a
-/// reader left in that macOS state stayed asleep after its terminal was
-/// revoked, and a gate job a failing test leaves before it opened its gate
-/// can miss the opening.
+/// again to set an alarm was, on macOS, found with its stop lost (see
+/// `Session::wait_stop_repairing`) in about 2 of 100 runs of one test (1
+/// of 600 when run once). They normally end when the session ends: a
+/// reader of the terminal by its hangup, a job at a gate when the gate is
+/// opened. That is no guarantee: a reader left with its stop lost stayed
+/// so after its terminal was revoked, and a gate job a failing test leaves
+/// before it opened its gate can miss the opening.
 const FAKE_LIFE: &str = "3600";
 
 /// A fake ssh: a Junos banner (Cisco with `FAKE_SSH_CISCO` set, none with
@@ -66,6 +88,9 @@ while IFS= read -r line; do
         exec 4<>"$CLOSE_GATE_FILE"
         IFS= read -r _ <&4
       fi
+      # With SHARED_CLOSE set, the only line a client that went through a
+      # shared connection (OpenSSH's ControlMaster) prints as it closes.
+      if [ -n "$SHARED_CLOSE" ]; then printf 'Shared connection to sw1 closed.\n'; exit 0; fi
       # With SAME_READ_CLOSE set, the close line and the laptop's prompt in
       # one write, as one read may bring both.
       if [ -n "$SAME_READ_CLOSE" ]; then
@@ -562,35 +587,218 @@ impl Session {
         let pid = self.wait_pid(file);
         let deadline = Instant::now() + WAIT_LIMIT;
         loop {
-            let stat = std::process::Command::new("ps")
-                .args(["-o", "stat=", "-p", &pid.to_string()])
-                .output()
-                .expect("ps");
-            let stat = String::from_utf8_lossy(&stat.stdout).trim().to_string();
+            let stat = ps_row(pid, "stat=");
             if ready(&stat) {
                 return;
             }
             if Instant::now() >= deadline {
-                // What the process is and where it stands, for the report.
-                let seen = std::process::Command::new("ps")
-                    .args(["-o", "pid=,ppid=,pgid=,tpgid=,stat=,args=", "-p"])
-                    .arg(pid.to_string())
-                    .output()
-                    .expect("ps");
-                panic!(
-                    "{}: timed out waiting for pid {pid} {what} ({stat:?}; {}): {:?}",
-                    self.name(),
-                    String::from_utf8_lossy(&seen.stdout).trim(),
-                    self.text()
-                );
+                self.stat_timed_out(pid, what, &stat, "");
             }
             thread::sleep(Duration::from_millis(20));
         }
     }
 
-    /// Stopped in the background on terminal input.
-    fn wait_stopped(&self, file: &str) {
+    /// Fails the test: `pid` was not seen `what` in time, last in state
+    /// `stat`; `tried` tells what was done about it, if anything.
+    fn stat_timed_out(&self, pid: libc::pid_t, what: &str, stat: &str, tried: &str) -> ! {
+        // What the process is and where it stands, for the report.
+        let seen = ps_row(pid, "pid=,ppid=,pgid=,tpgid=,stat=,args=");
+        panic!(
+            "{}: timed out waiting for pid {pid} {what} ({stat:?}; {seen}){tried}: {:?}",
+            self.name(),
+            self.text()
+        );
+    }
+
+    /// Stopped in the background on terminal input, and told: zsh tells of
+    /// the stop at once, and draws its prompt again when it was already
+    /// drawn, so this also waits, after `from` bytes of the output without
+    /// escapes (taken before the line or key that started or resumed the
+    /// job), for that notice and the prompt after it. Keys typed next are
+    /// then typed at a drawn prompt (see `wait_redrawn_after`).
+    fn wait_stopped(&self, file: &str, from: usize) {
+        self.wait_stop(file);
+        self.wait_redrawn_after(from, STOP_NOTICE);
+    }
+
+    /// Stopped (ps state T) in the background on terminal input; the shell
+    /// may not have told of it yet. On macOS a lost stop is repaired first
+    /// (see `wait_stop_repairing`).
+    fn wait_stop(&self, file: &str) {
+        #[cfg(target_os = "macos")]
+        self.wait_stop_repairing(file);
+        #[cfg(not(target_os = "macos"))]
         self.wait_stat(file, "to stop", |stat| stat.starts_with('T'));
+    }
+
+    /// macOS can lose a background reader's stop, with or without
+    /// PrismTTY (a plain shell on a terminal of its own shows it too). In
+    /// the kernel's stop path (`psignal_internal`, and the same shape where
+    /// a held stop signal is taken on the way back to user mode) the
+    /// process is marked stopped (`p_stat = SSTOP`) and the signal lock is
+    /// released (`proc_signalend`) before `stop()` suspends its task
+    /// (`task_suspend_internal`). A SIGCONT handled in that gap finds no
+    /// suspension to undo (`task_resume_internal`) and marks the process
+    /// running; the suspension that follows stays. The process then counts
+    /// as running (ps state S) while its task stays suspended. The shell may
+    /// never be told of the stop, or may have been told of an earlier one
+    /// and believe it still stopped, and nothing in the kernel repairs it:
+    /// `orphanpg` skips it, as it is not marked stopped, and the terminal's
+    /// hangup does not wake it. One more SIGCONT does: the reader reads
+    /// again, gets SIGTTIN and stops as it should.
+    ///
+    /// So a client that is not stopped `NUDGE_AFTER` after its pid is known
+    /// is sent SIGCONT, about once a second, while it is still a background
+    /// job of this test's shell and not stopped; each nudge writes one line
+    /// to stderr, which the test harness does not capture. A SIGCONT does
+    /// nothing to a process that runs or sleeps, so a client that never
+    /// reaches its read still fails here after `WAIT_LIMIT`, with what was
+    /// tried.
+    ///
+    /// After a repair the shell may tell of the stop again, or may not.
+    /// zsh does not when it still believes the job stopped from a notice
+    /// already printed (`update_job` returns early for a job marked
+    /// stopped); it does, and draws its prompt again, when it saw the job
+    /// continue in between (a SIGCONT that left the process marked
+    /// continued, or a nudge that met a stop just completed). So once a
+    /// nudged client is stopped, this waits for the output to rest for
+    /// `QUIET_AFTER_REPAIR`: keys typed next do not meet that redraw.
+    ///
+    /// Established for the kernel from its public source (the newest public
+    /// XNU tag, older than the kernel measured) and by forcing it: SIGCONT
+    /// bursts timed into a reader's SIGTTIN stops left it in exactly that
+    /// state, and one more SIGCONT freed it. The sender on a developer Mac
+    /// can be a security tool that continues processes moments after they
+    /// stop: on the Mac measured one did, for processes that stopped
+    /// themselves with kill(2). Not shown: who sends the SIGCONT when a
+    /// plain reader is stopped by the kernel's own SIGTTIN, as here. Not run
+    /// on Linux, which keeps the plain wait.
+    #[cfg(target_os = "macos")]
+    fn wait_stop_repairing(&self, file: &str) {
+        let pid = self.wait_pid(file);
+        let start = Instant::now();
+        let mut next = start + NUDGE_AFTER;
+        let mut sent = 0;
+        let mut states: Vec<String> = Vec::new();
+        let mut refused = String::new();
+        loop {
+            let stat = ps_row(pid, "stat=");
+            if stat.starts_with('T') {
+                if sent > 0 {
+                    self.wait_quiet(QUIET_AFTER_REPAIR);
+                }
+                return;
+            }
+            if start.elapsed() >= WAIT_LIMIT {
+                let tried = if sent == 0 {
+                    format!("; not nudged: {refused}")
+                } else {
+                    format!(
+                        "; sent SIGCONT {sent} times from {NUDGE_AFTER:?} on, in states {}{}",
+                        states.join(", "),
+                        if refused.is_empty() {
+                            String::new()
+                        } else {
+                            format!("; then not nudged: {refused}")
+                        }
+                    )
+                };
+                self.stat_timed_out(pid, "to stop", &stat, &tried);
+            }
+            if Instant::now() >= next {
+                next = Instant::now() + NUDGE_EVERY;
+                match self.nudge(pid, start.elapsed()) {
+                    Ok(seen) => {
+                        sent += 1;
+                        if !states.contains(&seen) {
+                            states.push(seen);
+                        }
+                    }
+                    Err(why) => refused = why,
+                }
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// Waits until the output has not changed for `rest`.
+    #[cfg(target_os = "macos")]
+    fn wait_quiet(&self, rest: Duration) {
+        let deadline = Instant::now() + WAIT_LIMIT;
+        let mut seen = self.output.lock().expect("output").len();
+        let mut since = Instant::now();
+        while since.elapsed() < rest {
+            assert!(
+                Instant::now() < deadline,
+                "{}: the output did not rest for {rest:?}: {:?}",
+                self.name(),
+                self.tail()
+            );
+            thread::sleep(Duration::from_millis(20));
+            let now = self.output.lock().expect("output").len();
+            if now != seen {
+                seen = now;
+                since = Instant::now();
+            }
+        }
+    }
+
+    /// Sends `pid` one SIGCONT if it is a background job of this test's
+    /// shell and not stopped, and writes that to stderr: Ok with the state
+    /// it was in, or Err with why it was not sent.
+    #[cfg(target_os = "macos")]
+    fn nudge(&self, pid: libc::pid_t, waited: Duration) -> Result<String, String> {
+        let numbers = |row: &str| -> Vec<libc::pid_t> {
+            row.split_whitespace()
+                .filter_map(|n| n.parse().ok())
+                .collect()
+        };
+        let wrapper = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok())
+            .ok_or("the wrapper's pid is unknown")?;
+        let [shell] = numbers(&ps_row(pid, "ppid="))[..] else {
+            return Err(format!("pid {pid} is gone"));
+        };
+        let [shell_parent, shell_group] = numbers(&ps_row(shell, "ppid=,pgid="))[..] else {
+            return Err(format!("its parent {shell} is gone"));
+        };
+        if shell_parent != wrapper {
+            return Err(format!(
+                "its parent {shell} is not the shell (parent {shell_parent}, wrapper {wrapper})"
+            ));
+        }
+        // Its state again, and where it stands, right before the signal.
+        let row = ps_row(pid, "stat=,ppid=,pgid=,tpgid=");
+        let stat = row.split_whitespace().next().unwrap_or("").to_string();
+        let [parent, group, terminal] = numbers(&row)[..] else {
+            return Err(format!("pid {pid} is gone"));
+        };
+        if parent != shell || group <= 1 || group == shell_group || group == terminal {
+            return Err(format!(
+                "pid {pid} is not a background job of the shell {shell} \
+                 (parent {parent}, group {group}, the shell's {shell_group}, \
+                 the terminal's {terminal})"
+            ));
+        }
+        if stat.starts_with('T') || stat.starts_with('Z') {
+            return Err(format!("pid {pid} is in state {stat:?}"));
+        }
+        // SAFETY: kill only signals. `pid` is, just now, a child of the
+        // shell, whose parent is this test's wrapper (its own child, not
+        // reaped, so that pid names it), in a background group of its own:
+        // a job this test started. SIGCONT changes nothing for a process
+        // that is not stopped.
+        unsafe { libc::kill(pid, libc::SIGCONT) };
+        let _ = writeln!(
+            std::io::stderr(),
+            "{}: {}: pid {pid} not stopped after {waited:.1?} (state {stat:?}); \
+             sent it SIGCONT (see Session::wait_stop_repairing)",
+            thread::current().name().unwrap_or("local_colors"),
+            self.name()
+        );
+        Ok(format!("{stat:?}"))
     }
 
     /// In the foreground of the shell's terminal and running: keys typed
@@ -748,6 +956,16 @@ impl Session {
             thread::sleep(Duration::from_millis(20));
         }
     }
+}
+
+/// What `ps` shows for `pid` in the columns `fields`, trimmed: empty once
+/// the process is gone.
+fn ps_row(pid: libc::pid_t, fields: &str) -> String {
+    let out = std::process::Command::new("ps")
+        .args(["-o", fields, "-p", &pid.to_string()])
+        .output()
+        .expect("ps");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
 /// Makes the FIFO `name` in `dir` for a fake to wait at.
@@ -1109,6 +1327,54 @@ fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
     }
 }
 
+/// `ssh` typed at the shell opens a connection that only its close line
+/// ends: no job watch runs across it. Through a shared connection
+/// (OpenSSH's ControlMaster) that line is `Shared connection to HOST
+/// closed.`, and the device here prints no `logout` before it. The plain
+/// line is the control.
+#[test]
+fn a_device_left_over_a_shared_ssh_connection_gives_the_colors_back() {
+    for (env, close) in [
+        (&[][..], "Connection to sw1 closed."),
+        (
+            &[("SHARED_CLOSE", "1")][..],
+            "Shared connection to sw1 closed.",
+        ),
+    ] {
+        for (kind, shell) in shells() {
+            let mut session = Session::start_with(kind, &shell, "single", env);
+            let name = format!("{} {close:?}", session.name());
+            let prompts = session.prompts();
+            session.type_keys(b"ssh sw1\r");
+            session.wait_for("lab@sw1> ", 1);
+            session.type_keys(b"show version\r");
+            session.wait_for("Hostname: sw1", 1);
+            assert_eq!(
+                session.profile_before("Hostname: sw1"),
+                "generic, juniper",
+                "{name}: {:?}",
+                session.reports()
+            );
+            session.wait_for("lab@sw1> ", 2);
+            session.type_keys(b"exit\r");
+            session.wait_for(session.prompt(), prompts + 1);
+            assert!(
+                session.plain_lines().contains(&format!("\n{close}\n")),
+                "{name}: {:?}",
+                session.tail()
+            );
+            session.type_keys(b"echo NEXT$((40+2))\r");
+            session.wait_for("NEXT42", 1);
+            assert_eq!(
+                session.profile_before("NEXT42"),
+                "generic",
+                "{name}: {:?}",
+                session.reports()
+            );
+        }
+    }
+}
+
 /// Design review 88: an ordinary client put in the background behind a
 /// local command, then brought forward with `fg`. Its banner is the log's
 /// own profile, so it switches nothing, and its prompt is the laptop's.
@@ -1137,6 +1403,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
             let name = format!("{} {form}", session.name());
             let line = if kind == Kind::Zsh { zsh } else { bash };
             let mut prompts = session.prompts();
+            let starting = session.plain_text().len();
             if form == "function" {
                 session.run(line, prompts + 1);
                 prompts += 1;
@@ -1148,7 +1415,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
             // own prompt, and the client stopped on terminal input.
             session.wait_for("Cisco IOS Software, C2960", 1);
             session.wait_for(session.prompt(), prompts + 2);
-            session.wait_stopped("client.pid");
+            session.wait_stopped("client.pid", starting);
             session.type_keys(b"fg\r");
             session.wait_foreground("client.pid");
             session.type_keys(b"show version\r");
@@ -1240,17 +1507,22 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
 fn a_background_job_that_has_ended_does_not_keep_the_colors() {
     for (kind, shell) in shells() {
         let mut session = Session::start(kind, &shell, "single");
+        let starting = session.plain_text().len();
         session.run_until("quickjob & cat long.log; echo LOGGED", "LOGGED");
         session.wait_job_gone();
+        // Under load the job can end after the prompt, and zsh then tells
+        // of it and draws the prompt again.
+        session.wait_redrawn_after(starting, "done");
         session.run_seen("ONE");
         session.type_keys(b"echo NEXT$((40+2))\r");
         session.wait_for("NEXT42", 1);
         assert_eq!(
             session.profile_before("NEXT42"),
             "generic",
-            "{}: {:?}",
+            "{}: {:?}; output: {:?}",
             session.name(),
-            session.reports()
+            session.reports(),
+            session.tail()
         );
     }
 }
@@ -1271,9 +1543,10 @@ fn a_client_put_in_the_background_after_the_restore_gets_its_colors() {
             session.name()
         );
         session.run_until("alias sw='ssh match'; echo ALIASED", "ALIASED");
+        let starting = session.plain_text().len();
         session.type_keys(b"sw &\r");
         session.wait_for("Cisco IOS Software, C2960", 1);
-        session.wait_stopped("client.pid");
+        session.wait_stopped("client.pid", starting);
         session.type_keys(b"fg\r");
         session.wait_foreground("client.pid");
         session.type_keys(b"show version\r");
@@ -1329,13 +1602,18 @@ fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
         } else {
             "cat long.log; gatejob | sh -c 'exec ssh match </dev/tty' &"
         };
+        let starting = session.plain_text().len();
         session.type_keys(format!("{line}\r").as_bytes());
         session.wait_for("Cisco IOS Software, C2960", 1);
-        session.wait_stopped("client.pid");
+        session.wait_stop("client.pid");
         // The stop on terminal input stopped the whole group: the leader is
         // killed, as it cannot end on its own. It is found by the client's
         // group, not by `job.pid`: the stop can come before it wrote that.
         session.end_group_leader("client.pid");
+        // zsh tells of the stop once no process of the job runs: waited for
+        // after the leader is gone, it comes also if the leader never
+        // stopped.
+        session.wait_redrawn_after(starting, STOP_NOTICE);
         session.run_seen("ONE");
         session.type_keys(b"echo STILL$((40+2))\r");
         session.wait_for("STILL42", 1);
@@ -1383,10 +1661,14 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
     for (kind, shell) in shells() {
         let mut session = Session::start_traced(kind, &shell);
         let prompts = session.prompts();
+        let starting = session.plain_text().len();
         session.type_keys(b"cat long.log; orphantalker &\r");
         session.wait_pid("orphan.pid");
         session.wait_job_gone();
         session.wait_for(session.prompt(), prompts + 1);
+        // The job can end after the prompt, and zsh then tells of it and
+        // draws the prompt again.
+        session.wait_redrawn_after(starting, "done");
         session.type_keys(b"echo STILL$((40+2))\r");
         session.wait_for("STILL42", 1);
         assert_eq!(
@@ -1524,8 +1806,9 @@ fn a_quiet_client_started_in_the_background_after_the_restore_answers_in_the_lap
             "{}",
             session.name()
         );
+        let starting = session.plain_text().len();
         session.type_keys(b"ssh match &\r");
-        session.wait_stopped("client.pid");
+        session.wait_stopped("client.pid", starting);
         session.type_keys(b"fg\r");
         session.wait_foreground("client.pid");
         session.type_keys(b"show version\r");
@@ -1556,9 +1839,10 @@ fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
             } else {
                 "cat long.log; ssh match &"
             };
+            let starting = session.plain_text().len();
             session.type_keys(format!("{line}\r").as_bytes());
             session.wait_for("Cisco IOS Software, C2960", 1);
-            session.wait_stopped("client.pid");
+            session.wait_stopped("client.pid", starting);
             session.run_seen("ONE");
             session.type_keys(b"echo STILL$((40+2))\r");
             session.wait_for("STILL42", 1);
@@ -1585,9 +1869,10 @@ fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
                     "ssh match &"
                 };
                 let before = session.text().matches(told).count();
+                let resuming = session.plain_text().len();
                 session.type_keys(b"bg\r");
                 session.wait_for(told, before + 1);
-                session.wait_stopped("client.pid");
+                session.wait_stopped("client.pid", resuming);
                 session.type_keys(b"fg\r");
             } else {
                 session.type_keys(format!("{}\r", form.replace('N', &job)).as_bytes());
