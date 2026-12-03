@@ -47,9 +47,9 @@ All notable changes to PrismTTY are documented here.
   signal, repeated deliveries can stop more than once, and SA_RESTART can
   change an interrupted call's result. The caught action remains after an
   in-process `cli::run` returns and is inherited by a later fork until exec.
-  Validation is still pending on the available macOS 15 arm64 and x86-64
-  runners. macOS versions older than 15 and every other version and
-  architecture pair not run have not been verified for this change.
+  Checked on macOS 15 on Apple silicon and on x86-64, and on macOS 26 on
+  Apple silicon. Other macOS versions, and macOS 26 on x86-64, have not been
+  verified for this change.
 
 ### Release and QA
 
