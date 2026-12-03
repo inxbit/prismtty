@@ -1239,6 +1239,8 @@ impl ProfileRuntime {
             CLOSE_MARKER_WINDOW_LIMIT,
         ));
         if !close_markers.is_empty() {
+            let unfinished_close_started =
+                unterminated_line_can_become_close_marker(&self.output_window_lower);
             // The close line of an exit whose `logout` came in an earlier
             // read ends nothing more, whichever host it names, as in one
             // read.
@@ -1278,7 +1280,8 @@ impl ProfileRuntime {
                 self.pending_remote = None;
                 self.clear_output_window();
                 self.clear_pending_prompt();
-                return self.pop_profiles_closed_from(&close_markers[marker..]);
+                return self
+                    .pop_profiles_closed_from(&close_markers[marker..], unfinished_close_started);
             }
             if pending_match.is_some() {
                 self.pending_remote = None;
@@ -1290,7 +1293,8 @@ impl ProfileRuntime {
                 self.pending_remote = None;
                 self.clear_output_window();
                 self.clear_pending_prompt();
-                return self.pop_profiles_closed_from(&close_markers[marker..]);
+                return self
+                    .pop_profiles_closed_from(&close_markers[marker..], unfinished_close_started);
             }
             // OpenSSH names the HostName an ssh_config alias resolves to, not
             // the typed alias. With no remote command typed inside this
@@ -1309,7 +1313,8 @@ impl ProfileRuntime {
             if let Some(marker) = untracked_close {
                 self.clear_output_window();
                 self.clear_pending_prompt();
-                return self.pop_profiles_closed_from(&close_markers[marker..]);
+                return self
+                    .pop_profiles_closed_from(&close_markers[marker..], unfinished_close_started);
             }
             // Likewise an alias attempt that no output resolved ends on the
             // close naming its HostName; left pending, the next prompt would
@@ -2144,7 +2149,11 @@ impl ProfileRuntime {
     /// connections at once puts both teardown lines in one read. Only a
     /// marker that names its connection goes on: a bare `logout` or
     /// "Connection closed." after the first belongs to the same teardown.
-    fn pop_profiles_closed_from(&mut self, markers: &[ObservedCloseMarker]) -> Option<Vec<String>> {
+    fn pop_profiles_closed_from(
+        &mut self,
+        markers: &[ObservedCloseMarker],
+        unfinished_close_started: bool,
+    ) -> Option<Vec<String>> {
         let before = self.active_profiles.clone();
         self.pop_profile();
         let mut later = &markers[1..];
@@ -2156,7 +2165,7 @@ impl ProfileRuntime {
                 .is_some_and(|marker| marker.kind != CloseMarkerKind::Logout)
             {
                 later = &later[1..];
-            } else {
+            } else if !unfinished_close_started {
                 // A later read may bring it. Another pop here ends the wait.
                 self.logout_close_due = Some(self.stack_generation);
             }
@@ -2593,6 +2602,34 @@ fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
             }
         })
         .collect()
+}
+
+/// Whether the unterminated last line can still become a close marker.
+/// `logout` is deliberately absent: a second one starts another exit.
+fn unterminated_line_can_become_close_marker(text: &str) -> bool {
+    let line = text
+        .rsplit(is_line_terminator)
+        .next()
+        .unwrap_or(text)
+        .trim_start();
+    if line.is_empty() {
+        return false;
+    }
+    const CLOSE_LINE_STARTS: &[&str] = &[
+        "connection to ",
+        "shared connection to ",
+        "connection closed",
+        "[connection to ",
+        "[screen is terminating]",
+        "[detached from ",
+        "disconnected",
+        "leaving minicom..",
+        "terminating...",
+        "thanks for using picocom",
+    ];
+    CLOSE_LINE_STARTS
+        .iter()
+        .any(|start| start.starts_with(line) || line.starts_with(start))
 }
 
 /// The host an ssh close line names. Through a shared connection (OpenSSH's
@@ -4051,6 +4088,153 @@ mod tests {
         runtime
     }
 
+    fn juniper_then_cisco(
+        store: &ProfileStore,
+        client: &str,
+        outer: &str,
+        inner: &str,
+    ) -> ProfileRuntime {
+        let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+        runtime.observe_input(format!("{client} {outer}\r").as_bytes());
+        assert_eq!(
+            runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", store),
+            Some(names(&["generic", "juniper"]))
+        );
+        runtime.accept_transition();
+        runtime.observe_input(format!("{client} {inner}\r").as_bytes());
+        assert_eq!(
+            runtime.observe_output(b"Cisco IOS Software\n", store),
+            Some(names(&["generic", "cisco"]))
+        );
+        runtime.accept_transition();
+        assert_eq!(runtime.stack_len(), 2);
+        runtime
+    }
+
+    fn assert_every_two_read_cut_matches_whole(
+        store: &ProfileStore,
+        case: &str,
+        initial: &ProfileRuntime,
+        output: &str,
+        last_cut: usize,
+        expected_stack_len: usize,
+        expected_profiles: &[&str],
+    ) {
+        let bytes = output.as_bytes();
+        assert!(last_cut <= bytes.len(), "{case}, invalid last cut");
+        let mut whole = initial.clone();
+        whole.observe_output(bytes, store);
+        let expected = (whole.stack_len(), whole.active_profiles());
+        assert_eq!(expected.0, expected_stack_len, "{case}, whole read");
+        assert_eq!(expected.1, names(expected_profiles), "{case}, whole read");
+
+        let assert_cut = |cut| {
+            let mut split = initial.clone();
+            split.observe_output(&bytes[..cut], store);
+            split.observe_output(&bytes[cut..], store);
+            assert_eq!(
+                (split.stack_len(), split.active_profiles()),
+                expected,
+                "{case}, cut at byte {cut}"
+            );
+        };
+
+        // No input occurs between these two reads. PTY output may be cut at
+        // any byte, including inside a marker or its line ending.
+        for cut in 0..=last_cut {
+            assert_cut(cut);
+        }
+    }
+
+    #[test]
+    fn teardown_final_state_does_not_depend_on_output_read_boundaries() {
+        let store = ProfileStore::builtin();
+
+        let same_host = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        assert_every_two_read_cut_matches_whole(
+            &store,
+            "one ssh exit to the same host",
+            &same_host,
+            "logout\r\nConnection to sw1 closed.\r\n",
+            "logout\r\nConnection to sw1 closed.\r\n".len(),
+            1,
+            &["generic", "juniper"],
+        );
+        let nested_telnet = juniper_then_cisco(&store, "telnet", "router-a", "core-sw");
+        assert_every_two_read_cut_matches_whole(
+            &store,
+            "one nested telnet exit",
+            &nested_telnet,
+            "logout\r\nConnection closed by foreign host.\r\n",
+            "logout\r\nConnection closed by foreign host.\r\n".len(),
+            1,
+            &["generic", "juniper"],
+        );
+        // Main already loses a partial close line after an earlier marker
+        // popped a frame. The different-host plain and shared sequences, both
+        // two-exit sequences, and the three-frame sequence therefore have
+        // pre-existing cut-dependent results. Keep them out of this invariant
+        // rather than widening this change. The scoped every-cut tests below
+        // stop before the outer close line and cover this branch's partial
+        // child close.
+    }
+
+    #[test]
+    fn teardown_with_an_unfinished_close_does_not_hide_the_following_exit() {
+        let store = ProfileStore::builtin();
+        let nested_ssh = juniper_then_cisco(&store, "ssh", "router-a", "core-sw");
+        for (case, child_exit, output) in [
+            (
+                "plain ssh closes for different hosts",
+                "logout\r\nConnection to core-sw closed.\r\n",
+                concat!(
+                    "logout\r\nConnection to core-sw closed.\r\n",
+                    "Connection to router-a closed.\r\n"
+                ),
+            ),
+            (
+                "shared ssh closes for different hosts",
+                "logout\r\nShared connection to core-sw closed.\r\n",
+                concat!(
+                    "logout\r\nShared connection to core-sw closed.\r\n",
+                    "Shared connection to router-a closed.\r\n"
+                ),
+            ),
+        ] {
+            assert_every_two_read_cut_matches_whole(
+                &store,
+                case,
+                &nested_ssh,
+                output,
+                child_exit.len(),
+                0,
+                &["generic", "linux-unix"],
+            );
+        }
+
+        let nested_telnet = juniper_then_cisco(&store, "telnet", "router-a", "core-sw");
+        let child_exit = "logout\r\nConnection closed by foreign host.\r\n";
+        let output = concat!(
+            "logout\r\nConnection closed by foreign host.\r\n",
+            "Connection closed by foreign host.\r\n"
+        );
+        // Two untargeted telnet closes in one read do not unwind two frames
+        // on main. Start once CR has completed `logout`; the one-exit test
+        // above covers every cut inside that marker. Every later cut through
+        // the child close must leave its complete outer close in read two.
+        for cut in "logout\r".len()..=child_exit.len() {
+            let mut split = nested_telnet.clone();
+            split.observe_output(&output.as_bytes()[..cut], &store);
+            split.observe_output(&output.as_bytes()[cut..], &store);
+            assert_eq!(split.stack_len(), 0, "telnet close cut at byte {cut}");
+            assert_eq!(
+                split.active_profiles(),
+                names(&["generic", "linux-unix"]),
+                "telnet close cut at byte {cut}"
+            );
+        }
+    }
+
     // A read can end between `logout` and the close line after it. That line
     // is still the same exit's, also when it names the outer connection's
     // host: two nested connections to one host have the same target.
@@ -4176,25 +4360,53 @@ mod tests {
     #[test]
     fn after_a_key_the_close_line_ends_the_connection_it_names() {
         let store = ProfileStore::builtin();
-        for first in [
-            &["logout\r\n"][..],
-            &["logout\r\nConnection to sw1 clo", "sed.\r\n"][..],
-        ] {
-            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
-            runtime.observe_input(b"exit\r");
-            for read in first {
-                runtime.observe_output(read.as_bytes(), &store);
-            }
-            assert_eq!(runtime.stack_len(), 1, "{first:?}");
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"logout\r\n", &store);
+        assert!(runtime.logout_close_due.is_some());
 
-            runtime.observe_input(b"exit\r");
-            assert_eq!(
-                runtime.observe_output(b"Connection to sw1 closed.\r\n", &store),
-                Some(names(&["generic", "linux-unix"])),
-                "{first:?}"
-            );
-            assert_eq!(runtime.stack_len(), 0, "{first:?}");
-        }
+        runtime.observe_input(b"x");
+        assert_eq!(runtime.logout_close_due, None);
+        assert_eq!(
+            runtime.observe_output(b"Connection to sw1 closed.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    // A focus report is input too, even though it is an escape sequence and
+    // not a key that can be part of a command line.
+    #[test]
+    fn after_a_focus_report_the_close_line_ends_the_connection_it_names() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"logout\r\n", &store);
+        assert!(runtime.logout_close_due.is_some());
+
+        runtime.observe_input(b"\x1b[I");
+        assert_eq!(runtime.logout_close_due, None);
+        assert_eq!(
+            runtime.observe_output(b"Connection to sw1 closed.\r\n", &store),
+            Some(names(&["generic", "linux-unix"]))
+        );
+        assert_eq!(runtime.stack_len(), 0);
+    }
+
+    // A parent prompt is output, not input, so it deliberately leaves the
+    // wait armed. If no child close line comes, the parent's close is taken
+    // as the missing line and the parent's colors stay active.
+    #[test]
+    fn a_parent_prompt_without_input_leaves_the_close_line_wait_armed() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_then_cisco(&store, "ssh", "router-a", "core-sw");
+        runtime.observe_output(b"logout\r\n", &store);
+        let due = runtime.logout_close_due;
+        assert!(due.is_some());
+
+        runtime.observe_output(b"lab@router-a> ", &store);
+        assert_eq!(runtime.logout_close_due, due);
+        runtime.observe_output(b"Connection to router-a closed.\r\n", &store);
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
     }
 
     // `ssh sw2` typed ahead with `exit`, before the first connection's
