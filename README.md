@@ -533,6 +533,11 @@ directory keeps its mode. A symbolic link, or a directory that your group or
 other users can write to, is refused, which only turns off live reload for that
 session. PrismTTY makes its own default directory private to you (mode 0700)
 before it is used.
+On macOS, an access control list (ACL) counts as well: an existing directory is
+also refused when an ACL entry lets someone other than its owner add or delete
+entries in it or change its owner or its permissions, and PrismTTY removes the
+allow entries that its default directory, a directory it creates, or `pids.d`
+inherited before it creates files in them.
 Each session checks the runtime directory when it starts and keeps using that
 same directory while it still exists, even if the directory is renamed or
 replaced. If it is deleted while sessions run, for example by a program that

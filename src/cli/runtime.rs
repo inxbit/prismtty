@@ -692,20 +692,45 @@ fn open_runtime_dir(dir: &Path, origin: DirOrigin) -> io::Result<Directory> {
             set_private_directory_permissions(&file)
                 .map_err(|error| runtime_directory_repair_error(dir, error))?;
         }
-    } else if mode & 0o022 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!(
-                "runtime directory is writable by other users: {} (set PRISMTTY_RUNTIME_DIR to a private directory)",
-                dir.display()
-            ),
-        ));
+        #[cfg(target_os = "macos")]
+        super::acl::remove_allow_entries(file.as_raw_fd())
+            .map_err(|error| runtime_directory_repair_error(dir, error))?;
+    } else {
+        let writable_by_others = mode & 0o022 != 0;
+        #[cfg(target_os = "macos")]
+        let writable_by_others = writable_by_others
+            || super::acl::allows_directory_write_by_other_principal(
+                file.as_raw_fd(),
+                metadata.uid(),
+            )
+            .map_err(|error| {
+                io::Error::new(
+                    error.kind(),
+                    format!(
+                        "cannot inspect runtime directory ACL {}: {error}",
+                        dir.display()
+                    ),
+                )
+            })?;
+        if writable_by_others {
+            return Err(runtime_writable_by_other_users_error(dir));
+        }
     }
 
     Ok(Directory {
         file,
         path: dir.to_path_buf(),
     })
+}
+
+fn runtime_writable_by_other_users_error(dir: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "runtime directory is writable by other users: {} (set PRISMTTY_RUNTIME_DIR to a private directory)",
+            dir.display()
+        ),
+    )
 }
 
 fn runtime_dir_path_is_current(runtime_dir: &Directory) -> bool {
@@ -880,6 +905,9 @@ fn open_private_pid_dir(runtime_dir: &Directory) -> io::Result<Directory> {
                     set_private_directory_permissions(&search_file)
                         .map_err(|error| runtime_pid_directory_repair_error(&path, error))?;
                 }
+                #[cfg(target_os = "macos")]
+                super::acl::remove_allow_entries(search_file.as_raw_fd())
+                    .map_err(|error| runtime_pid_directory_repair_error(&path, error))?;
                 let file = open_directory_for_reading(&search_file)
                     .map_err(|error| runtime_pid_directory_open_error(&path, error))?;
                 return Ok(Directory { file, path });
@@ -1421,6 +1449,84 @@ mod tests {
         assert!(!runtime.join(super::PID_DIR_NAME).exists());
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_runtime_override_refuses_only_other_principals_write_access() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let writable = temp.path().join("writable");
+        std::fs::create_dir(&writable).expect("writable directory creates");
+        std::fs::set_permissions(&writable, std::fs::Permissions::from_mode(0o700))
+            .expect("writable directory mode sets");
+        crate::cli::acl::add_entry_for_test(&writable, "everyone allow add_file");
+
+        let error = super::request_reload_in_dir(&writable, super::DirOrigin::Override, |_| true)
+            .expect_err("an ACL-writable directory is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+        assert!(error.to_string().contains("writable by other users"));
+        assert!(!writable.join("reload").exists());
+        let writable_acl = crate::cli::acl::listing_for_test(&writable);
+        assert!(writable_acl.contains(" allow add_file"), "{writable_acl}");
+
+        let deny_only = temp.path().join("deny-only");
+        std::fs::create_dir(&deny_only).expect("deny-only directory creates");
+        std::fs::set_permissions(&deny_only, std::fs::Permissions::from_mode(0o700))
+            .expect("deny-only directory mode sets");
+        crate::cli::acl::add_entry_for_test(&deny_only, "everyone deny delete");
+        super::request_reload_in_dir(&deny_only, super::DirOrigin::Override, |_| true)
+            .expect("a deny-only ACL is accepted");
+
+        let read_only = temp.path().join("read-only");
+        std::fs::create_dir(&read_only).expect("read-only directory creates");
+        std::fs::set_permissions(&read_only, std::fs::Permissions::from_mode(0o700))
+            .expect("read-only directory mode sets");
+        crate::cli::acl::add_entry_for_test(&read_only, "everyone allow list,search,read");
+        super::request_reload_in_dir(&read_only, super::DirOrigin::Override, |_| true)
+            .expect("a read-only allow ACL is accepted");
+
+        let owner = temp.path().join("owner");
+        std::fs::create_dir(&owner).expect("owner directory creates");
+        std::fs::set_permissions(&owner, std::fs::Permissions::from_mode(0o700))
+            .expect("owner directory mode sets");
+        let output = std::process::Command::new("/usr/bin/id")
+            .arg("-un")
+            .output()
+            .expect("/usr/bin/id -un runs");
+        assert!(
+            output.status.success(),
+            "/usr/bin/id -un failed: {output:?}"
+        );
+        let owner_name = String::from_utf8(output.stdout)
+            .expect("user name is UTF-8")
+            .trim()
+            .to_owned();
+        crate::cli::acl::add_entry_for_test(&owner, &format!("{owner_name} allow add_file"));
+        super::request_reload_in_dir(&owner, super::DirOrigin::Override, |_| true)
+            .expect("the owner's allow ACL is accepted");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_default_runtime_pid_dir_and_pid_file_remove_inherited_allow() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::add_entry_for_test(
+            temp.path(),
+            "everyone allow list,search,read,add_file,add_subdirectory,delete_child,file_inherit,directory_inherit",
+        );
+        let runtime = temp.path().join("runtime");
+
+        let (_, pid_file) = super::register_pid_file(&runtime, super::DirOrigin::Default, 123)
+            .expect("pid file registers");
+
+        for path in [
+            &runtime,
+            &runtime.join(super::PID_DIR_NAME),
+            &pid_file.path(),
+        ] {
+            let acl = crate::cli::acl::listing_for_test(path);
+            assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn user_supplied_runtime_dir_symlink_is_refused() {
@@ -1448,6 +1554,32 @@ mod tests {
             .expect("pid file registers");
 
         assert_eq!(mode(&runtime), 0o700);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_missing_override_runtime_dir_is_created_without_inherited_allow() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let parent = temp.path().join("parent");
+        std::fs::create_dir(&parent).expect("runtime parent creates");
+        crate::cli::acl::add_entry_for_test(
+            &parent,
+            "everyone allow list,search,read,add_file,add_subdirectory,delete_child,file_inherit,directory_inherit",
+        );
+        let runtime = parent.join("runtime");
+
+        let (_, pid_file) = super::register_pid_file(&runtime, super::DirOrigin::Override, 123)
+            .expect("pid file registers");
+
+        assert_eq!(mode(&runtime), 0o700);
+        for path in [
+            &runtime,
+            &runtime.join(super::PID_DIR_NAME),
+            &pid_file.path(),
+        ] {
+            let acl = crate::cli::acl::listing_for_test(path);
+            assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
+        }
     }
 
     // An empty override is no directory at all. Both the session and the

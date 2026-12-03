@@ -37,6 +37,25 @@ All notable changes to PrismTTY are documented here.
   exit (`Connection to ` followed by `logout`) ends nothing, as when the
   whole line arrives in one read. 1.6.6 and 1.6.7 ended a connection there.
 
+- macOS: an access control list (ACL) could undo two things PrismTTY keeps
+  private. A `--trace-io` file created in a folder whose ACL new files
+  inherit, such as a folder shared with other accounts, showed mode 0600 but
+  could be read by the accounts the entry names, with every typed key in
+  it. And a runtime directory was accepted, or created, with an ACL entry
+  that lets other accounts add or delete files in it, although a directory
+  that others can write to is refused. PrismTTY now removes the allow
+  entries from a trace file each time it opens the file, also an existing
+  one, and keeps deny entries; if they cannot be removed, the trace is
+  refused. An existing `PRISMTTY_RUNTIME_DIR` whose ACL lets someone other
+  than its owner add or delete entries, or change its owner or its
+  permissions, is refused like one with mode 0770: live reload is off for
+  that session, with the usual warning. From its own default directory, a
+  directory it creates, and `pids.d`, PrismTTY removes the allow entries
+  before it creates files in them. An ACL that only denies, one that only
+  lets others read, and an entry for the owner are left alone. Only the
+  owner of a folder or an administrator can add such an entry, and the
+  temporary folders of a stock macOS carry none. Linux is unchanged.
+
 ## 1.6.7 - 2026-12-03
 
 ### Fixed

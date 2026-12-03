@@ -5,6 +5,8 @@
 //! This module exists for the crate's own binaries; it is `#[doc(hidden)]`
 //! and outside the library's semver contract.
 
+#[cfg(target_os = "macos")]
+mod acl;
 mod args;
 mod profile_selection;
 mod pty;
