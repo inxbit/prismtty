@@ -3675,13 +3675,12 @@ fn stdin_mode_names_a_rule_the_unfinished_last_line_switches_off() {
     );
 }
 
-// stdout and stderr share one pipe so this checks the order the reader sees,
-// not an order reconstructed from two captures after the process exits.
+// stdout and stderr share one open file, so its bytes are in the order they
+// were written, not an order put together from two captures. A file and not a
+// pipe: a pipe made here could be inherited by a child of another test and
+// never end.
 #[test]
 fn unfinished_last_line_reaches_the_output_before_its_rule_message() {
-    use std::io::Read;
-    use std::os::fd::FromRawFd;
-
     let temp = tempfile::tempdir().expect("tempdir");
     let config = temp.path().join("rules.yml");
     fs::write(
@@ -3691,14 +3690,9 @@ fn unfinished_last_line_reaches_the_output_before_its_rule_message() {
     .expect("config writes");
     let input = format!("{}b", "a".repeat(40));
 
-    let mut fds = [0; 2];
-    // SAFETY: pipe initializes both descriptors, which are each placed under
-    // one File owner immediately.
-    let (mut read_end, write_end) = unsafe {
-        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe");
-        (fs::File::from_raw_fd(fds[0]), fs::File::from_raw_fd(fds[1]))
-    };
-    let stderr = write_end.try_clone().expect("pipe write end clones");
+    let combined_path = temp.path().join("combined");
+    let stdout = fs::File::create(&combined_path).expect("combined file creates");
+    let stderr = stdout.try_clone().expect("combined file clones");
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
         .arg("-c")
         .arg(&config)
@@ -3706,7 +3700,7 @@ fn unfinished_last_line_reaches_the_output_before_its_rule_message() {
         .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
         .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
         .stdin(Stdio::piped())
-        .stdout(Stdio::from(write_end))
+        .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr))
         .spawn()
         .expect("prismtty starts");
@@ -3717,13 +3711,8 @@ fn unfinished_last_line_reaches_the_output_before_its_rule_message() {
         .write_all(input.as_bytes())
         .expect("last line writes");
 
-    // The complete output is much smaller than the pipe capacity, so waiting
-    // before reading cannot change which write reached the pipe first.
     let status = child.wait().expect("prismtty exits");
-    let mut combined = Vec::new();
-    read_end
-        .read_to_end(&mut combined)
-        .expect("combined output reads");
+    let combined = fs::read(&combined_path).expect("combined output reads");
     assert!(status.success(), "{}", String::from_utf8_lossy(&combined));
     assert!(
         combined.starts_with(input.as_bytes()),

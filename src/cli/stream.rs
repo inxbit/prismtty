@@ -5245,23 +5245,16 @@ mod tests {
 
     #[test]
     fn rule_message_in_stdin_mode_closes_an_open_color_first() {
-        use std::io::Read;
-        use std::os::fd::FromRawFd;
         use std::process::Stdio;
 
         let temp = tempfile::tempdir().expect("probe tempdir");
         write_rule_message_probe_config(temp.path());
-        let mut fds = [0; 2];
-        // SAFETY: pipe initializes both descriptors, which are each placed
-        // under one File owner immediately.
-        let (mut read_end, write_end) = unsafe {
-            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe");
-            (
-                std::fs::File::from_raw_fd(fds[0]),
-                std::fs::File::from_raw_fd(fds[1]),
-            )
-        };
-        let stderr = write_end.try_clone().expect("pipe write end clones");
+        // stdout and stderr share one open file, so its bytes are in the
+        // order they were written. A file and not a pipe: a pipe made here
+        // could be inherited by a child of another test and never end.
+        let combined_path = temp.path().join("combined");
+        let stdout = std::fs::File::create(&combined_path).expect("combined file creates");
+        let stderr = stdout.try_clone().expect("combined file clones");
         let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
@@ -5272,14 +5265,11 @@ mod tests {
             .env(RULE_MESSAGE_PROBE, "color")
             .env(RULE_MESSAGE_PROBE_DIR, temp.path())
             .stdin(Stdio::null())
-            .stdout(Stdio::from(write_end))
+            .stdout(Stdio::from(stdout))
             .stderr(Stdio::from(stderr))
             .status()
             .expect("probe runs");
-        let mut combined = Vec::new();
-        read_end
-            .read_to_end(&mut combined)
-            .expect("combined output reads");
+        let combined = std::fs::read(&combined_path).expect("combined output reads");
         assert!(status.success(), "{}", String::from_utf8_lossy(&combined));
 
         let message = combined
