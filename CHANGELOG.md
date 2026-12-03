@@ -40,17 +40,20 @@ All notable changes to PrismTTY are documented here.
   ignores the hangup signal was left running, and the quiet exit status 141
   was lost. A refused start is now handled like any other failed start. For
   the helpers that start with the session (signals, typed keys, window
-  resizes), PrismTTY ends the command's process group if the command
-  already runs, waits for it for up to four seconds, and reports the error
-  (`I/O error: Resource temporarily unavailable`, status 1). For the helper
-  that empties the command's output after a stream error, the session ends
-  with the result it already had: in the `| head` case quietly with status
-  141. Without that helper, a command that keeps writing can hold PrismTTY
-  for those four seconds and is ended when PrismTTY exits. A watcher whose
-  thread cannot start first gives back the signal handlers it installed; on
-  macOS the handler for window resizes stays in place, switched off, where
-  the earlier action was the default or to ignore. 1.6.7 has the panic, and
-  the call behind it is in every release since 0.2.1.
+  resizes), PrismTTY ends the command's process group if the command already
+  runs, waits for it for up to four seconds, and reports the thread-start I/O
+  error with status 1 (in injected EAGAIN runs:
+  `I/O error: Resource temporarily unavailable`). For the helper that empties
+  the command's output after a stream error, the session ends with the result
+  it already had: in the `| head` case quietly with status 141. Without that
+  helper, a command blocked writing to a full PTY can keep PrismTTY in
+  bounded cleanup for four seconds. PrismTTY sends SIGKILL to its process
+  group and may return without reaping it; in two macOS injections the
+  command was gone at the first post-exit check. A watcher whose thread
+  cannot start first gives back the signal handlers it installed; on macOS
+  the handler for window resizes stays in place, switched off, where the
+  earlier action was the default or to ignore. 1.6.7 has the panic, and the
+  call behind it is in every release since 0.2.1.
 - A `logout` that is only the end of a longer line begun in the read of an
   exit (`Connection to ` followed by `logout`) ends nothing, as when the
   whole line arrives in one read. 1.6.6 and 1.6.7 ended a connection there.
