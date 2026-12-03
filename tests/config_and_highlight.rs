@@ -684,20 +684,23 @@ fn generic_profile_colors_an_ipv6_zone_with_punctuation_as_one_address() {
             "{address}"
         );
     }
-    // `-0-` in this zone reads as a syslog severity, and that rule colors
-    // `%gigabitethernet0-0-1` over the address.
-    let output = highlight_with_builtin(
-        "generic",
-        &format!("{}%gigabitethernet0-0-1.100\n", "fe80::1"),
-    );
-    assert_eq!(
-        output,
-        format!(
-            "\x1b[38;2;0;255;255m{}\x1b[0m\x1b[1;38;2;255;51;51m%gigabitethernet0-0-1\x1b[0m\
-             \x1b[38;2;0;255;255m.100\x1b[0m\n",
-            "fe80::1"
-        )
-    );
+    // A zone that looks like a syslog severity remains part of the address.
+    // These cases exercise every severity range and both IPv6 endings that
+    // the syslog rules must decline.
+    for (suffix, zone) in [
+        ("1", "gigabitethernet0-0-1"),
+        ("1", "gigabitethernet0-0-1.100"),
+        ("a", "gigabitethernet0-4-1"),
+        ("", "gigabitethernet0-6-1"),
+    ] {
+        let address = format!("{}::{suffix}%{zone}", "fe80");
+        let output = highlight_with_builtin("generic", &format!("{address}\n"));
+        assert_eq!(
+            output,
+            format!("\x1b[38;2;0;255;255m{address}\x1b[0m\n"),
+            "{address}"
+        );
+    }
 }
 
 // A zone of many `.a` groups behind an IPv6 address made the IPv6 rule run
@@ -4070,6 +4073,22 @@ fn generic_syslog_severity_tags_are_highlighted() {
         output.contains("\x1b[38;2;101;215;253m%OSPF-6-ADJCHG\x1b[0m"),
         "syslog info tag not highlighted: {output:?}"
     );
+}
+
+#[test]
+fn generic_syslog_severity_tags_keep_their_supported_left_contexts() {
+    let tag = "%LINK-3-UPDOWN";
+    let colored = format!("\x1b[1;38;2;255;51;51m{tag}\x1b[0m");
+    for (case, input) in [
+        ("start of line", format!("{tag}\n")),
+        ("after whitespace", format!("event {tag}\n")),
+        ("after a single colon", format!("host:{tag}\n")),
+        ("after a colon and whitespace", format!("host: {tag}\n")),
+        ("after a timestamp", format!("Dec  2 12:34:56 {tag}\n")),
+    ] {
+        let output = highlight_with_builtin("generic", &input);
+        assert!(output.contains(&colored), "{case}: {output:?}");
+    }
 }
 
 // IOS XR tags carry a subfacility: FACILITY-SUBFACILITY-SEVERITY-MNEMONIC.

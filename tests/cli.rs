@@ -1759,7 +1759,69 @@ rules:
     cmd.assert()
         .failure()
         .stderr(predicate::str::contains("bounded pathological rule"))
-        .stderr(predicate::str::contains("match failed"));
+        .stderr(predicate::str::contains(
+            "stopped after a bounded regex match error",
+        ));
+}
+
+#[test]
+fn profiles_test_names_every_rule_a_match_error_switches_off() {
+    let xdg = tempfile::tempdir().expect("temp xdg config");
+    let profiles_dir = xdg.path().join("prismtty").join("profiles.d");
+    fs::create_dir_all(&profiles_dir).expect("create profiles.d");
+    fs::write(
+        profiles_dir.join("pathological.yml"),
+        r##"
+profile:
+  name: pathological
+  inherits: []
+rules:
+  - description: first pathological rule
+    regex: '^(a+)+$'
+    color: f#ff0000
+  - description: second pathological rule
+    regex: '^(b+)+$'
+    color: f#00ff00
+"##,
+    )
+    .expect("write profile");
+    let fixture = tempfile::NamedTempFile::new().expect("fixture");
+    let mut input = vec![b'a'; 511];
+    input.extend_from_slice(b"b\n");
+    input.extend(std::iter::repeat_n(b'b', 511));
+    input.push(b'a');
+    fs::write(fixture.path(), &input).expect("write fixture");
+
+    let output = Command::cargo_bin("prismtty")
+        .expect("binary exists")
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .args(["profiles", "test", "pathological"])
+        .arg(fixture.path())
+        .output()
+        .expect("profiles test runs");
+
+    assert!(!output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    for rule in ["first pathological rule", "second pathological rule"] {
+        assert_eq!(stderr.matches(rule).count(), 1, "{stderr}");
+    }
+    for rule in ["first pathological rule", "second pathological rule"] {
+        assert_eq!(
+            stderr
+                .matches(&format!(
+                    "rule '{rule}' stopped after a bounded regex match error"
+                ))
+                .count(),
+            1,
+            "{stderr}"
+        );
+    }
+    let first = stderr.find("first pathological rule").expect("first rule");
+    let second = stderr
+        .find("second pathological rule")
+        .expect("second rule");
+    assert!(first < second, "{stderr}");
+    assert_eq!(output.stdout, input);
 }
 
 #[test]
