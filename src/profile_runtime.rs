@@ -124,7 +124,10 @@ enum UnfinishedOutputLine {
 enum TrackedLineEvidence {
     // The line began after an exit cleared detection in this read. Its first
     // fragment was already scanned, so a later completion keeps only the
-    // completing read unless that fragment proved to be a prompt.
+    // completing read unless that fragment proved to be a prompt. Unless the
+    // exit left no connection and its close line is still owed, the end of
+    // the exit read drops that fragment from the windows instead and the line
+    // keeps its later fragments.
     ClearOnCompletion,
     // The line began in a later read. Earlier fragments remain necessary for
     // a banner or other profile evidence split across reads.
@@ -132,6 +135,10 @@ enum TrackedLineEvidence {
     // The earlier fragment was already scanned as a prompt. Keep it available
     // for a later banner, but do not let its completion replay that prompt.
     PromptAfterExit,
+    // A held line begun in the exit read; that read brought its first bytes.
+    // Released with its completion they stay; released by a later fragment
+    // they are no evidence, and the line goes on as `KeepOnCompletion`.
+    ExitReadPrefix(usize),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -140,6 +147,10 @@ struct ReleasedOutputContext {
     keep_first_line_evidence: bool,
     force_profile_detection: bool,
     skip_first_line_prompt_detection: bool,
+    // The tail of the same read follows in its own pass and detects there.
+    defer_profile_detection: bool,
+    // Leading bytes a held line kept from the exit read: not evidence.
+    exit_read_bytes: usize,
 }
 
 impl ReleasedOutputContext {
@@ -148,6 +159,8 @@ impl ReleasedOutputContext {
         keep_first_line_evidence: true,
         force_profile_detection: false,
         skip_first_line_prompt_detection: false,
+        defer_profile_detection: false,
+        exit_read_bytes: 0,
     };
 }
 
@@ -1281,13 +1294,23 @@ impl ProfileRuntime {
             .logout_close_due
             .is_some_and(|wait| wait.generation() == self.stack_generation);
         let stack_len_before_complete = self.stack.len();
-        let (line_state, released, released_context) = if complete.is_empty() {
+        let (line_state, released, mut released_context) = if complete.is_empty() {
             (line_state, Vec::new(), ReleasedOutputContext::PLAIN)
         } else {
             let (released, released_context) =
                 release_complete_output(line_state, complete, owed_close_still_due);
             (UnfinishedOutputLine::Start, released, released_context)
         };
+        // A tail no close line can hold back is read in its own pass below.
+        // One detection there over the whole read decides, as in one read,
+        // so the complete part alone does not clear or keep the window first.
+        released_context.defer_profile_detection = !released_context
+            .skip_first_line_prompt_detection
+            && matches!(
+                unfinished_line_shape(&String::from_utf8_lossy(unfinished)),
+                UnfinishedLineShape::Ordinary | UnfinishedLineShape::Overlong
+            )
+            && !unfinished.is_empty();
         let mut transition = self.observe_released_output(&released, released_context, store, None);
 
         let complete_popped_profile = self.stack.len() < stack_len_before_complete;
@@ -1296,6 +1319,10 @@ impl ProfileRuntime {
         } else {
             TrackedLineEvidence::KeepOnCompletion
         };
+        // The complete lines left in the windows were scanned for close
+        // markers in the pass above.
+        let detection_deferred = released_context.defer_profile_detection
+            && unfinished_evidence == TrackedLineEvidence::KeepOnCompletion;
 
         let owed_close_now_due = self
             .logout_close_due
@@ -1307,6 +1334,13 @@ impl ProfileRuntime {
                 || owed_close_now_due
                 || (owed_close_still_due && self.stack.len() == stack_len_before_complete)
         };
+        let exit_read_prefix = match &line_state {
+            UnfinishedOutputLine::Blanks(_, TrackedLineEvidence::ExitReadPrefix(bytes))
+            | UnfinishedOutputLine::Candidate(_, TrackedLineEvidence::ExitReadPrefix(bytes)) => {
+                *bytes
+            }
+            _ => 0,
+        };
         let (mut line_state, released, first_line_is_ordinary) = advance_unfinished_output_line(
             line_state,
             unfinished,
@@ -1314,6 +1348,18 @@ impl ProfileRuntime {
             track_unfinished_line,
             unfinished_evidence,
         );
+        let exit_read_bytes = if released.is_empty() {
+            0
+        } else {
+            exit_read_prefix
+        };
+        if let UnfinishedOutputLine::Ordinary(evidence) | UnfinishedOutputLine::Overlong(evidence) =
+            &mut line_state
+        {
+            if matches!(evidence, TrackedLineEvidence::ExitReadPrefix(_)) {
+                *evidence = TrackedLineEvidence::KeepOnCompletion;
+            }
+        }
         if begun_line_wait
             && !matches!(
                 &line_state,
@@ -1325,7 +1371,7 @@ impl ProfileRuntime {
         transition = self.observe_released_output(
             &released,
             ReleasedOutputContext {
-                first_line_is_ordinary,
+                first_line_is_ordinary: first_line_is_ordinary || detection_deferred,
                 keep_first_line_evidence: true,
                 // The complete part and this tail came from one read. If the
                 // complete part did not pop a profile, its line end must also
@@ -1333,12 +1379,29 @@ impl ProfileRuntime {
                 force_profile_detection: !complete.is_empty()
                     && unfinished_evidence == TrackedLineEvidence::KeepOnCompletion,
                 skip_first_line_prompt_detection: false,
+                defer_profile_detection: false,
+                exit_read_bytes,
             },
             store,
             transition,
         );
         if looks_like_prompt_detection_boundary(&self.last_output_line) {
             mark_tracked_prompt_after_exit(&mut line_state);
+        }
+        let owed_close_left_no_connection = self.stack.is_empty()
+            && self
+                .logout_close_due
+                .is_some_and(|wait| wait.generation() == self.stack_generation);
+        if complete_popped_profile
+            && !matches!(line_state, UnfinishedOutputLine::Start)
+            && !owed_close_left_no_connection
+        {
+            // What this read left of the line begun after the exit is no
+            // evidence for a later read; every byte a later read brings is.
+            // With no connection left and its close line still owed, the
+            // line's completion replaces the windows instead.
+            self.clear_output_window();
+            keep_tracked_line_evidence(&mut line_state);
         }
         self.unfinished_output_line = line_state;
         transition
@@ -1407,6 +1470,8 @@ impl ProfileRuntime {
                     ReleasedOutputContext {
                         first_line_is_ordinary: false,
                         keep_first_line_evidence: true,
+                        defer_profile_detection: false,
+                        exit_read_bytes: 0,
                         ..context
                     },
                     store,
@@ -1457,8 +1522,11 @@ impl ProfileRuntime {
         }
 
         let text_lower = text.to_ascii_lowercase();
-        self.output_window.push_str(text);
-        self.output_window_lower.push_str(&text_lower);
+        // ASCII lowercasing keeps byte offsets, so both texts share them.
+        self.output_window
+            .push_str(&text[context.exit_read_bytes..]);
+        self.output_window_lower
+            .push_str(&text_lower[context.exit_read_bytes..]);
         trim_to_recent_chars(&mut self.output_window, OUTPUT_WINDOW_LIMIT);
         trim_to_recent_chars(&mut self.output_window_lower, OUTPUT_WINDOW_LIMIT);
         self.output_bytes_since_detection =
@@ -1476,14 +1544,17 @@ impl ProfileRuntime {
         if !close_markers.is_empty() {
             // The close line of an exit whose `logout` came in an earlier
             // read ends nothing more, whichever host it names, as in one
-            // read.
+            // read. The rest of this read is evidence as in any later read,
+            // and the detection pass below drops that line with the other
+            // complete lines. With no connection left, the read is dropped as
+            // the read of a close line that ends a connection is.
             let close_line_due = self
                 .logout_close_due
                 .take()
                 .is_some_and(|wait| wait.generation() == self.stack_generation);
             if close_line_due && close_markers[0].kind != CloseMarkerKind::Logout {
                 close_markers.remove(0);
-                if close_markers.is_empty() {
+                if close_markers.is_empty() && self.stack.is_empty() {
                     self.clear_output_window();
                     self.clear_pending_prompt();
                     return None;
@@ -1592,6 +1663,9 @@ impl ProfileRuntime {
             return None;
         }
 
+        if context.defer_profile_detection {
+            return None;
+        }
         if !context.force_profile_detection && !self.should_detect_profiles(text) {
             return None;
         }
@@ -2846,6 +2920,22 @@ fn tracks_ordinary_line(line_state: &UnfinishedOutputLine) -> bool {
     )
 }
 
+fn keep_tracked_line_evidence(line_state: &mut UnfinishedOutputLine) {
+    let (evidence, later) = match line_state {
+        UnfinishedOutputLine::Blanks(text, evidence)
+        | UnfinishedOutputLine::Candidate(text, evidence) => {
+            (evidence, TrackedLineEvidence::ExitReadPrefix(text.len()))
+        }
+        UnfinishedOutputLine::Ordinary(evidence) | UnfinishedOutputLine::Overlong(evidence) => {
+            (evidence, TrackedLineEvidence::KeepOnCompletion)
+        }
+        UnfinishedOutputLine::Start => return,
+    };
+    if *evidence == TrackedLineEvidence::ClearOnCompletion {
+        *evidence = later;
+    }
+}
+
 fn mark_tracked_prompt_after_exit(line_state: &mut UnfinishedOutputLine) {
     let evidence = match line_state {
         UnfinishedOutputLine::Blanks(_, evidence)
@@ -2933,6 +3023,8 @@ fn release_complete_output(
             keep_first_line_evidence: first_line_is_ordinary.1,
             force_profile_detection: false,
             skip_first_line_prompt_detection: first_line_is_ordinary.2,
+            defer_profile_detection: false,
+            exit_read_bytes: 0,
         },
     )
 }
@@ -2975,11 +3067,18 @@ fn advance_unfinished_output_line(
                     };
                     (line_state, unfinished.to_vec(), false)
                 }
-                UnfinishedLineShape::Overlong if owed_close_still_due => (
-                    UnfinishedOutputLine::Overlong(new_line_evidence),
-                    unfinished.to_vec(),
-                    true,
-                ),
+                // An overlong line cannot become a close line: begun after an
+                // exit, it is tracked as an ordinary line is.
+                UnfinishedLineShape::Overlong
+                    if owed_close_still_due
+                        || new_line_evidence == TrackedLineEvidence::ClearOnCompletion =>
+                {
+                    (
+                        UnfinishedOutputLine::Overlong(new_line_evidence),
+                        unfinished.to_vec(),
+                        true,
+                    )
+                }
                 UnfinishedLineShape::Overlong => {
                     (UnfinishedOutputLine::Start, unfinished.to_vec(), false)
                 }
@@ -4714,6 +4813,378 @@ mod tests {
         );
     }
 
+    fn observe_later_read_parts(
+        runtime: &mut ProfileRuntime,
+        store: &ProfileStore,
+        reads: &[&[u8]],
+    ) {
+        for read in reads {
+            if runtime.observe_output(read, store).is_some() {
+                runtime.accept_transition();
+            }
+        }
+    }
+
+    fn assert_one_cisco_frame(runtime: &ProfileRuntime) {
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "cisco"]));
+    }
+
+    #[test]
+    fn later_read_whole_banner_after_exit_blanks_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[b"logout\r\n  ", b"Cisco IOS Software\r\n"],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_split_banner_after_exit_blanks_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[b"logout\r\n  ", b"Ci", b"sco IOS Software\r\n"],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_split_banner_after_exit_text_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[b"logout\r\nla", b"b@sw1> Cisco IOS Sof", b"tware\r\n"],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_split_banner_after_overlong_exit_text_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let exit_read = format!("logout\r\n{}", "x".repeat(260));
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[exit_read.as_bytes(), b"C", b"isco IOS Software\r\n"],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_split_banner_after_close_read_text_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                b"Connection to sw1 closed.\r\nlab",
+                b"@sw1> Cisco ",
+                b"IOS Software\r\n",
+            ],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_split_banner_after_input_and_exit_blanks_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(&mut runtime, &store, &[b"logout\r\n  "]);
+        runtime.observe_input(b"x");
+        observe_later_read_parts(&mut runtime, &store, &[b"Ci", b"sco IOS Software\r\n"]);
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    // A line held in the exit read and released by a later fragment leaves
+    // its exit-read bytes out of the evidence; every later byte stays.
+    #[test]
+    fn later_read_fragment_releases_a_held_line_without_its_exit_read_bytes() {
+        let store = ProfileStore::builtin();
+        for (reads, profile) in [
+            (["logout\r\nC", "i", "sco IOS Software\r\n"], "juniper"),
+            (["logout\r\n  C", "i", "sco IOS Software\r\n"], "juniper"),
+            (["logout\r\n  ", "Ci", "sco IOS Software\r\n"], "cisco"),
+        ] {
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            let parts: Vec<&[u8]> = reads.iter().map(|read| read.as_bytes()).collect();
+            observe_later_read_parts(&mut runtime, &store, &parts);
+
+            assert_eq!(runtime.stack_len(), 1, "{reads:?}");
+            assert_eq!(
+                runtime.active_profiles(),
+                names(&["generic", profile]),
+                "{reads:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn later_read_banner_before_owed_telnet_close_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                b"logout\r\n",
+                b"Cisco IOS Software\r\nConnection closed by foreign host.\r\n",
+            ],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_banner_after_a_held_prefix_and_before_owed_close_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let output = concat!(
+            "logout\r\n",
+            "Cisco IOS Software\r\n",
+            "Cisco IOS Software\r\n",
+            "Connection closed by foreign host.\r\n"
+        );
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[&output.as_bytes()[..9], &output.as_bytes()[9..]],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_banner_after_owed_close_begun_with_logout_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                b"logout\r\nConnection t",
+                b"o sw1 closed.\r\nCisco IOS Software\r\n",
+            ],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_banner_between_owed_and_later_telnet_closes_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                b"logout\r\n",
+                b"Connection closed by foreign host.\r\nCisco IOS Software\r\n",
+            ],
+        );
+        assert_one_cisco_frame(&runtime);
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[b"Connection closed by foreign host.\r\n"],
+        );
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_banner_after_an_untracked_overlong_line_is_detected() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let output = format!(
+            "Connection to sw1 closed.\r\nCisco IOS Software\r\n{}Cisco IOS Software\r\n",
+            "x".repeat(260)
+        );
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                &output.as_bytes()[..29],
+                &output.as_bytes()[29..307],
+                &output.as_bytes()[307..],
+            ],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_banner_before_an_owed_close_does_not_reopen_after_two_logouts() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let output = concat!(
+            "logout\r\n",
+            "logout\r\n",
+            "Cisco IOS Software\r\n",
+            "Connection to sw1 closed.\r\n"
+        );
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                &output.as_bytes()[..1],
+                &output.as_bytes()[1..16],
+                &output.as_bytes()[16..],
+            ],
+        );
+
+        assert_eq!(runtime.stack_len(), 0);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "linux-unix"]));
+    }
+
+    #[test]
+    fn later_read_prompts_preserve_a_still_owed_close_after_two_logouts() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let output = concat!("logout\r\n", "logout\r\n", "lab@sw1> ", "lab@sw1> ");
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                &output.as_bytes()[..19],
+                &output.as_bytes()[19..25],
+                &output.as_bytes()[25..],
+            ],
+        );
+
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+    }
+
+    #[test]
+    fn later_read_prompt_excludes_the_exit_prefix_before_more_evidence() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let output = concat!(
+            "Connection to sw1 closed.\r\n",
+            "Connection to sw1 closed.\r\n",
+            "lab@sw1> ",
+            "lab@sw1> "
+        );
+
+        observe_later_read_parts(
+            &mut runtime,
+            &store,
+            &[
+                &output.as_bytes()[..58],
+                &output.as_bytes()[58..63],
+                &output.as_bytes()[63..],
+            ],
+        );
+
+        assert_one_cisco_frame(&runtime);
+    }
+
+    #[test]
+    fn later_read_banner_evidence_survives_every_pair_of_cuts() {
+        let store = ProfileStore::builtin();
+        let initial = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let banner = b"Cisco IOS Software\r\n";
+        let exit_reads = [
+            "logout\r\n  ".to_owned(),
+            "logout\r\nla".to_owned(),
+            format!("logout\r\n{}", "x".repeat(260)),
+        ];
+
+        for exit_read in &exit_reads {
+            for first_cut in 0..=banner.len() {
+                for second_cut in first_cut..=banner.len() {
+                    let mut runtime = initial.clone();
+                    observe_later_read_parts(
+                        &mut runtime,
+                        &store,
+                        &[
+                            exit_read.as_bytes(),
+                            &banner[..first_cut],
+                            &banner[first_cut..second_cut],
+                            &banner[second_cut..],
+                        ],
+                    );
+                    assert_eq!(
+                        runtime.stack_len(),
+                        1,
+                        "exit read {exit_read:?}, cuts {first_cut},{second_cut}"
+                    );
+                    assert_eq!(
+                        runtime.active_profiles(),
+                        names(&["generic", "cisco"]),
+                        "exit read {exit_read:?}, cuts {first_cut},{second_cut}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn later_read_owed_telnet_close_sweeps_keep_main_banner_results() {
+        let store = ProfileStore::builtin();
+        let initial = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let outputs = [
+            concat!(
+                "Cisco IOS Software\r\n",
+                "Connection closed by foreign host.\r\n"
+            ),
+            concat!(
+                "Connection closed by foreign host.\r\n",
+                "Cisco IOS Software\r\n"
+            ),
+        ];
+
+        for output in outputs {
+            for cut in 0..=output.len() {
+                let mut runtime = initial.clone();
+                observe_later_read_parts(
+                    &mut runtime,
+                    &store,
+                    &[
+                        b"logout\r\n",
+                        &output.as_bytes()[..cut],
+                        &output.as_bytes()[cut..],
+                    ],
+                );
+                assert_eq!(runtime.stack_len(), 1, "output {output:?}, cut {cut}");
+                assert_eq!(
+                    runtime.active_profiles(),
+                    names(&["generic", "cisco"]),
+                    "output {output:?}, cut {cut}"
+                );
+            }
+        }
+    }
+
     fn juniper_then_cisco(
         store: &ProfileStore,
         client: &str,
@@ -4777,6 +5248,7 @@ mod tests {
         case: &str,
         initial: &ProfileRuntime,
         output: &str,
+        compare_detection_window: bool,
     ) {
         let bytes = output.as_bytes();
         let mut whole = initial.clone();
@@ -4794,16 +5266,23 @@ mod tests {
                 split.observe_output(&bytes[..first], store);
                 split.observe_output(&bytes[first..second], store);
                 split.observe_output(&bytes[second..], store);
+                let actual = (
+                    split.stack_len(),
+                    split.active_profiles(),
+                    split.last_output_line.clone(),
+                    split.output_window.clone(),
+                );
                 assert_eq!(
-                    (
-                        split.stack_len(),
-                        split.active_profiles(),
-                        split.last_output_line.clone(),
-                        split.output_window.clone(),
-                    ),
-                    expected,
+                    (&actual.0, &actual.1, &actual.2),
+                    (&expected.0, &expected.1, &expected.2),
                     "{case}, cuts at bytes {first} and {second}"
                 );
+                if compare_detection_window {
+                    assert_eq!(
+                        actual.3, expected.3,
+                        "{case}, cuts at bytes {first} and {second}"
+                    );
+                }
             }
         }
     }
@@ -4885,7 +5364,6 @@ mod tests {
                 "a longer unrelated line before the ssh close",
                 "logout\r\nstatus\r\nConnection to sw1 closed.\r\n",
             ),
-            ("a parent prompt after logout", "logout\r\nlab@sw1> "),
             (
                 "close-like text after a prompt on the same physical line",
                 concat!(
@@ -4894,13 +5372,26 @@ mod tests {
                     "Connection to sw1 closed.\r\n"
                 ),
             ),
-            (
-                "a parent prompt with leading blanks after logout",
-                "logout\r\n  cab@sw1> ",
-            ),
         ] {
-            assert_every_three_read_partition_matches_whole(&store, case, &same_host, output);
+            assert_every_three_read_partition_matches_whole(&store, case, &same_host, output, true);
         }
+        // Bytes of the prompt that share the exit read are not later-read
+        // profile evidence, but its stack, profile, and physical line remain
+        // independent of all three-read partitions.
+        assert_every_three_read_partition_matches_whole(
+            &store,
+            "a parent prompt after logout",
+            &same_host,
+            "logout\r\nlab@sw1> ",
+            false,
+        );
+        assert_every_three_read_partition_matches_whole(
+            &store,
+            "a parent prompt with leading blanks after logout",
+            &same_host,
+            "logout\r\n  cab@sw1> ",
+            false,
+        );
 
         let nested_telnet = juniper_then_cisco(&store, "telnet", "router-a", "core-sw");
         assert_every_three_read_partition_matches_whole(
@@ -4908,6 +5399,7 @@ mod tests {
             "one nested telnet exit",
             &nested_telnet,
             "logout\r\nConnection closed by foreign host.\r\n",
+            true,
         );
     }
 
@@ -5062,10 +5554,20 @@ mod tests {
             teardown_line_state(&runtime)
         };
 
+        // In one read the whole line shares the exit read and is no
+        // evidence; split, every byte came in a later read and is evidence
+        // once.
         let joined = run(&[b"logout\r\n  Cxxx"]);
         assert_eq!(joined.0, 1);
         assert_eq!(joined.1, names(&["generic", "juniper"]));
-        assert_eq!(run(&[b"logout\r\n", b"  ", b"C", b"xxx"]), joined);
+        assert_eq!(joined.2, "  Cxxx");
+        assert_eq!(joined.3, "");
+        let split = run(&[b"logout\r\n", b"  ", b"C", b"xxx"]);
+        assert_eq!(
+            (split.0, &split.1, &split.2),
+            (joined.0, &joined.1, &joined.2)
+        );
+        assert_eq!(split.3, "  Cxxx");
     }
 
     #[test]
@@ -5478,26 +5980,30 @@ mod tests {
 
     // A line that only starts like a close line is held back while it can
     // still become one, then read as ordinary output. A later close line is
-    // still paired with the earlier `logout`.
+    // still paired with the earlier `logout`, and the rest of its read is
+    // profile evidence.
     #[test]
     fn a_line_that_only_starts_like_a_close_line_does_not_end_the_wait() {
         let store = ProfileStore::builtin();
-        for (prefix, remainder) in [("C", "isco IOS Software"), ("s", "w1>")] {
+        for (prefix, remainder, profile) in
+            [("C", "isco IOS Software", "cisco"), ("s", "w1>", "juniper")]
+        {
             let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
             runtime.observe_output(format!("logout\r\n{prefix}").as_bytes(), &store);
 
+            let transition = runtime.observe_output(
+                format!("{remainder}\r\nConnection to sw1 closed.\r\n").as_bytes(),
+                &store,
+            );
             assert_eq!(
-                runtime.observe_output(
-                    format!("{remainder}\r\nConnection to sw1 closed.\r\n").as_bytes(),
-                    &store
-                ),
-                None,
+                transition,
+                (profile == "cisco").then(|| names(&["generic", profile])),
                 "{prefix}{remainder}"
             );
             assert_eq!(runtime.stack_len(), 1, "{prefix}{remainder}");
             assert_eq!(
                 runtime.active_profiles(),
-                names(&["generic", "juniper"]),
+                names(&["generic", profile]),
                 "{prefix}{remainder}"
             );
         }
@@ -6151,35 +6657,36 @@ mod tests {
         assert_eq!(runtime.stack_len(), 0);
     }
 
-    // The rest of the read that brings the close line after a `logout` is
-    // read as in one read, where that pop ends the pass: a banner after the
-    // close line switches nothing.
+    // A close line in the exit read still ends that pass. When it arrives in
+    // a later read, only the owed line is consumed and the banner remains
+    // ordinary profile evidence.
     #[test]
     fn the_rest_of_the_close_line_s_read_is_read_as_in_one_read() {
         let store = ProfileStore::builtin();
-        for reads in [
-            vec!["logout\r\nConnection to sw1 closed.\r\nCisco IOS Software\r\n"],
-            vec![
-                "logout\r\n",
-                "Connection to sw1 closed.\r\nCisco IOS Software\r\n",
-            ],
-        ] {
-            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
-            runtime.observe_input(b"exit\r");
-            for read in &reads {
-                assert_eq!(
-                    runtime.observe_output(read.as_bytes(), &store),
-                    None,
-                    "{reads:?}"
-                );
-            }
-            assert_eq!(
-                runtime.active_profiles(),
-                names(&["generic", "juniper"]),
-                "{reads:?}"
-            );
-            assert_eq!(runtime.stack_len(), 1, "{reads:?}");
-        }
+        let mut same_read = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        same_read.observe_input(b"exit\r");
+        assert_eq!(
+            same_read.observe_output(
+                b"logout\r\nConnection to sw1 closed.\r\nCisco IOS Software\r\n",
+                &store
+            ),
+            None
+        );
+        assert_eq!(same_read.active_profiles(), names(&["generic", "juniper"]));
+        assert_eq!(same_read.stack_len(), 1);
+
+        let mut later_read = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        later_read.observe_input(b"exit\r");
+        assert_eq!(later_read.observe_output(b"logout\r\n", &store), None);
+        assert_eq!(
+            later_read.observe_output(
+                b"Connection to sw1 closed.\r\nCisco IOS Software\r\n",
+                &store
+            ),
+            Some(names(&["generic", "cisco"]))
+        );
+        assert_eq!(later_read.active_profiles(), names(&["generic", "cisco"]));
+        assert_eq!(later_read.stack_len(), 1);
     }
 
     #[test]
