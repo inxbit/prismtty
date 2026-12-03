@@ -24,8 +24,8 @@ use crate::config::{
     MAX_PROFILE_TEST_FILE_BYTES, PrismConfig, load_profile_file, read_bounded_regular_file,
 };
 use crate::highlight::{
-    Highlighter, RuleMatchError, StreamingHighlighter, read_screen_titles_as_apc,
-    set_terminal_reads_utf8, strip_ansi, strip_string_escapes,
+    Highlighter, StreamingHighlighter, read_screen_titles_as_apc, set_terminal_reads_utf8,
+    strip_ansi, strip_string_escapes,
 };
 use crate::terminal_text::escape_untrusted;
 
@@ -288,32 +288,28 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
                 let (chunk, later) = rest.split_at(end);
                 rest = later;
                 let rendered = streaming.push(chunk);
-                if let Some(rule) = streaming.first_rule_error() {
-                    return Err(CliError::Usage(
-                        RuleMatchError {
-                            description: rule.description.to_string(),
-                            message: rule.last.unwrap_or("PCRE2 match error").to_string(),
-                        }
-                        .to_string(),
-                    ));
-                }
                 stdout.write_all(&rendered)?;
             }
             let rendered = streaming.finish();
-            if let Some(rule) = streaming.first_rule_error() {
-                return Err(CliError::Usage(
-                    RuleMatchError {
-                        description: rule.description.to_string(),
-                        message: rule.last.unwrap_or("PCRE2 match error").to_string(),
-                    }
-                    .to_string(),
-                ));
-            }
             stdout.write_all(&rendered)?;
             // Output with no final line end is still buffered, and the flush
             // at exit would drop its error.
             stdout.flush()?;
-            Ok(ExitCode::SUCCESS)
+            if streaming.first_rule_error().is_none() {
+                return Ok(ExitCode::SUCCESS);
+            }
+            let errors = streaming
+                .rule_errors()
+                .map(|(_index, rule)| {
+                    debug_assert!(rule.count > 0);
+                    let description = escape_untrusted(rule.description);
+                    let error = escape_untrusted(rule.last.unwrap_or("PCRE2 match error"));
+                    format!(
+                        "rule '{description}' stopped after a bounded regex match error: {error} (inspect with --benchmark)"
+                    )
+                })
+                .collect::<Vec<_>>();
+            Err(CliError::Usage(errors.join("\n")))
         }
         Action::Stdin => run_stdin(options),
         Action::Run(command) => run_command(options, command),

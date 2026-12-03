@@ -684,20 +684,23 @@ fn generic_profile_colors_an_ipv6_zone_with_punctuation_as_one_address() {
             "{address}"
         );
     }
-    // `-0-` in this zone reads as a syslog severity, and that rule colors
-    // `%gigabitethernet0-0-1` over the address.
-    let output = highlight_with_builtin(
-        "generic",
-        &format!("{}%gigabitethernet0-0-1.100\n", "fe80::1"),
-    );
-    assert_eq!(
-        output,
-        format!(
-            "\x1b[38;2;0;255;255m{}\x1b[0m\x1b[1;38;2;255;51;51m%gigabitethernet0-0-1\x1b[0m\
-             \x1b[38;2;0;255;255m.100\x1b[0m\n",
-            "fe80::1"
-        )
-    );
+    // A zone that looks like a syslog severity remains part of the address.
+    // These cases exercise every severity range and both IPv6 endings that
+    // the syslog rules must decline.
+    for (suffix, zone) in [
+        ("1", "gigabitethernet0-0-1"),
+        ("1", "gigabitethernet0-0-1.100"),
+        ("a", "gigabitethernet0-4-1"),
+        ("", "gigabitethernet0-6-1"),
+    ] {
+        let address = format!("{}::{suffix}%{zone}", "fe80");
+        let output = highlight_with_builtin("generic", &format!("{address}\n"));
+        assert_eq!(
+            output,
+            format!("\x1b[38;2;0;255;255m{address}\x1b[0m\n"),
+            "{address}"
+        );
+    }
 }
 
 // A zone of many `.a` groups behind an IPv6 address made the IPv6 rule run
@@ -3434,6 +3437,37 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
         ("(*NO_JIT)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
         ("(*UTF)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
         (
+            "(*CASELESS_RESTRICT)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*NOTEMPTY)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        ("(*CR)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
+        (
+            "(*BSR_UNICODE)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*NO_AUTO_POSSESS)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*LIMIT_HEAP=64)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*LIMIT_DEPTH=10)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
             "(*FUTURE_START_ITEM)(*LIMIT_MATCH=10000000)x",
             "LIMIT_MATCH",
             "100000",
@@ -3456,6 +3490,11 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
             "100000",
         ),
         ("(*LIMIT_DEPTH=10)(*LIMIT_HEAP=4097)x", "LIMIT_HEAP", "4096"),
+        (
+            "(*UTF)(*UCP)(*NOTEMPTY)(*CR)(*BSR_UNICODE)(*NO_START_OPT)(*LIMIT_HEAP=64)(*LIMIT_DEPTH=10)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
     ];
 
     for (regex, directive, ceiling) in cases {
@@ -3471,6 +3510,57 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
         assert!(message.contains(directive), "{regex}: {message}");
         assert!(message.contains(ceiling), "{regex}: {message}");
         assert!(!message.contains("failed to compile"), "{regex}: {message}");
+    }
+}
+
+#[test]
+fn later_match_limits_after_start_items_are_effective_and_refused() {
+    let mut input = vec![b'a'; 20];
+    input.push(b'X');
+
+    for items in [
+        "(*UTF)",
+        "(*NO_JIT)",
+        "(*CR)(*BSR_UNICODE)",
+        "(*NO_AUTO_POSSESS)(*LIMIT_HEAP=64)",
+    ] {
+        let low_pattern = format!("(*LIMIT_MATCH=10){items}^(a+)+$");
+        let raised_pattern = format!("(*LIMIT_MATCH=10){items}(*LIMIT_MATCH=10000000)^(a+)+$");
+        let low = pcre2::bytes::RegexBuilder::new()
+            .jit(false)
+            .build(&low_pattern)
+            .expect("the low-limit pattern compiles");
+        let low_error = low
+            .is_match(&input)
+            .expect_err("the low limit stops the match");
+        assert!(
+            low_error.to_string().contains("match limit exceeded"),
+            "{low_pattern}: {low_error}"
+        );
+        let raised = pcre2::bytes::RegexBuilder::new()
+            .jit(false)
+            .build(&raised_pattern)
+            .expect("the raised-limit pattern compiles");
+        assert!(
+            !raised
+                .is_match(&input)
+                .expect("the later higher limit lets the non-match finish"),
+            "{raised_pattern}"
+        );
+
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: guarded rule\n    regex: '{raised_pattern}'\n    color: bold\n"
+        ))
+        .expect("yaml parses");
+        let message = Highlighter::from_config(config)
+            .expect_err("the effective raised limit is refused")
+            .to_string();
+
+        assert!(
+            message.contains("LIMIT_MATCH"),
+            "{raised_pattern}: {message}"
+        );
+        assert!(message.contains("100000"), "{raised_pattern}: {message}");
     }
 }
 
@@ -3582,6 +3672,20 @@ fn valid_leading_pcre2_items_still_compile() {
         Highlighter::from_config(config)
             .unwrap_or_else(|error| panic!("{item} should compile: {error}"));
     }
+}
+
+#[test]
+fn leading_non_start_item_stops_resource_directive_scan() {
+    let regex = r"(*pla:\Q)(*LIMIT_MATCH=999999999)\E)x";
+    pcre2::bytes::RegexBuilder::new()
+        .build(regex)
+        .expect("PCRE2 accepts the quoted text");
+    let config = PrismConfig::from_chromaterm_yaml(&format!(
+        "rules:\n  - description: quoted item\n    regex: '{regex}'\n    color: bold\n"
+    ))
+    .expect("yaml parses");
+
+    Highlighter::from_config(config).expect("quoted limit-like text is not a resource setting");
 }
 
 #[test]
@@ -3969,6 +4073,22 @@ fn generic_syslog_severity_tags_are_highlighted() {
         output.contains("\x1b[38;2;101;215;253m%OSPF-6-ADJCHG\x1b[0m"),
         "syslog info tag not highlighted: {output:?}"
     );
+}
+
+#[test]
+fn generic_syslog_severity_tags_keep_their_supported_left_contexts() {
+    let tag = "%LINK-3-UPDOWN";
+    let colored = format!("\x1b[1;38;2;255;51;51m{tag}\x1b[0m");
+    for (case, input) in [
+        ("start of line", format!("{tag}\n")),
+        ("after whitespace", format!("event {tag}\n")),
+        ("after a single colon", format!("host:{tag}\n")),
+        ("after a colon and whitespace", format!("host: {tag}\n")),
+        ("after a timestamp", format!("Dec  2 12:34:56 {tag}\n")),
+    ] {
+        let output = highlight_with_builtin("generic", &input);
+        assert!(output.contains(&colored), "{case}: {output:?}");
+    }
 }
 
 // IOS XR tags carry a subfacility: FACILITY-SUBFACILITY-SEVERITY-MNEMONIC.

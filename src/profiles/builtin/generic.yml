@@ -43,12 +43,14 @@ rules:
   - description: good operational state
     regex: '(?i)\bnot[ \t-]++(?&good)\b(*SKIP)(*F)|\b(?<good>up|ok(ay)?|permit(t?ed|s)?|accept(s|ed)?|enabled?|online|succe((ss(ful|fully)?)|ed(ed)?)?|connect(?:ed|(?![ \t]+to[ \t]+host\b))|reachable|valid|forwarding|synchronized|active)\b'
     color: f#00ff00
+  # A scoped IPv6 zone can look like a syslog tag. One preceding colon still
+  # admits a real tag, but a hexadecimal address character or `::` does not.
   - description: syslog severe
-    regex: '(%\w+(?:-\w+)?-[0-3]-\w+)\b'
+    regex: '(?<![0-9A-Fa-f])(?<!::)(%\w+(?:-\w+)?-[0-3]-\w+)\b'
     color: f#ff3333 bold
   - description: syslog warning
-    regex: '(%\w+(?:-\w+)?-[4-5]-\w+)\b'
+    regex: '(?<![0-9A-Fa-f])(?<!::)(%\w+(?:-\w+)?-[4-5]-\w+)\b'
     color: f#ffff00
   - description: syslog info
-    regex: '(%\w+(?:-\w+)?-[6-7]-\w+)\b'
+    regex: '(?<![0-9A-Fa-f])(?<!::)(%\w+(?:-\w+)?-[6-7]-\w+)\b'
     color: f#65d7fd
