@@ -234,8 +234,18 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
             format!("trace file has more than one hard link: {}", path.display()),
         ));
     }
-    // Writes keep their usual blocking semantics; O_APPEND is preserved.
     let fd = file.as_raw_fd();
+    #[cfg(target_os = "macos")]
+    super::acl::remove_allow_entries(fd).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot remove allow ACL entries from trace file {}: {error}",
+                path.display()
+            ),
+        )
+    })?;
+    // Writes keep their usual blocking semantics; O_APPEND is preserved.
     // SAFETY: `fd` is the open descriptor owned by `file`; F_GETFL only reads
     // its status flags.
     let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
@@ -531,6 +541,128 @@ mod tests {
             .mode()
             & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_trace_created_with_inherited_allow_is_private() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
+        crate::cli::acl::add_entry_for_test(dir.path(), "everyone allow read,file_inherit");
+        let path = dir.path().join("trace.log");
+
+        let trace = super::IoTrace::open(Some(&path)).expect("trace opens");
+        trace.log("OUT", b"secret-token\n");
+        drop(trace);
+
+        let mode = std::fs::metadata(&path)
+            .expect("trace metadata")
+            .permissions()
+            .mode()
+            & 0o777;
+        let contents = std::fs::read_to_string(&path).expect("trace reads");
+        let acl = crate::cli::acl::listing_for_test(&path);
+        assert_eq!(mode, 0o600);
+        assert!(contents.contains("73 65 63 72 65 74 2d 74 6f 6b 65 6e 0a"));
+        assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_existing_trace_is_appended_and_allow_is_removed() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
+        let path = dir.path().join("trace.log");
+        std::fs::write(&path, "existing\n").expect("existing trace writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("trace mode sets");
+        crate::cli::acl::add_entry_for_test(&path, "everyone allow read");
+
+        let trace = super::IoTrace::open(Some(&path)).expect("existing trace opens");
+        trace.log("OUT", b"appended\n");
+        drop(trace);
+
+        let contents = std::fs::read_to_string(&path).expect("trace reads");
+        let acl = crate::cli::acl::listing_for_test(&path);
+        assert!(contents.starts_with("existing\n"), "{contents:?}");
+        assert!(contents.contains("61 70 70 65 6e 64 65 64 0a"));
+        assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_two_trace_sessions_remove_allow_and_both_write() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
+        let path = dir.path().join("trace.log");
+        std::fs::write(&path, "existing\n").expect("existing trace writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("trace mode sets");
+        crate::cli::acl::add_entry_for_test(&path, "everyone allow read");
+
+        let first = super::IoTrace::open(Some(&path)).expect("first trace opens");
+        let second = super::IoTrace::open(Some(&path)).expect("second trace opens");
+        first.log("OUT", b"first\n");
+        second.log("OUT", b"second\n");
+        drop((first, second));
+
+        let contents = std::fs::read_to_string(&path).expect("trace reads");
+        let acl = crate::cli::acl::listing_for_test(&path);
+        assert!(contents.contains("66 69 72 73 74 0a"), "{contents:?}");
+        assert!(contents.contains("73 65 63 6f 6e 64 0a"), "{contents:?}");
+        assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_trace_keeps_deny_only_acl() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
+        let path = dir.path().join("trace.log");
+        std::fs::write(&path, "existing\n").expect("existing trace writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("trace mode sets");
+        crate::cli::acl::add_entry_for_test(&path, "everyone deny delete");
+        let before = crate::cli::acl::listing_for_test(&path);
+
+        let trace = super::IoTrace::open(Some(&path)).expect("trace with deny ACL opens");
+        trace.log("OUT", b"appended\n");
+        drop(trace);
+
+        let after = crate::cli::acl::listing_for_test(&path);
+        crate::cli::acl::remove_acl_for_test(&path);
+        assert!(
+            before.contains(" deny delete"),
+            "deny ACL missing: {before}"
+        );
+        assert!(after.contains(" deny delete"), "deny ACL changed: {after}");
+        assert!(!after.contains(" allow "), "unexpected allow ACL: {after}");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_trace_removes_allow_entries_and_keeps_deny_entries() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(dir.path());
+        let path = dir.path().join("trace.log");
+        std::fs::write(&path, "existing\n").expect("existing trace writes");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+            .expect("trace mode sets");
+        // Entries on both sides of the deny entry: removal must not stop at
+        // the first allow entry or skip one after a deletion.
+        crate::cli::acl::add_entry_for_test(&path, "everyone allow read");
+        crate::cli::acl::add_entry_for_test(&path, "everyone deny delete");
+        crate::cli::acl::add_entry_for_test(&path, "staff allow read");
+        crate::cli::acl::add_entry_for_test(&path, "admin allow read");
+
+        let trace = super::IoTrace::open(Some(&path)).expect("trace opens");
+        trace.log("OUT", b"appended\n");
+        drop(trace);
+
+        let acl = crate::cli::acl::listing_for_test(&path);
+        crate::cli::acl::remove_acl_for_test(&path);
+        assert!(acl.contains(" deny delete"), "deny ACL changed: {acl}");
+        assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
     }
 
     #[cfg(unix)]
