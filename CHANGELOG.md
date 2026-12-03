@@ -20,6 +20,12 @@ All notable changes to PrismTTY are documented here.
   their severity colors at line start and after whitespace, log-prefix colons
   and timestamps, including IOS XR four-part tags. An IPv6 zone still holds at
   most 16 punctuation-led parts after its first.
+- In 1.6.3 and 1.6.4, a custom rule that started with a PCRE2 assertion could
+  be refused when quoted text inside it looked like a resource limit setting.
+  Quoted `(*NO_JIT)` text there could also make the rule use the interpreter
+  when the JIT compiler was available. The leading-item scan now stops at
+  syntax that cannot be a PCRE2 start item. An actual leading match, depth,
+  recursion or heap setting above PrismTTY's own limit is still refused.
 
 ## 1.6.4 - 2026-12-02
 

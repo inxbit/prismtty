@@ -3437,6 +3437,37 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
         ("(*NO_JIT)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
         ("(*UTF)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
         (
+            "(*CASELESS_RESTRICT)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*NOTEMPTY)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        ("(*CR)(*LIMIT_MATCH=10000000)x", "LIMIT_MATCH", "100000"),
+        (
+            "(*BSR_UNICODE)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*NO_AUTO_POSSESS)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*LIMIT_HEAP=64)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
+            "(*LIMIT_DEPTH=10)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
+        (
             "(*FUTURE_START_ITEM)(*LIMIT_MATCH=10000000)x",
             "LIMIT_MATCH",
             "100000",
@@ -3459,6 +3490,11 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
             "100000",
         ),
         ("(*LIMIT_DEPTH=10)(*LIMIT_HEAP=4097)x", "LIMIT_HEAP", "4096"),
+        (
+            "(*UTF)(*UCP)(*NOTEMPTY)(*CR)(*BSR_UNICODE)(*NO_START_OPT)(*LIMIT_HEAP=64)(*LIMIT_DEPTH=10)(*LIMIT_MATCH=10000000)x",
+            "LIMIT_MATCH",
+            "100000",
+        ),
     ];
 
     for (regex, directive, ceiling) in cases {
@@ -3474,6 +3510,57 @@ fn leading_resource_directives_cannot_raise_prismtty_limits() {
         assert!(message.contains(directive), "{regex}: {message}");
         assert!(message.contains(ceiling), "{regex}: {message}");
         assert!(!message.contains("failed to compile"), "{regex}: {message}");
+    }
+}
+
+#[test]
+fn later_match_limits_after_start_items_are_effective_and_refused() {
+    let mut input = vec![b'a'; 20];
+    input.push(b'X');
+
+    for items in [
+        "(*UTF)",
+        "(*NO_JIT)",
+        "(*CR)(*BSR_UNICODE)",
+        "(*NO_AUTO_POSSESS)(*LIMIT_HEAP=64)",
+    ] {
+        let low_pattern = format!("(*LIMIT_MATCH=10){items}^(a+)+$");
+        let raised_pattern = format!("(*LIMIT_MATCH=10){items}(*LIMIT_MATCH=10000000)^(a+)+$");
+        let low = pcre2::bytes::RegexBuilder::new()
+            .jit(false)
+            .build(&low_pattern)
+            .expect("the low-limit pattern compiles");
+        let low_error = low
+            .is_match(&input)
+            .expect_err("the low limit stops the match");
+        assert!(
+            low_error.to_string().contains("match limit exceeded"),
+            "{low_pattern}: {low_error}"
+        );
+        let raised = pcre2::bytes::RegexBuilder::new()
+            .jit(false)
+            .build(&raised_pattern)
+            .expect("the raised-limit pattern compiles");
+        assert!(
+            !raised
+                .is_match(&input)
+                .expect("the later higher limit lets the non-match finish"),
+            "{raised_pattern}"
+        );
+
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: guarded rule\n    regex: '{raised_pattern}'\n    color: bold\n"
+        ))
+        .expect("yaml parses");
+        let message = Highlighter::from_config(config)
+            .expect_err("the effective raised limit is refused")
+            .to_string();
+
+        assert!(
+            message.contains("LIMIT_MATCH"),
+            "{raised_pattern}: {message}"
+        );
+        assert!(message.contains("100000"), "{raised_pattern}: {message}");
     }
 }
 
@@ -3585,6 +3672,20 @@ fn valid_leading_pcre2_items_still_compile() {
         Highlighter::from_config(config)
             .unwrap_or_else(|error| panic!("{item} should compile: {error}"));
     }
+}
+
+#[test]
+fn leading_non_start_item_stops_resource_directive_scan() {
+    let regex = r"(*pla:\Q)(*LIMIT_MATCH=999999999)\E)x";
+    pcre2::bytes::RegexBuilder::new()
+        .build(regex)
+        .expect("PCRE2 accepts the quoted text");
+    let config = PrismConfig::from_chromaterm_yaml(&format!(
+        "rules:\n  - description: quoted item\n    regex: '{regex}'\n    color: bold\n"
+    ))
+    .expect("yaml parses");
+
+    Highlighter::from_config(config).expect("quoted limit-like text is not a resource setting");
 }
 
 #[test]

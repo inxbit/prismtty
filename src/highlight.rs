@@ -2835,6 +2835,15 @@ fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<bool, HighlightError
         let (name, value) = item
             .split_once('=')
             .map_or((item, None), |(name, value)| (name, Some(value)));
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|byte| byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_')
+        {
+            // A PCRE2 start item has an uppercase name. Stop before syntax
+            // such as a leading assertion so its contents are not scanned.
+            break;
+        }
         if name == "NO_JIT" {
             // PCRE2 reports successful JIT compilation for this directive but
             // deliberately produces no JIT code. The leading-item scan keeps
@@ -7440,6 +7449,25 @@ rules:
         );
         assert!(highlighter.rules.iter().all(|rule| !rule.uses_jit));
         assert_eq!(highlighter.style_spans(b"x").len(), 1);
+    }
+
+    #[test]
+    fn quoted_no_jit_text_does_not_disable_jit() {
+        let pattern = r"(*pla:\Q)(*NO_JIT)\E)x";
+        let jit_builds = pcre2::bytes::RegexBuilder::new()
+            .jit(true)
+            .build(pattern)
+            .is_ok();
+        if !jit_builds {
+            return;
+        }
+        let yaml = format!(
+            "rules:\n  - description: quoted no-jit text\n    regex: '{pattern}'\n    color: bold\n"
+        );
+        let config = PrismConfig::from_chromaterm_yaml(&yaml).expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rule compiles");
+
+        assert!(highlighter.rules[0].uses_jit);
     }
 
     #[test]
