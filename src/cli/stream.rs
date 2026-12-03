@@ -5111,7 +5111,9 @@ mod tests {
             terminal: None,
             holdback,
         };
-        let reload_watcher = (mode == "read").then(super::super::runtime::ReloadWatcher::new);
+        let reload_watcher = (mode == "read")
+            .then(super::super::runtime::register_for_reload)
+            .flatten();
 
         if mode == "color" {
             let stdout = std::io::stdout();
