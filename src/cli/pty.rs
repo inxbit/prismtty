@@ -7176,11 +7176,13 @@ mod tests {
         let restored = super::terminal_attrs(terminal.as_raw_fd()).expect("terminal attrs");
         let cooked = restored.c_lflag & (libc::ICANON | libc::ECHO)
             == terminal_state.original.c_lflag & (libc::ICANON | libc::ECHO);
-        println!(
-            "error={} cooked={cooked} child_gone={} joined=true",
-            joined,
+        // The cleanup kills the group and reaps its leader. A descendant it
+        // killed leaves the group only when its new parent reaps it; on a
+        // Linux CI runner the group was still there right after the cleanup.
+        let child_gone = holds_within(Duration::from_secs(2), || {
             !super::process_group_exists(child_pid)
-        );
+        });
+        println!("error={joined} cooked={cooked} child_gone={child_gone} joined=true");
         // This probe is the session leader of that terminal. Closing the
         // master here would hang the terminal up and end the probe by SIGHUP
         // before it can exit 0 (seen on Linux), so keep it open to the end.
@@ -7192,7 +7194,7 @@ mod tests {
         let (status, printed, timed_out) = run_ending_probe_within(
             "watcher_failure_after_child_registration_probe",
             "active EOF",
-            Duration::from_secs(6),
+            Duration::from_secs(10),
         );
         assert!(!timed_out && status.success(), "{status:?} {printed}");
         assert!(
