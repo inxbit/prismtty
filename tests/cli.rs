@@ -200,6 +200,38 @@ fn stdin_mode_names_every_rule_one_read_switches_off() {
     }
 }
 
+// The last line of the input may have no newline. It is matched when the
+// input ends, and a rule it switches off is named then.
+#[test]
+fn stdin_mode_names_a_rule_the_unfinished_last_line_switches_off() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = temp.path().join("rules.yml");
+    fs::write(
+        &config,
+        "rules:\n  - description: runaway rule\n    regex: '^(a+)+$'\n    color: bold\n",
+    )
+    .expect("config writes");
+    let input = format!("{}b", "a".repeat(40));
+
+    let output = isolated("prismtty", temp.path())
+        .arg("-c")
+        .arg(&config)
+        .write_stdin(input.clone())
+        .output()
+        .expect("prismtty runs");
+
+    assert!(output.status.success(), "{output:?}");
+    assert_eq!(String::from_utf8_lossy(&output.stdout), input);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(
+        stderr
+            .matches("rule 'runaway rule' stopped after a bounded regex match error")
+            .count(),
+        1,
+        "{stderr}"
+    );
+}
+
 #[test]
 fn stdin_mode_highlights_with_forced_profile() {
     let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");

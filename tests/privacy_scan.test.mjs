@@ -429,7 +429,7 @@ test('privacy scan reads nothing of a PNG but its text chunks', () => {
   assert.equal(result.status, 0, result.stderr || result.stdout);
 });
 
-test('privacy scan does not read binary files of other kinds', () => {
+test('privacy scan does not read WebP, MP4, font and archive files', () => {
   // As before this reader: WebP images, MP4 video, fonts and archives are
   // not read for addresses, whatever they hold.
   const riffChunk = (type, body) => Buffer.concat([latin1(type), uint(4, body.length, true), body]);

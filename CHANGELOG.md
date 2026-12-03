@@ -39,9 +39,12 @@ All notable changes to PrismTTY are documented here.
   error switched off. So the output decided which message you saw: the long
   IPv6 zone above hid the warning about a slow rule of your own. Versions
   1.2.0 to 1.6.2 have the bug. Each rule that a match error switches off is
-  now named once, the slow-rule warning is still given once, and one read can
-  give both. A reload starts both over, as before. The messages read as
-  before.
+  now named once, also when the error comes on a last line that has no
+  newline, which was never reported. The slow-rule warning is still given
+  once, and one read can give both. A successful reload starts both over, as
+  before. The messages read as before and go to stderr: a program that pipes
+  PrismTTY's stderr and does not read it holds up the output once that pipe is
+  full, which a rule file with hundreds of failing rules can now do.
 
 ### Release and QA
 

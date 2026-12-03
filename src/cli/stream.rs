@@ -767,6 +767,10 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         session.push(writer, &trace, &AnsiChunk::new(trailing))?;
     }
     session.finish(writer, &trace)?;
+    // A last line with no newline is matched only now.
+    while let Some(warning) = session.slow_rule_warning() {
+        super::diagnostic(format_args!("{warning}"));
+    }
     writer.flush()?;
     session.report_current();
 
