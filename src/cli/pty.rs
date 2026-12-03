@@ -7111,6 +7111,33 @@ mod tests {
         assert_eq!(status.code(), Some(1), "{status:?} {printed}");
     }
 
+    /// Diagnostic only: the processes whose group is `pgid`, from /proc, as
+    /// pid:name:state:parent.
+    fn probe_group_members(pgid: libc::pid_t) -> String {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return "no /proc".to_string();
+        };
+        let wanted = pgid.to_string();
+        let mut found = Vec::new();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if !name.bytes().all(|byte| byte.is_ascii_digit()) {
+                continue;
+            }
+            let Ok(stat) = std::fs::read_to_string(format!("/proc/{name}/stat")) else {
+                continue;
+            };
+            let Some(close) = stat.rfind(')') else { continue };
+            let comm = stat[..close].split_once('(').map_or("?", |(_, comm)| comm);
+            let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+            if rest.len() > 2 && rest[2] == wanted {
+                found.push(format!("{name}:{comm}:{}:ppid{}", rest[0], rest[1]));
+            }
+        }
+        found.join(",")
+    }
+
     #[test]
     fn watcher_failure_after_child_registration_probe() {
         use std::os::fd::AsRawFd;
@@ -7160,6 +7187,12 @@ mod tests {
         let (mut child, _child_pty) = spawn_command("sh", &["-c", "trap '' HUP; sleep 30"]);
         let child_pid = child.process_id().expect("child pid") as libc::pid_t;
         super::set_forward_child_pid(child_pid);
+        let delay_ms: u64 = std::env::var("PRISMTTY_PROBE_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(delay_ms));
+        let members_before = probe_group_members(child_pid);
 
         let closable = super::RAW_MODE_SIGNAL_PIPE.disarm();
         assert!(closable, "no signal handler was in flight");
@@ -7170,16 +7203,40 @@ mod tests {
             "watcher did not report active EOF"
         );
         let observed = watcher.failure_error().expect("watcher error");
+        let before_cleanup = Instant::now();
         let returned = super::cleanup_child_on_err::<(), _>(Err(observed), &mut child)
             .expect_err("failure remains an error");
+        let cleanup_ms = before_cleanup.elapsed().as_millis();
         let joined = watcher.stop().unwrap_or(returned);
         let restored = super::terminal_attrs(terminal.as_raw_fd()).expect("terminal attrs");
         let cooked = restored.c_lflag & (libc::ICANON | libc::ECHO)
             == terminal_state.original.c_lflag & (libc::ICANON | libc::ECHO);
-        println!(
-            "error={} cooked={cooked} child_gone={} joined=true",
-            joined,
+        let child_gone = !super::process_group_exists(child_pid);
+        // SAFETY: kill with signal 0 only checks; no memory-safety preconditions.
+        let kill0 = if unsafe { libc::kill(-child_pid, 0) } == 0 {
+            "0".to_string()
+        } else {
+            format!(
+                "errno{}",
+                std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+            )
+        };
+        let waitable = match super::child_exit_is_waitable(child_pid) {
+            Ok(value) => format!("ok:{value}"),
+            Err(error) => format!("errno{}", error.raw_os_error().unwrap_or(0)),
+        };
+        let members = probe_group_members(child_pid);
+        let wait_from = Instant::now();
+        let gone_later = holds_within(Duration::from_secs(3), || {
             !super::process_group_exists(child_pid)
+        });
+        let after_us = wait_from.elapsed().as_micros();
+        println!("error={joined} cooked={cooked} child_gone={child_gone} joined=true");
+        println!(
+            "DIAG gone={child_gone} delay_ms={delay_ms} cleanup_ms={cleanup_ms} kill0={kill0} \
+             waitable={waitable} probe={} child={child_pid} before=[{members_before}] \
+             members=[{members}] gone_later={gone_later} after_us={after_us}",
+            std::process::id()
         );
         // This probe is the session leader of that terminal. Closing the
         // master here would hang the terminal up and end the probe by SIGHUP

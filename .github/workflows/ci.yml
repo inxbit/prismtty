@@ -10,99 +10,13 @@ permissions:
   contents: read
 
 jobs:
-  supply-chain:
-    name: Supply chain
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@073e1fd0bc889c9aee68dbaaa927cde1b5653a83 # v2.90.11
-        with:
-          tool: cargo-audit@0.22.1
-      - name: cargo audit
-        run: cargo audit --deny warnings
-      - name: cargo deny
-        uses: EmbarkStudios/cargo-deny-action@81891abc19297b21343b15ef67dc61e4aea74fda # v2.1.4
-        with:
-          rust-version: "1.85"
-          command: check advisories licenses bans sources
-
-  msrv:
-    name: Minimum supported Rust
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable toolchain
-        with:
-          toolchain: 1.85.0
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - name: Install PCRE2
-        # Ubuntu runners regularly stall reaching the Azure package mirror over
-        # IPv6, which held this step for hours before it was bounded. Force
-        # IPv4, bound every fetch, and retry the whole step a few times so a
-        # stalled mirror costs a minute instead of the job.
-        timeout-minutes: 10
-        run: |
-          apt_get() {
-            sudo apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=3 \
-              -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 "$@"
-          }
-          for attempt in 1 2 3; do
-            if timeout 120 bash -c "$(declare -f apt_get); apt_get update" \
-              && timeout 120 bash -c "$(declare -f apt_get); apt_get install -y --no-install-recommends libpcre2-dev pkg-config"; then
-              exit 0
-            fi
-            if [[ "${attempt}" == "1" ]]; then
-              # The runner's regional mirror can be down outright. Fall back to
-              # the canonical archive for the remaining attempts.
-              echo "switching off the regional Ubuntu mirror"
-              sudo sed -i 's|http://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
-                /etc/apt/apt-mirrors.txt /etc/apt/sources.list 2>/dev/null || true
-              sudo sed -i 's|http://[a-z0-9.-]*archive\.ubuntu\.com/ubuntu|http://archive.ubuntu.com/ubuntu|g' \
-                /etc/apt/sources.list.d/*.sources /etc/apt/sources.list.d/*.list 2>/dev/null || true
-            fi
-            echo "apt attempt ${attempt} failed; retrying"
-            sleep 5
-          done
-          echo "apt could not install the PCRE2 build dependency"
-          exit 1
-      - run: cargo test --locked
-      # The crate ships an allowlist of files (`include` in Cargo.toml). Build
-      # what would be published here, so a missing file fails a pull request
-      # instead of a release tag that cannot be moved or deleted.
-      - run: cargo package --locked
-
-  linux-release:
-    # The release workflow only runs once a tag exists, and a tag cannot be
-    # moved. This job builds the Linux release archive the same way on every
-    # pull request, so a change that breaks it or raises its glibc floor fails
-    # here first.
-    name: Linux release archive
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # stable toolchain
-        with:
-          toolchain: 1.85.0
-      - name: Package for Linux
-        timeout-minutes: 45
-        run: bash scripts/package-linux-release.sh
-
   test:
-    name: Test
+    name: Probe watcher failure
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, ubuntu-latest]
+        os: [ubuntu-latest]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -146,35 +60,11 @@ jobs:
           done
           echo "apt could not install the PCRE2 build dependency"
           exit 1
-      - run: cargo fmt --check
-      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
-      - run: cargo test --locked
-      - name: Verify generated completions
+      - name: Build the lib tests
         run: |
-          cargo run --locked --features completion-generation --bin gen-completions
-          git diff --exit-code completions/
-      - name: Privacy scan
-        run: bash scripts/privacy-scan.sh
-      - name: Verify static site and release policies
-        run: node --test tests/*.test.mjs
-      - name: Verify Homebrew formula generator
-        run: |
-          tmp="$(mktemp -d)"
-          version="$(awk -F '"' '/^version = / { print $2; exit }' Cargo.toml)"
-          checksum="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-          for target in darwin-aarch64 darwin-x86_64 linux-x86_64; do
-            printf '%s  prismtty-%s-%s.tar.gz\n' "$checksum" "$version" "$target" > "$tmp/prismtty-${version}-${target}.tar.gz.sha256"
-          done
-          bash scripts/generate-homebrew-formula.sh "$tmp/prismtty.rb" "$tmp"
-          grep -F "/releases/download/v${version}/prismtty-${version}-darwin-aarch64.tar.gz" "$tmp/prismtty.rb"
-          if grep -n -E '^\s*version "' "$tmp/prismtty.rb"; then
-            echo "Generated Homebrew formula must derive its version from the URLs."
-            exit 1
-          fi
-          grep -F 'depends_on "pcre2"' "$tmp/prismtty.rb"
-          grep -F "linux-x86_64" "$tmp/prismtty.rb"
-          if grep -n -E "REPLACE_WITH|linux-aarch64" "$tmp/prismtty.rb"; then
-            echo "Generated Homebrew formula has placeholder checksums or unsupported artifacts."
-            exit 1
-          fi
-      - run: cargo build --locked --release
+          cargo test --locked --lib --no-run --message-format=json > build.json
+          jq -r 'select(.reason=="compiler-artifact" and .profile.test==true and .executable!=null) | .executable' build.json | tail -1 > bin.txt
+          cat bin.txt
+      - name: Loop the probe
+        timeout-minutes: 40
+        run: bash scripts/probe-watcher-failure.sh "$(cat bin.txt)"
