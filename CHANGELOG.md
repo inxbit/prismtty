@@ -19,6 +19,20 @@ All notable changes to PrismTTY are documented here.
   no `ssh` was typed inside that connection: until now only the plain line did
   that. Versions 1.0.7 to 1.6.2 have the bug (1.6.1 and 1.6.2 measured with a
   real shared connection, the earlier ones read from their code).
+- When you left a connection that you had opened from another one, the
+  `logout` line and the close line after it could come in two reads. The close
+  line was then also taken as the end of the outer connection, and the colors
+  went back one connection too far. ssh's close line did this when both
+  connections went to the same host, and telnet's `Connection closed by
+  foreign host.`, which names no host, did it for any telnet opened inside a
+  telnet. In one read the close line already counted as part of the same exit.
+  It now does when it comes in a later read too, until you type a key or a
+  connection opens or ends. The cost: if that close line never comes and the
+  outer connection then closes without a `logout`, before you type a key, its
+  close line is taken as the missing one and the outer device's colors stay.
+  Versions 0.2.1 to 1.6.2 have the bug (1.6.2 measured, the earlier ones read
+  from their code); up to 1.1.1 any close line did it, for two nested devices
+  with different colors.
 
 ## 1.6.2 - 2026-12-02
 
