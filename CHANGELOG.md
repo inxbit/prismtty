@@ -6,13 +6,6 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
-- Since 1.2.0, when more than one rule hit a bounded regex match error in a
-  `profiles test` fixture, the command named only the first and stopped before
-  writing the rendered bytes from the operation that found it or anything
-  later. It now writes the whole rendered fixture, then fails once and names
-  each rule once in rule order with the same message a session uses. A match
-  error still switches that rule off for the rest of the fixture, and a line
-  longer than 64 KiB is still split across fixture chunks.
 - Since 1.3.0 on macOS, a SIGCONT delivered while PrismTTY's session handler
   was in flight or being removed could end the wrapper by signal 19 or leave
   it stopped while it appeared to be running. Since 1.2.0, a SIGTSTP,
@@ -54,6 +47,45 @@ All notable changes to PrismTTY are documented here.
   Validation is still pending on the available macOS 15 arm64 and x86-64
   runners. macOS versions older than 15 and every other version and
   architecture pair not run have not been verified for this change.
+
+## 1.6.5 - 2026-12-03
+
+### Fixed
+
+- Since 1.2.0, when more than one rule hit a bounded regex match error in a
+  `profiles test` fixture, the command named only the first and stopped before
+  writing the rendered bytes from the operation that found it or anything
+  later. It now writes the whole rendered fixture, then fails once and names
+  each rule once in rule order with the same message a session uses. A match
+  error still switches that rule off for the rest of the fixture, and a line
+  longer than 64 KiB is still split across fixture chunks.
+- Since 1.0.6, the generic profile colored the zone of a scoped IPv6 address
+  as a syslog severity when the interface name looked like a severity tag.
+  Since 1.0.8, which colors IPv6 addresses, that split such an address into
+  two colors. Such zones now keep the address color. Real syslog tags keep
+  their severity colors at line start and after whitespace, log-prefix colons
+  and timestamps, including IOS XR four-part tags. An IPv6 zone still holds at
+  most 16 punctuation-led parts after its first.
+- In 1.6.3 and 1.6.4, a custom rule that started with a PCRE2 assertion could
+  be refused when quoted text inside it looked like a resource limit setting.
+  Quoted `(*NO_JIT)` text there could also make the rule use the interpreter
+  when the JIT compiler was available. The leading-item scan now stops at
+  syntax that cannot be a PCRE2 start item. An actual leading match, depth,
+  recursion or heap setting above PrismTTY's own limit is still refused.
+
+### Release and QA
+
+- The privacy scan no longer ends in a traceback when a tracked path in its
+  binary-file pass has become a directory or is a checked-out submodule.
+  Versions 1.3.13 to 1.6.4 have the bug. A non-regular entry is now closed and
+  skipped, and the other files still decide the result. The scan also finds
+  an address outside the documentation ranges in the name of any tracked or
+  untracked nonignored file, and in the stored target of a tracked symbolic
+  link. IPv4 addresses in tracked names and link targets passed from 0.2.6 to
+  1.6.4, and IPv6 addresses passed from 1.2.0 to 1.6.4. Documentation-range
+  addresses remain allowed. A symbolic link is still never followed, a link
+  in place of a parent directory still makes the path unreadable, and ignored
+  untracked paths are still outside the scan.
 
 ## 1.6.4 - 2026-12-02
 
