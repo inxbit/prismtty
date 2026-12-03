@@ -2,6 +2,25 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- In 1.6.7, the first letters of a line that arrived in the same read as the
+  end of a connection could count as device evidence when they could still
+  have begun a close line (`C`, `Connection to `, `l`, or blanks). Joined with
+  the rest of the line from the next read, they could switch the colors: a
+  line `Cisco IOS Software` cut after its `C` opened a Cisco connection, at
+  the local shell too, where 1.6.6 and one read of the same bytes did not.
+  PrismTTY now keeps such letters only to recognize a close line once the
+  line is complete; what arrives in later reads still counts as it arrives.
+  A close line begun this way now also ends its connection when the
+  configuration is reloaded before its rest arrives. Also in 1.6.7, when the
+  parent's prompt confirmed a typed exit, text held from the read of an
+  earlier exit counted as evidence and could open a connection at the local
+  shell. As in 1.6.6, when a banner and another banner or a prompt follow an
+  exit closely, the first one decides.
+
 ## 1.6.7 - 2026-12-03
 
 ### Fixed

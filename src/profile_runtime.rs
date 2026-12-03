@@ -114,6 +114,9 @@ struct ObservedCloseMarker {
 enum UnfinishedOutputLine {
     #[default]
     Start,
+    // Only the marker scan may recover the exit-read prefix of this line.
+    // last_output_line already follows the physical bytes across reads.
+    MarkerOnly,
     Blanks(String, TrackedLineEvidence),
     Candidate(String, TrackedLineEvidence),
     Ordinary(TrackedLineEvidence),
@@ -122,10 +125,9 @@ enum UnfinishedOutputLine {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TrackedLineEvidence {
-    // The line began after an exit cleared detection in this read. Its first
-    // fragment was already scanned; the end of the exit read drops it from
-    // the windows, and the line keeps its later fragments.
-    ClearOnCompletion,
+    // This fragment follows the pop in the current read. Before returning,
+    // record which of its bytes, if any, will be released in a later read.
+    BeganInExitRead,
     // The line began in a later read. Earlier fragments remain necessary for
     // a banner or other profile evidence split across reads.
     KeepOnCompletion,
@@ -143,6 +145,8 @@ enum TrackedLineEvidence {
 struct ReleasedOutputContext {
     first_line_is_ordinary: bool,
     force_profile_detection: bool,
+    // One ordinary read completing a marker-only line still owns its tail.
+    retain_later_tail: bool,
     skip_first_line_prompt_detection: bool,
     // Leading bytes a held line kept from the exit read: not evidence.
     exit_read_bytes: usize,
@@ -152,6 +156,7 @@ impl ReleasedOutputContext {
     const PLAIN: Self = Self {
         first_line_is_ordinary: false,
         force_profile_detection: false,
+        retain_later_tail: false,
         skip_first_line_prompt_detection: false,
         exit_read_bytes: 0,
     };
@@ -1245,32 +1250,68 @@ impl ProfileRuntime {
             .map_or(0, |end| end + 1);
         let (complete, unfinished) = visible_output.split_at(unfinished_from);
         let wait_was_inactive = self.logout_close_due.is_none();
+        let marker_only = matches!(line_state, UnfinishedOutputLine::MarkerOnly);
+        let first_line_is_ordinary =
+            marker_only && !complete.is_empty() && !self.restore_completed_marker(complete);
         let window_tail = recent_chars(
             unterminated_tail(&self.output_window_lower),
             CLOSE_MARKER_WINDOW_LIMIT,
         );
-        let complete_text = String::from_utf8_lossy(complete);
+        let marker_bytes = if first_line_is_ordinary {
+            &complete[physical_line_end(complete).unwrap_or(complete.len())..]
+        } else {
+            complete
+        };
+        let complete_text = String::from_utf8_lossy(marker_bytes);
         let complete_tail = recent_chars(&complete_text, CLOSE_MARKER_WINDOW_LIMIT);
         let mut complete_marker_text =
             String::with_capacity(window_tail.len() + complete_tail.len());
-        complete_marker_text.push_str(window_tail);
+        if !first_line_is_ordinary {
+            complete_marker_text.push_str(window_tail);
+        }
         complete_marker_text.push_str(&complete_tail.to_ascii_lowercase());
         let complete_has_close_marker = !observed_close_markers(recent_complete_lines(
             &complete_marker_text,
             CLOSE_MARKER_WINDOW_LIMIT,
         ))
         .is_empty();
-        let unfinished_is_ordinary = !unfinished.is_empty()
-            && unfinished_line_shape(&String::from_utf8_lossy(unfinished))
-                == UnfinishedLineShape::Ordinary;
+        let unfinished_shape = (!unfinished.is_empty())
+            .then(|| unfinished_line_shape(&String::from_utf8_lossy(unfinished)));
+        let unfinished_is_ordinary = unfinished_shape == Some(UnfinishedLineShape::Ordinary);
         let complete_has_text = complete.iter().any(|byte| !matches!(byte, b'\r' | b'\n'));
-        if matches!(&line_state, UnfinishedOutputLine::Start)
-            && !complete_has_close_marker
+        let mut exit_depth = self.stack.len();
+        if matches!(
+            &line_state,
+            UnfinishedOutputLine::Start | UnfinishedOutputLine::MarkerOnly
+        ) && !complete_has_close_marker
             && (wait_was_inactive
                 || (complete_has_text && (unfinished.is_empty() || unfinished_is_ordinary)))
         {
-            self.unfinished_output_line = UnfinishedOutputLine::Start;
-            return self.observe_output_bytes(visible_output, ReleasedOutputContext::PLAIN, store);
+            if complete.is_empty() {
+                self.unfinished_output_line = line_state;
+            }
+            let transition = self.observe_output_bytes(
+                visible_output,
+                ReleasedOutputContext {
+                    first_line_is_ordinary,
+                    retain_later_tail: first_line_is_ordinary,
+                    ..ReleasedOutputContext::PLAIN
+                },
+                store,
+                &mut exit_depth,
+            );
+            if self.stack.len() < exit_depth
+                && self.logout_close_due.is_none()
+                && !complete.is_empty()
+                && matches!(
+                    unfinished_shape,
+                    Some(UnfinishedLineShape::Blanks | UnfinishedLineShape::Candidate)
+                )
+            {
+                self.unfinished_output_line = UnfinishedOutputLine::MarkerOnly;
+                self.remove_window_tail();
+            }
+            return transition;
         }
         let tracked_ordinary_line = tracks_ordinary_line(&line_state);
         let begun_line_wait = matches!(
@@ -1287,18 +1328,20 @@ impl ProfileRuntime {
             .logout_close_due
             .is_some_and(|wait| wait.generation() == self.stack_generation);
         let stack_len_before_complete = self.stack.len();
-        let (line_state, released, released_context) = if complete.is_empty() {
+        let (line_state, released, mut released_context) = if complete.is_empty() {
             (line_state, Vec::new(), ReleasedOutputContext::PLAIN)
         } else {
             let (released, released_context) =
                 release_complete_output(line_state, complete, owed_close_still_due);
             (UnfinishedOutputLine::Start, released, released_context)
         };
-        let mut transition = self.observe_released_output(&released, released_context, store, None);
+        released_context.first_line_is_ordinary |= first_line_is_ordinary;
+        let mut transition =
+            self.observe_released_output(&released, released_context, store, None, &mut exit_depth);
 
-        let complete_popped_profile = self.stack.len() < stack_len_before_complete;
+        let complete_popped_profile = self.stack.len() < exit_depth;
         let unfinished_evidence = if complete_popped_profile {
-            TrackedLineEvidence::ClearOnCompletion
+            TrackedLineEvidence::BeganInExitRead
         } else {
             TrackedLineEvidence::KeepOnCompletion
         };
@@ -1327,11 +1370,14 @@ impl ProfileRuntime {
             track_unfinished_line,
             unfinished_evidence,
         );
-        let exit_read_bytes = if released.is_empty() {
-            0
-        } else {
-            exit_read_prefix
-        };
+        let exit_read_bytes =
+            if complete_popped_profile && matches!(line_state, UnfinishedOutputLine::MarkerOnly) {
+                String::from_utf8_lossy(&released).len()
+            } else if released.is_empty() {
+                0
+            } else {
+                exit_read_prefix
+            };
         if let UnfinishedOutputLine::Ordinary(evidence) | UnfinishedOutputLine::Overlong(evidence) =
             &mut line_state
         {
@@ -1351,6 +1397,7 @@ impl ProfileRuntime {
             &released,
             ReleasedOutputContext {
                 first_line_is_ordinary,
+                retain_later_tail: false,
                 // The complete part and this tail came from one read. If the
                 // complete part did not pop a profile, its line end must also
                 // trigger detection for the tail as one read would.
@@ -1361,6 +1408,7 @@ impl ProfileRuntime {
             },
             store,
             transition,
+            &mut exit_depth,
         );
         if looks_like_prompt_detection_boundary(&self.last_output_line) {
             mark_tracked_prompt_after_exit(&mut line_state);
@@ -1379,18 +1427,40 @@ impl ProfileRuntime {
         transition
     }
 
+    // The first later line ended. Restore its physical start only for a
+    // complete marker within the same byte horizon as the normal scan.
+    // Later fragments may already be in the window, or a detection pass
+    // may have cleared them. Replace its unterminated tail exactly once.
+    fn restore_completed_marker(&mut self, complete: &[u8]) -> bool {
+        let end = physical_line_end(complete).unwrap_or(complete.len());
+        if self.last_output_line.len() + end > CLOSE_MARKER_WINDOW_LIMIT {
+            return false;
+        }
+        let mut line = self.last_output_line.to_ascii_lowercase();
+        line.push_str(&String::from_utf8_lossy(&complete[..end]).to_ascii_lowercase());
+        if line.len() > CLOSE_MARKER_WINDOW_LIMIT || observed_close_markers(&line).is_empty() {
+            return false;
+        }
+        self.remove_window_tail();
+        self.output_window.push_str(&self.last_output_line);
+        self.output_window_lower
+            .push_str(&self.last_output_line.to_ascii_lowercase());
+        true
+    }
+
     fn observe_released_output(
         &mut self,
         visible_output: &[u8],
         context: ReleasedOutputContext,
         store: &ProfileStore,
         earlier_transition: Option<Vec<String>>,
+        exit_depth: &mut usize,
     ) -> Option<Vec<String>> {
         if visible_output.is_empty() {
             return earlier_transition;
         }
         let before = self.transition_state();
-        let transition = self.observe_output_bytes(visible_output, context, store);
+        let transition = self.observe_output_bytes(visible_output, context, store, exit_depth);
         if transition.is_some() && earlier_transition.is_some() {
             self.transition_rollback = Some(before);
         }
@@ -1402,6 +1472,7 @@ impl ProfileRuntime {
         visible_output: &[u8],
         context: ReleasedOutputContext,
         store: &ProfileStore,
+        exit_depth: &mut usize,
     ) -> Option<Vec<String>> {
         let text = String::from_utf8_lossy(visible_output);
         if text.is_empty() {
@@ -1426,6 +1497,11 @@ impl ProfileRuntime {
         }
         self.note_telnet_escape(&text);
         if let Some(decision) = self.confirm_exit_close(visible_output) {
+            if decision.rest_from.is_some() {
+                // The echo proved that the remaining output belongs to the
+                // parent, even if the next bytes are in this read's tail.
+                *exit_depth = self.stack.len();
+            }
             if let Some(rest) = decision
                 .rest_from
                 .map(|start| &visible_output[start..])
@@ -1441,6 +1517,7 @@ impl ProfileRuntime {
                     &rest_text,
                     ReleasedOutputContext {
                         first_line_is_ordinary: false,
+                        retain_later_tail: false,
                         exit_read_bytes: 0,
                         ..context
                     },
@@ -1452,9 +1529,10 @@ impl ProfileRuntime {
                 return next.or(decision.transition);
             }
             if decision.rest_from.is_none() {
-                self.output_window.push_str(&text);
+                let evidence = &text[context.exit_read_bytes..];
+                self.output_window.push_str(evidence);
                 self.output_window_lower
-                    .push_str(&text.to_ascii_lowercase());
+                    .push_str(&evidence.to_ascii_lowercase());
             }
             return decision.transition;
         }
@@ -1761,7 +1839,7 @@ impl ProfileRuntime {
             }
         }
 
-        if active_profile.is_some() {
+        if active_profile.is_some() && !context.retain_later_tail {
             self.clear_output_window();
         } else {
             self.retain_unterminated_tail();
@@ -2540,6 +2618,15 @@ impl ProfileRuntime {
         self.logout_close_due = None;
     }
 
+    fn remove_window_tail(&mut self) {
+        let from = self
+            .output_window
+            .rfind(is_line_terminator)
+            .map_or(0, |at| at + 1);
+        self.output_window.truncate(from);
+        self.output_window_lower.truncate(from);
+    }
+
     fn clear_output_window(&mut self) {
         self.output_window.clear();
         self.output_window_lower.clear();
@@ -2879,9 +2966,9 @@ fn keep_tracked_line_evidence(line_state: &mut UnfinishedOutputLine) {
         UnfinishedOutputLine::Ordinary(evidence) | UnfinishedOutputLine::Overlong(evidence) => {
             (evidence, TrackedLineEvidence::KeepOnCompletion)
         }
-        UnfinishedOutputLine::Start => return,
+        UnfinishedOutputLine::Start | UnfinishedOutputLine::MarkerOnly => return,
     };
-    if *evidence == TrackedLineEvidence::ClearOnCompletion {
+    if *evidence == TrackedLineEvidence::BeganInExitRead {
         *evidence = later;
     }
 }
@@ -2892,9 +2979,9 @@ fn mark_tracked_prompt_after_exit(line_state: &mut UnfinishedOutputLine) {
         | UnfinishedOutputLine::Candidate(_, evidence)
         | UnfinishedOutputLine::Ordinary(evidence)
         | UnfinishedOutputLine::Overlong(evidence) => evidence,
-        UnfinishedOutputLine::Start => return,
+        UnfinishedOutputLine::Start | UnfinishedOutputLine::MarkerOnly => return,
     };
-    if *evidence == TrackedLineEvidence::ClearOnCompletion {
+    if *evidence == TrackedLineEvidence::BeganInExitRead {
         *evidence = TrackedLineEvidence::PromptAfterExit;
     }
 }
@@ -2924,7 +3011,7 @@ fn release_complete_output(
     let mut released = Vec::with_capacity(complete.len() + CLOSE_MARKER_WINDOW_LIMIT);
     let mut exit_read_bytes = 0;
     let first_line_is_ordinary = match line_state {
-        UnfinishedOutputLine::Start => {
+        UnfinishedOutputLine::Start | UnfinishedOutputLine::MarkerOnly => {
             append_complete_output(&mut released, complete);
             return (released, ReleasedOutputContext::PLAIN);
         }
@@ -2964,6 +3051,7 @@ fn release_complete_output(
         ReleasedOutputContext {
             first_line_is_ordinary: first_line_is_ordinary.0,
             force_profile_detection: false,
+            retain_later_tail: false,
             skip_first_line_prompt_detection: first_line_is_ordinary.1,
             exit_read_bytes,
         },
@@ -2998,7 +3086,12 @@ fn advance_unfinished_output_line(
                     false,
                 ),
                 UnfinishedLineShape::Blanks | UnfinishedLineShape::Candidate => {
-                    (UnfinishedOutputLine::Start, unfinished.to_vec(), false)
+                    let state = if new_line_evidence == TrackedLineEvidence::BeganInExitRead {
+                        UnfinishedOutputLine::MarkerOnly
+                    } else {
+                        UnfinishedOutputLine::Start
+                    };
+                    (state, unfinished.to_vec(), false)
                 }
                 UnfinishedLineShape::Ordinary => {
                     let line_state = if track_ordinary_line {
@@ -3012,7 +3105,7 @@ fn advance_unfinished_output_line(
                 // exit, it is tracked as an ordinary line is.
                 UnfinishedLineShape::Overlong
                     if owed_close_still_due
-                        || new_line_evidence == TrackedLineEvidence::ClearOnCompletion =>
+                        || new_line_evidence == TrackedLineEvidence::BeganInExitRead =>
                 {
                     (
                         UnfinishedOutputLine::Overlong(new_line_evidence),
@@ -3025,6 +3118,7 @@ fn advance_unfinished_output_line(
                 }
             }
         }
+        UnfinishedOutputLine::MarkerOnly => (line_state, unfinished.to_vec(), true),
         UnfinishedOutputLine::Ordinary(evidence) => (
             UnfinishedOutputLine::Ordinary(evidence),
             unfinished.to_vec(),
@@ -5243,6 +5337,167 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn marker_tail_an_exit_read_contributes_no_banner_bytes() {
+        let store = ProfileStore::builtin();
+        let three_juniper_frames = || {
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            runtime.observe_input(b"ssh sw1\r");
+            assert_eq!(
+                runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store),
+                None
+            );
+            assert_eq!(runtime.stack_len(), 3);
+            runtime
+        };
+
+        // These split observations come from the 1.6.6 trace and differ from
+        // 1.6.7, which detects Cisco from the exit read's trailing bytes.
+        for (mut runtime, expected) in [
+            (one_juniper_frame(&store, "ssh sw1"), "0:linux-unix"),
+            (
+                juniper_in_juniper(&store, "ssh sw1", "ssh sw1"),
+                "1:juniper",
+            ),
+        ] {
+            let states = later_read_states(
+                &mut runtime,
+                &store,
+                &[b"Connection to sw1 closed.\r\nC", b"isco IOS Software\r\n"],
+            );
+            assert_eq!(states, [expected, expected]);
+        }
+
+        // The CKB-cut values are from checks/oracles-166.txt and differ from
+        // 1.6.7, which detects Cisco when the rest arrives.
+        for (mut runtime, expected) in [
+            (one_juniper_frame(&store, "ssh sw1"), "0:linux-unix"),
+            (
+                juniper_in_juniper(&store, "ssh sw1", "ssh sw1"),
+                "1:juniper",
+            ),
+            (three_juniper_frames(), "2:juniper"),
+        ] {
+            let states = later_read_states(
+                &mut runtime,
+                &store,
+                &[
+                    b"Connection to sw1 closed.\r\nConnection to Cisco",
+                    b" IOS Software\r\n",
+                ],
+            );
+            assert_eq!(states, [expected, expected]);
+        }
+    }
+
+    #[test]
+    fn marker_tail_later_banner_keeps_its_first_byte() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let states = later_read_states(
+            &mut runtime,
+            &store,
+            &[
+                b"Connection to sw1 closed.\r\nC",
+                b"isco IOS Software\r\nC",
+                b"isco IOS Software\r\n",
+            ],
+        );
+        // The first two states are from the 1.6.6 prefix-splits-banner-CBB
+        // trace; the last is its one-later-read control, not the prototype.
+        assert_eq!(states, ["1:juniper", "1:juniper", "1:cisco"]);
+    }
+
+    #[test]
+    fn marker_tail_later_banner_can_switch_before_the_line_ends() {
+        let store = ProfileStore::builtin();
+        let mut runtime = one_juniper_frame(&store, "ssh sw1");
+        let states = later_read_states(
+            &mut runtime,
+            &store,
+            &[
+                b"Connection to sw1 closed.\r\nConnection to ",
+                b"Cisco IOS Software#",
+                b" closed.\r\n",
+            ],
+        );
+        // The last state is the separate-whole-after-switch control from both
+        // releases; 1.6.7 instead keeps the new Cisco frame open here.
+        assert_eq!(states, ["0:linux-unix", "1:cisco", "0:linux-unix"]);
+    }
+
+    #[test]
+    fn marker_tail_reload_keeps_only_the_physical_marker() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"Connection to sw1 closed.\r\nC", &store);
+        runtime.accept_reload_generation();
+        // The whole matching close after the same reload ends locally on both
+        // releases; 1.6.7 leaves one Junos frame for this split form.
+        assert_eq!(
+            later_read_states(&mut runtime, &store, &[b"onnection to sw1 closed.\r\n"]),
+            ["0:linux-unix"]
+        );
+    }
+
+    #[test]
+    fn marker_tail_a_later_close_suffix_alone_cannot_pop() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let states = later_read_states(
+            &mut runtime,
+            &store,
+            &[
+                b"Connection to sw1 closed.\r\nl",
+                b"Connection to sw1 closed.\r\n",
+            ],
+        );
+        // Green guard on 1.6.7: the fake-whole oracle keeps the outer frame.
+        assert_eq!(states, ["1:juniper", "1:juniper"]);
+    }
+
+    #[test]
+    fn marker_tail_second_marker_partition_guards_match_whole_reads() {
+        let store = ProfileStore::builtin();
+        let first = "Connection to sw1 closed.\r\n";
+
+        // Green guards on 1.6.7. The expected final state is the whole-read
+        // result in checks/oracles-167.txt for 2/CC-whole and 2/CL-whole.
+        for (case, second) in [
+            ("CC", "Connection to sw1 closed.\r\n"),
+            ("CL", "logout\r\n"),
+        ] {
+            for cut in 0..=second.len() {
+                let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+                let exit_read = format!("{first}{}", &second[..cut]);
+                observe_later_read_parts(
+                    &mut runtime,
+                    &store,
+                    &[exit_read.as_bytes(), &second.as_bytes()[cut..]],
+                );
+                assert_eq!(runtime.stack_len(), 0, "{case}, cut at byte {cut}");
+                assert_eq!(
+                    runtime.active_profiles(),
+                    names(&["generic", "linux-unix"]),
+                    "{case}, cut at byte {cut}"
+                );
+            }
+
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            let exit_read = format!("{first}{}", &second[..1]);
+            observe_later_read_parts(&mut runtime, &store, &[exit_read.as_bytes()]);
+            for byte in second.as_bytes()[1..].chunks(1) {
+                observe_later_read_parts(&mut runtime, &store, &[byte]);
+            }
+            assert_eq!(runtime.stack_len(), 0, "{case}, one byte per later read");
+            assert_eq!(
+                runtime.active_profiles(),
+                names(&["generic", "linux-unix"]),
+                "{case}, one byte per later read"
+            );
+        }
     }
 
     #[test]
@@ -8009,6 +8264,142 @@ mod leave_tests {
             Some(names(JUNIPER))
         );
         runtime
+    }
+
+    fn cisco_juniper_arista(store: &ProfileStore) -> ProfileRuntime {
+        let mut runtime = cisco_then_juniper(store);
+        assert_eq!(
+            step(
+                &mut runtime,
+                store,
+                "ssh leaf3",
+                &["Arista Networks EOS version 4.31\nleaf3#"]
+            ),
+            Some(names(ARISTA))
+        );
+        assert_eq!(runtime.stack_len(), 3);
+        runtime
+    }
+
+    #[test]
+    fn marker_tail_a_typed_return_keeps_the_sliced_evidence() {
+        let store = ProfileStore::builtin();
+        let mut runtime = cisco_then_juniper(&store);
+        runtime.observe_output(b"logout\r\nC", &store);
+        runtime.observe_input(b"exit\r");
+        runtime.observe_output(
+            b"isco IOS Software\r\n[Connection to sw1 closed by foreign host]\r\nuser@laptop:~$ \r\n",
+            &store,
+        );
+        runtime.observe_output(b"test\r\n", &store);
+        // The expected local state is the exact 1.6.6 local-owed trace; 1.6.7
+        // keeps a Cisco frame because it appends the unsliced held evidence.
+        assert_eq!(runtime.stack_len(), 0);
+        assert_eq!(runtime.active_profiles(), names(LOCAL));
+    }
+
+    #[test]
+    fn marker_tail_output_after_a_confirmed_command_echo_is_parent_evidence() {
+        let store = ProfileStore::builtin();
+        let mut runtime = local(&store);
+        step(
+            &mut runtime,
+            &store,
+            "ssh sw1",
+            &["--- JUNOS 22.4R3 Kernel 64-bit\nlab@sw1> "],
+        );
+        step(
+            &mut runtime,
+            &store,
+            "ssh sw2",
+            &["Cisco IOS Software\nsw2#"],
+        );
+        runtime.observe_input(b"exit\r");
+        runtime.observe_output(
+            b"\r\n[Connection to sw2 closed by foreign host]\r\nlab@sw1> ",
+            &store,
+        );
+        runtime.observe_input(b"v\r");
+        runtime.observe_output(b"v\r\n[screen is terminating]\r\nC", &store);
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(JUNIPER));
+        runtime.observe_output(b"isco IOS Software\r\n", &store);
+        // Green guard on 1.6.7, sourced from the 1.6.6
+        // echo-rest-marker-two-pass trace.
+        assert_eq!(runtime.stack_len(), 1);
+        assert_eq!(runtime.active_profiles(), names(CISCO));
+    }
+
+    #[test]
+    fn marker_tail_marker_length_limit_matches_whole_later_controls() {
+        let store = ProfileStore::builtin();
+
+        // The expected values come from the marker arriving whole in a later
+        // read (cut 0), which 1.6.7 already does. The other cuts put the
+        // start of the marker line in the read of the exit: one blank, and
+        // everything up to the middle of the close text.
+        for (length, expected) in [(255, "1:cisco"), (256, "1:cisco"), (257, "2:juniper")] {
+            let body = "Connection to sw2 closed.";
+            let marker = format!("{}{body}\r\n", " ".repeat(length - body.len() - 2));
+            assert_eq!(marker.len(), length);
+            for cut in [0, 1, length - 12] {
+                let mut runtime = cisco_juniper_arista(&store);
+                let exit_read = format!("Connection to leaf3 closed.\r\n{}", &marker[..cut]);
+                runtime.observe_output(exit_read.as_bytes(), &store);
+                runtime.observe_output(&marker.as_bytes()[cut..], &store);
+                let active = runtime.active_profiles();
+                let state = format!(
+                    "{}:{}",
+                    runtime.stack_len(),
+                    active.last().map_or("", String::as_str)
+                );
+                assert_eq!(state, expected, "{length}-byte marker, cut at byte {cut}");
+            }
+        }
+    }
+
+    #[test]
+    fn marker_tail_mixed_host_guard_keeps_the_current_frame() {
+        let store = ProfileStore::builtin();
+        let marker = "Connection to sw1 closed.\r\n";
+        // The expected value comes from the marker arriving whole in a later
+        // read (cut 0), which 1.6.7 already does; the other cuts put its
+        // start in the read of the exit.
+        for cut in [0, 1, 14] {
+            let mut runtime = cisco_juniper_arista(&store);
+            let exit_read = format!("Connection to leaf3 closed.\r\n{}", &marker[..cut]);
+            runtime.observe_output(exit_read.as_bytes(), &store);
+            runtime.observe_output(&marker.as_bytes()[cut..], &store);
+            let active = runtime.active_profiles();
+            let state = format!(
+                "{}:{}",
+                runtime.stack_len(),
+                active.last().map_or("", String::as_str)
+            );
+            assert_eq!(state, "2:juniper", "cut at byte {cut}");
+        }
+    }
+
+    #[test]
+    fn marker_tail_logout_control_pops_the_current_frame() {
+        let store = ProfileStore::builtin();
+        let marker = "logout\r\n";
+        // The expected value comes from the logout arriving whole in a later
+        // read (cut 0), which 1.6.7 already does; the other cuts put its
+        // start in the read of the exit.
+        for cut in [0, 1, 4] {
+            let mut runtime = cisco_juniper_arista(&store);
+            let exit_read = format!("Connection to leaf3 closed.\r\n{}", &marker[..cut]);
+            runtime.observe_output(exit_read.as_bytes(), &store);
+            runtime.observe_output(&marker.as_bytes()[cut..], &store);
+            let active = runtime.active_profiles();
+            let state = format!(
+                "{}:{}",
+                runtime.stack_len(),
+                active.last().map_or("", String::as_str)
+            );
+            assert_eq!(state, "1:cisco", "cut at byte {cut}");
+        }
     }
 
     /// The same, with a nested shell entered on sw2 first.
