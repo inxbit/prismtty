@@ -6,6 +6,39 @@ use std::process::{Command as StdCommand, Stdio};
 use std::thread;
 use std::time::Duration;
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn wait_with_max_rss(child: &mut std::process::Child) -> (i32, u64) {
+    let mut status = 0;
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    loop {
+        // SAFETY: `status` and `usage` point to writable storage for `wait4`,
+        // and `child.id()` names the child this test just spawned.
+        let waited = unsafe {
+            libc::wait4(
+                child.id() as libc::pid_t,
+                &mut status,
+                0,
+                usage.as_mut_ptr(),
+            )
+        };
+        if waited >= 0 {
+            // SAFETY: a successful `wait4` initialized the complete rusage.
+            let usage = unsafe { usage.assume_init() };
+            #[cfg(target_os = "macos")]
+            let max_rss = usage.ru_maxrss as u64;
+            #[cfg(target_os = "linux")]
+            let max_rss = usage.ru_maxrss as u64 * 1024;
+            return (status, max_rss);
+        }
+        let error = std::io::Error::last_os_error();
+        assert_eq!(
+            error.kind(),
+            std::io::ErrorKind::Interrupted,
+            "wait4: {error}"
+        );
+    }
+}
+
 #[test]
 fn generated_help_lists_core_flags_and_profile_commands() {
     let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
@@ -176,6 +209,64 @@ fn stdin_mode_highlights_with_forced_profile() {
         .stdout(predicate::str::contains("192.0.2.1"))
         .stdout(predicate::str::contains("down"))
         .stdout(predicate::str::contains("\u{1b}["));
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn many_interpreter_whole_match_rules_do_not_retain_each_rules_match_data() {
+    use std::os::unix::fs::PermissionsExt;
+
+    const RULE_COUNT: usize = 64;
+    const MAX_RSS_BYTES: u64 = 96 * 1024 * 1024;
+
+    let work = tempfile::tempdir().expect("work directory");
+    let runtime = work.path().join("runtime");
+    fs::create_dir(&runtime).expect("runtime directory");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700))
+        .expect("runtime directory permissions");
+    let config_path = work.path().join("rules.yml");
+    let mut config = fs::File::create(&config_path).expect("rules file");
+    writeln!(config, "rules:").expect("rules header");
+    let captures = "()".repeat(180);
+    for index in 0..RULE_COUNT {
+        writeln!(
+            config,
+            "  - description: interpreter rule {index}\n    regex: '(*NO_JIT){captures}(?<r>a(?&r)?b)(?# {index})'\n    color: bold"
+        )
+        .expect("rule writes");
+    }
+    drop(config);
+
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+        .args(["--config"])
+        .arg(&config_path)
+        .env("HOME", work.path())
+        .env("XDG_CONFIG_HOME", work.path())
+        .env("PRISMTTY_RUNTIME_DIR", &runtime)
+        .env("TMPDIR", work.path())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("prismtty starts");
+    let mut input = vec![b'a'; 400];
+    input.extend(std::iter::repeat_n(b'b', 400));
+    input.push(b'\n');
+    child
+        .stdin
+        .take()
+        .expect("child stdin")
+        .write_all(&input)
+        .expect("input writes");
+
+    let (status, max_rss) = wait_with_max_rss(&mut child);
+
+    assert!(libc::WIFEXITED(status), "child status was {status:#x}");
+    assert_eq!(libc::WEXITSTATUS(status), 0, "child status was {status:#x}");
+    assert!(
+        max_rss < MAX_RSS_BYTES,
+        "{RULE_COUNT} interpreter rules peaked at {max_rss} bytes, limit is {MAX_RSS_BYTES} bytes"
+    );
 }
 
 // Another program can leave `O_NONBLOCK` set on the pipe or terminal prismtty
