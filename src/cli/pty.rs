@@ -7128,7 +7128,9 @@ mod tests {
             let Ok(stat) = std::fs::read_to_string(format!("/proc/{name}/stat")) else {
                 continue;
             };
-            let Some(close) = stat.rfind(')') else { continue };
+            let Some(close) = stat.rfind(')') else {
+                continue;
+            };
             let comm = stat[..close].split_once('(').map_or("?", |(_, comm)| comm);
             let rest: Vec<&str> = stat[close + 1..].split_whitespace().collect();
             if rest.len() > 2 && rest[2] == wanted {
@@ -7202,6 +7204,10 @@ mod tests {
             holds_within(Duration::from_secs(2), || watcher.failed()),
             "watcher did not report active EOF"
         );
+        assert!(
+            holds_within(Duration::from_secs(2), || watcher.failure_error().is_some()),
+            "watcher stored no error"
+        );
         let observed = watcher.failure_error().expect("watcher error");
         let before_cleanup = Instant::now();
         let returned = super::cleanup_child_on_err::<(), _>(Err(observed), &mut child)
@@ -7211,7 +7217,7 @@ mod tests {
         let restored = super::terminal_attrs(terminal.as_raw_fd()).expect("terminal attrs");
         let cooked = restored.c_lflag & (libc::ICANON | libc::ECHO)
             == terminal_state.original.c_lflag & (libc::ICANON | libc::ECHO);
-        let child_gone = !super::process_group_exists(child_pid);
+        let gone_at_once = !super::process_group_exists(child_pid);
         // SAFETY: kill with signal 0 only checks; no memory-safety preconditions.
         let kill0 = if unsafe { libc::kill(-child_pid, 0) } == 0 {
             "0".to_string()
@@ -7227,15 +7233,15 @@ mod tests {
         };
         let members = probe_group_members(child_pid);
         let wait_from = Instant::now();
-        let gone_later = holds_within(Duration::from_secs(3), || {
+        let child_gone = holds_within(Duration::from_secs(2), || {
             !super::process_group_exists(child_pid)
         });
         let after_us = wait_from.elapsed().as_micros();
         println!("error={joined} cooked={cooked} child_gone={child_gone} joined=true");
         println!(
-            "DIAG gone={child_gone} delay_ms={delay_ms} cleanup_ms={cleanup_ms} kill0={kill0} \
+            "DIAG gone={gone_at_once} delay_ms={delay_ms} cleanup_ms={cleanup_ms} kill0={kill0} \
              waitable={waitable} probe={} child={child_pid} before=[{members_before}] \
-             members=[{members}] gone_later={gone_later} after_us={after_us}",
+             members=[{members}] waited={child_gone} after_us={after_us}",
             std::process::id()
         );
         // This probe is the session leader of that terminal. Closing the

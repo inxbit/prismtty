@@ -20,12 +20,15 @@ phase() { # label runs [delay]
   echo "== $label: runs $n delay ${delay} ms"
   echo "gone=true:  $(grep -c '^DIAG gone=true' "$label.txt")"
   echo "gone=false: $(grep -c '^DIAG gone=false' "$label.txt")"
+  echo "still there after the wait (the test's own result): $(grep -c 'waited=false' "$label.txt")"
+  echo "longest wait in microseconds: $(sed -n 's/.* after_us=\([0-9]*\).*/\1/p' "$label.txt" | sort -n | tail -1)"
   echo "other lines: $(grep -vc '^DIAG' "$label.txt")"
   echo "cleanup_ms under 500: $(grep -E -c 'cleanup_ms=[0-9]{1,2} |cleanup_ms=[1-4][0-9]{2} ' "$label.txt")"
   echo "members right after cleanup, counted:"; sed -n 's/.* members=\[\([^]]*\)\].*/\1/p' "$label.txt" | sed 's/[0-9][0-9]*:/N:/g; s/ppid[0-9][0-9]*/ppidN/g' | sort | uniq -c | sort -rn | head -8
   echo "before the failure, counted:"; sed -n 's/.* before=\[\([^]]*\)\].*/\1/p' "$label.txt" | sed 's/[0-9][0-9]*:/N:/g; s/ppid[0-9][0-9]*/ppidN/g' | sort | uniq -c | sort -rn | head -8
   echo "first 3 lines:"; head -3 "$label.txt"
-  echo "every gone=false line (at most 40):"; grep '^DIAG gone=false' "$label.txt" | head -40
+  echo "gone=false lines (at most 5):"; grep '^DIAG gone=false' "$label.txt" | head -5
+  echo "every waited=false line:"; grep 'waited=false' "$label.txt" | head -40
   echo "non-DIAG lines (at most 10):"; grep -v '^DIAG' "$label.txt" | head -10
 }
 
@@ -37,15 +40,15 @@ load=$!
 sleep 2
 phase loaded 400
 
-echo "== the real test under load, 150 runs"
+echo "== the real test under load, 400 runs"
 fails=0
-for i in $(seq 1 150); do
+for i in $(seq 1 400); do
   out=$("$bin" --exact "$real" --nocapture --test-threads=1 2>&1)
   if ! echo "$out" | grep -q "test result: ok. 1 passed"; then
     fails=$((fails+1)); echo "--- failing run $i"; echo "$out" | grep -E "DIAG|child_gone|panicked|finished in" | head -8
   fi
 done
-echo "real test under load: $fails of 150 failed"
+echo "real test under load: $fails of 400 failed"
 kill "$load" 2>/dev/null; wait "$load" 2>/dev/null
 sleep 3
 
