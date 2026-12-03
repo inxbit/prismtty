@@ -49,6 +49,14 @@ All notable changes to PrismTTY are documented here.
   runners. macOS versions older than 15 and every other version and
   architecture pair not run have not been verified for this change.
 
+### Release and QA
+
+- The `a_job_left_behind_keeps_the_colors_until_it_is_gone` test now waits for
+  a second foreground read before requiring local colors to return. A sampled
+  read that also drains its command line can credit an older pending line, and
+  the product does not promise credit to the new command in that read. No
+  product behavior changed.
+
 ## 1.6.5 - 2026-12-03
 
 ### Fixed
