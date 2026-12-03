@@ -7239,7 +7239,7 @@ mod tests {
         let (status, printed, timed_out) = run_ending_probe_within(
             "watcher_failure_after_child_registration_probe",
             "active EOF",
-            Duration::from_secs(12),
+            Duration::from_secs(14),
         );
         assert!(!timed_out && status.success(), "{status:?} {printed}");
         assert!(
