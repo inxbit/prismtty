@@ -16,7 +16,8 @@ All notable changes to PrismTTY are documented here.
   close line, after a `logout`, and after a typed exit. PrismTTY now uses
   such a start of a line only to recognize a close line once the line is
   complete, under the usual host rules. Device detection reads the output
-  of later reads in the order it arrives. As before, a profile switch
+  of later reads in the order it arrives; the next entry names the one line
+  it leaves out. As before, a profile switch
   clears an unfinished line that follows it in the same pass, and when
   signals of two devices arrive together, profile priority and the number
   of prompt sightings decide which colors appear.
@@ -27,15 +28,18 @@ All notable changes to PrismTTY are documented here.
   colors on the prompt of the laptop or the jump host, and they stayed until
   other device output or the end of another connection replaced them. Names
   such as `ios-xe-1`, `nx-os-1`, `aos-cx-1`, `pa-vm-1` and `versa-hub1` did
-  the same. 1.6.6 and 1.6.7 do this. The close line that a `logout` left
-  owed is no longer device evidence: when the completed line pays for that
-  `logout`, PrismTTY takes its text out of device detection, also a start
-  of it that arrived in an earlier read and was still waiting. Other output
-  in those reads counts as before. One case remains: when other output
-  arrives in the same read as the start of the close line, detection can
-  run on that start before the line is complete, and its result stands. A
-  line `notice` and `Connection to junos-sw1` in one read, with ` closed.`
-  in the next, still chooses the Junos colors.
+  the same. 1.6.6 and 1.6.7 do this. When the completed close line pays for
+  that `logout`, PrismTTY now takes its text out of device detection, also
+  a start of it that arrived in an earlier read and was still waiting. A
+  prompt seen before the line ended does not count together with a prompt
+  that follows it; before, that depended on how the reads were cut. Other
+  output in those reads counts as before. The old result remains where
+  detection ran on the start of the line before the line was complete, for
+  example when other output arrives in the same read as that start: a line
+  `notice` and `Connection to junos-sw1` in one read, with ` closed.` in
+  the next, still chooses the Junos colors. It also remains when you type a
+  key between the `logout` and the start of the close line: the key ends
+  the wait for that line, which is then read as ordinary output.
 - When the parent's prompt confirms a typed exit, device detection for the
   connection you return to now starts with the next read. 1.6.6 and 1.6.7
   kept the confirming read as evidence, so a vendor's name in the last

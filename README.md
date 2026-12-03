@@ -200,12 +200,13 @@ If a connection attempt fails with a message PrismTTY does not recognize and a
 device prompt follows it, a later close line that names an outer host can leave
 the remote profile active.
 After you leave a device whose name holds a vendor's name, such as `junos-sw1`,
-its colors can come back at the prompt you returned to when other output and
-the start of the client's close line arrive together and the rest of the line
-follows later: a line of text and `Connection to junos-sw1` in one read, then
-` closed.`. They stay until other device output or the end of another connection
-replaces them. A close line that arrives on its own, whole or in pieces, does
-not do this.
+its colors can come back at the prompt you returned to when PrismTTY reads the
+start of the client's close line before the line is complete, for example when
+other output and that start arrive together and the rest of the line follows
+later: a line of text and `Connection to junos-sw1` in one read, then
+` closed.`. The same happens when you type a key between the `logout` and the
+close line. The colors stay until other device output or the end of another
+connection replaces them.
 
 Leaving a device that you reached from another device returns to the first
 device's colors when the output shows the end of that connection. After you type

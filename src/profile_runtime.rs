@@ -1681,6 +1681,10 @@ impl ProfileRuntime {
         let paid_line_ended = paid_line.is_some();
         let filtered;
         let text = if let Some((span, continued)) = paid_line {
+            // The paid line ends what came before it: a prompt sighting from
+            // its own start, or from a line before it, does not count with a
+            // prompt that follows it.
+            self.clear_pending_prompt();
             if continued {
                 let pending = unterminated_tail(&self.output_window).len();
                 let keep = self.output_window.len() - pending;
@@ -5585,6 +5589,100 @@ mod tests {
                 &[b"Connection to junos-sw1 closed.\r\n"]
             ),
             ["1:juniper"]
+        );
+    }
+
+    #[test]
+    fn paid_close_evidence_leaves_no_prompt_sighting() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh sw1");
+        let states = |reads: &[&[u8]]| later_read_states(&mut initial.clone(), &store, reads);
+        // Control: one prompt after the exit is one sighting, which opens
+        // nothing at the local shell.
+        assert_eq!(
+            states(&[b"logout\r\n", b"sw1#"]),
+            ["0:linux-unix", "0:linux-unix"]
+        );
+        // A start of the paid line that ends like a prompt is no first
+        // sighting for the prompt that follows the line, in this read or
+        // in the next: the end is the control's.
+        assert_eq!(
+            states(&[
+                b"logout\r\nConnection to ",
+                b"router#",
+                b" closed.\r\n",
+                b"sw1#"
+            ]),
+            ["0:linux-unix"; 4]
+        );
+        assert_eq!(
+            states(&[b"logout\r\nConnection to ", b"router#", b" closed.\r\nsw1#"]),
+            ["0:linux-unix"; 3]
+        );
+        assert_eq!(
+            states(&[b"logout\r\n", b"Connection to router# closed.\r\n", b"sw1#"]),
+            ["0:linux-unix"; 3]
+        );
+    }
+
+    #[test]
+    fn paid_close_evidence_resets_prompt_sightings_however_the_reads_are_cut() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh sw1");
+        let states = |reads: &[&[u8]]| later_read_states(&mut initial.clone(), &store, reads);
+        // Without a close line, the second prompt opens the connection.
+        assert_eq!(
+            states(&[b"logout\r\n", b"sw1#\r\n", b"sw1#\r\n"]),
+            ["0:linux-unix", "0:linux-unix", "1:cisco"]
+        );
+        // A prompt from before the paid line does not count with one from
+        // after it. With the line alone in its read this is the result of
+        // the code before the paid line was filtered.
+        assert_eq!(
+            states(&[
+                b"logout\r\n",
+                b"sw1#\r\n",
+                b"Connection to sw1 closed.\r\n",
+                b"sw1#\r\n"
+            ]),
+            ["0:linux-unix"; 4]
+        );
+        // The same bytes with the second prompt in the paying read end
+        // alike. The code before counted two sightings there (`1:cisco`).
+        assert_eq!(
+            states(&[
+                b"logout\r\n",
+                b"sw1#\r\n",
+                b"Connection to sw1 closed.\r\nsw1#\r\n"
+            ]),
+            ["0:linux-unix"; 3]
+        );
+    }
+
+    #[test]
+    fn paid_close_evidence_holds_across_a_split_line_end_and_after_invalid_utf8() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh sw1");
+        let states = |reads: &[&[u8]]| later_read_states(&mut initial.clone(), &store, reads);
+        // Controls: CR ends the paid line and the LF of the next read is an
+        // empty line; bytes that are no UTF-8 before the line do not move
+        // the cut. Ordinary later output still names the device.
+        assert_eq!(
+            states(&[
+                b"logout\r\n",
+                b"Connection to junos-sw1 closed.\r",
+                b"\n",
+                b"backup of junos-sw1 done\r\n"
+            ]),
+            ["0:linux-unix", "0:linux-unix", "0:linux-unix", "1:juniper"]
+        );
+        assert_eq!(
+            states(&[
+                b"logout\r\n",
+                b"\xff\xfe\r\nConnection to junos-sw1 closed.\r\n",
+                b"backup of junos-sw1 done\r\n"
+            ]),
+            ["0:linux-unix", "0:linux-unix", "1:juniper"]
         );
     }
 
