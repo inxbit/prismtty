@@ -2,6 +2,41 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- In 1.6.7, output that arrived in the same read as the end of a connection,
+  after it, could count as device evidence when it began a line shaped like
+  a close line (`C`, `Connection to `, `l`, or blanks). Joined with the rest
+  of the line from the next read, it could switch the colors, at the local
+  shell too. A line `Cisco IOS Software` cut after its `C` opened a Cisco
+  connection. So did a close line for another host whose name holds a
+  vendor's name, such as `Connection to Cisco IOS Software closed.`, after a
+  close line, after a `logout`, and after a typed exit. PrismTTY now uses
+  such a start of a line only to recognize a close line once the line is
+  complete, under the usual host rules. Device detection reads the output
+  of later reads in the order it arrives. A close line that arrives alone
+  in a later read and ends nothing, because a `logout` already ended its
+  connection, is such output, and a vendor's name in it can count:
+  `Connection to Cisco IOS Software closed.` after the `logout` of one
+  Junos connection opens a Cisco connection at the local shell, as in
+  1.6.6. As before, a profile switch clears an unfinished line that follows
+  it in the same pass, and when signals of two devices arrive together,
+  profile priority and the number of prompt sightings decide which colors
+  appear.
+- When the parent's prompt confirms a typed exit, device detection for the
+  connection you return to now starts with the next read. 1.6.6 and 1.6.7
+  kept the confirming read as evidence, so a vendor's name in the last
+  output of the ending connection (its close line, a banner) could open a
+  device connection at the local shell. The cost: a banner that the parent
+  prints in that same read is not used; it counts when it arrives again.
+  When the echo of a command typed at the parent confirms the return, output
+  after the echo counts at once, as before.
+- A `logout` that is only the end of a longer line begun in the read of an
+  exit (`Connection to ` followed by `logout`) ends nothing, as when the
+  whole line arrives in one read. 1.6.6 and 1.6.7 ended a connection there.
+
 ## 1.6.7 - 2026-12-03
 
 ### Fixed
