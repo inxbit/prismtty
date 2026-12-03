@@ -119,6 +119,10 @@ const TERMINATING_SIGNALS: [libc::c_int; 13] = [
     libc::SIGIO,
 ];
 const JOB_CONTROL_SIGNALS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
+#[cfg(target_os = "macos")]
+const CONTINUE_HANDLER_SIGNALS: [libc::c_int; 0] = [];
+#[cfg(not(target_os = "macos"))]
+const CONTINUE_HANDLER_SIGNALS: [libc::c_int; 1] = [libc::SIGCONT];
 
 /// Whether `signal` is a message for the wrapped command. SIGUSR1 and SIGUSR2
 /// sent to prismtty go to the command it started, alone, and the session goes
@@ -147,8 +151,9 @@ const END_LIMIT: Duration = Duration::from_secs(4);
 /// The handoff of an End, in one session:
 ///
 /// 1. No End: nothing recorded. `SessionSignalWatcher::stop` gives the
-///    signals back to their previous actions; from then on a signal takes
-///    that action, as in 1.4.1.
+///    signals back to their previous actions, except that on macOS a formerly
+///    default SIGTSTP, SIGTTIN or SIGTTOU gets the post-session stop action;
+///    from then on a signal takes the action installed by give-back.
 /// 2. Recorded, not taken: the first `record` wins. If recorded before
 ///    `stop`'s final check, the watcher or `stop` takes it; `stop` may
 ///    already be giving dispositions back.
@@ -160,9 +165,11 @@ const END_LIMIT: Duration = Duration::from_secs(4);
 ///
 /// An End recorded before `stop`'s final check is taken by the watcher or by
 /// `stop`. Give-back and any reinstallation each use one `sigaction` per
-/// signal, so another signal can take its previous action in between; but
-/// SIGUSR1 and SIGUSR2 are given back last, and never once an End is
-/// recorded (see `MessageGate`). A
+/// signal, so another signal can take the given-back action or the session
+/// handler in between. The given-back action is normally the previous action,
+/// with the macOS post-session stop exception above. SIGUSR1 and
+/// SIGUSR2 are given back last, and never once an End is recorded (see
+/// `MessageGate`). A
 /// handler that records only after the final check has no taker; that End
 /// does not change the session's otherwise determined result.
 struct PendingEnd {
@@ -211,8 +218,8 @@ impl PendingEnd {
 
 static PENDING_END: PendingEnd = PendingEnd::new();
 
-/// Test only: an ending signal whose handler runs at the watcher's stop
-/// byte, after its last check, as one can arrive while the session stops.
+/// Test only: an ending signal whose handler runs at the watcher's shutdown
+/// wake, after its last loop check, as one can arrive while the session stops.
 #[cfg(test)]
 static END_TO_RECORD_AT_STOP: AtomicI32 = AtomicI32::new(0);
 
@@ -1452,13 +1459,16 @@ fn wait_for_the_claimed_exit() -> ! {
     }
 }
 
-/// Bounds the end of a session from outside every thread that can block in
-/// it: at `deadline`, unless the main thread has claimed the exit, the
-/// process ends abruptly (see `end_at_deadline`). Returns false when its
-/// thread cannot be started; the end is then abrupt at once.
-fn start_end_watchdog(signal: libc::c_int, deadline: Instant, sigint_left_default: bool) -> bool {
+/// Starts one deadline thread. Its monotonic deadline keeps advancing during
+/// a process-wide SIGSTOP, but the thread cannot act until the process resumes;
+/// it fires then if the deadline already passed.
+fn start_deadline_watchdog(
+    name: &'static str,
+    deadline: Instant,
+    at_deadline: impl FnOnce() + Send + 'static,
+) -> bool {
     thread::Builder::new()
-        .name("end limit".to_owned())
+        .name(name.to_owned())
         .spawn(move || {
             loop {
                 let now = Instant::now();
@@ -1467,9 +1477,134 @@ fn start_end_watchdog(signal: libc::c_int, deadline: Instant, sigint_left_defaul
                 }
                 thread::sleep(deadline - now);
             }
-            end_at_deadline(signal, sigint_left_default);
+            at_deadline();
         })
         .is_ok()
+}
+
+/// Bounds the end of a session from outside every thread that can block in
+/// it: at `deadline`, unless the main thread has claimed the exit, the
+/// process ends abruptly (see `end_at_deadline`). Returns false when its
+/// thread cannot be started; the end is then abrupt at once.
+fn start_end_watchdog(signal: libc::c_int, deadline: Instant, sigint_left_default: bool) -> bool {
+    start_deadline_watchdog("end limit", deadline, move || {
+        end_at_deadline(signal, sigint_left_default);
+    })
+}
+
+/// The source watcher failure path has twice the ordinary signal deadline.
+/// It covers a spawn crossing, stream return, terminal restore, child cleanup,
+/// or watcher join that does not finish before that wall-clock deadline. The
+/// watchdog itself cannot run while the whole process is stopped.
+const WATCHER_FAILURE_LIMIT: Duration = Duration::from_secs(8);
+#[cfg(test)]
+static WATCHER_FAILURE_LIMIT_MS: AtomicU64 = AtomicU64::new(0);
+#[cfg(test)]
+static STALL_BEFORE_WATCHER_FAILURE_RESTORE: AtomicBool = AtomicBool::new(false);
+
+struct WatcherFailureRecord {
+    kind: io::ErrorKind,
+    source: String,
+    restore: Option<String>,
+}
+
+struct WatcherFailureState {
+    started: AtomicBool,
+    record: Mutex<Option<WatcherFailureRecord>>,
+    complete: AtomicBool,
+}
+
+impl WatcherFailureState {
+    fn new() -> Self {
+        Self {
+            started: AtomicBool::new(false),
+            record: Mutex::new(None),
+            complete: AtomicBool::new(false),
+        }
+    }
+
+    fn failed(&self) -> bool {
+        self.started.load(Ordering::SeqCst)
+    }
+
+    fn begin(self: &Arc<Self>, error: io::Error) {
+        let limit = WATCHER_FAILURE_LIMIT;
+        #[cfg(test)]
+        let limit = {
+            let milliseconds = WATCHER_FAILURE_LIMIT_MS.load(Ordering::SeqCst);
+            if milliseconds == 0 {
+                limit
+            } else {
+                Duration::from_millis(milliseconds)
+            }
+        };
+        self.begin_with_limit(error, limit);
+    }
+
+    fn begin_with_limit(self: &Arc<Self>, error: io::Error, limit: Duration) {
+        if self
+            .started
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+        *self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(WatcherFailureRecord {
+            kind: error.kind(),
+            source: error.to_string(),
+            restore: None,
+        });
+        let state = Arc::clone(self);
+        let deadline = Instant::now() + limit;
+        if !start_deadline_watchdog("signal watcher limit", deadline, move || {
+            if !state.complete.load(Ordering::SeqCst) {
+                // SAFETY: this is the last resort for a cleanup path that did
+                // not return; _exit deliberately skips all destructors.
+                unsafe { libc::_exit(1) }
+            }
+        }) {
+            // Do not enter a potentially unbounded restore without its limit.
+            // SAFETY: _exit never returns.
+            unsafe { libc::_exit(1) }
+        }
+    }
+
+    fn add_restore_error(&self, error: &io::Error) {
+        if let Some(record) = self
+            .record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_mut()
+        {
+            record.restore = Some(error.to_string());
+        }
+    }
+
+    fn error(&self) -> Option<io::Error> {
+        self.record
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|record| {
+                let message = record.restore.as_ref().map_or_else(
+                    || record.source.clone(),
+                    |restore| {
+                        format!(
+                            "{}; terminal restoration also failed: {restore}",
+                            record.source
+                        )
+                    },
+                );
+                io::Error::new(record.kind, message)
+            })
+    }
+
+    fn mark_complete(&self) {
+        self.complete.store(true, Ordering::SeqCst);
+    }
 }
 
 /// The limit's end, at the deadline. It ends the way the command's status
@@ -1814,7 +1949,10 @@ fn run_session(
 
     let mut signal_mask = SessionSignalMask::block()?;
     let mut terminal_session = TerminalSession::start(interactive, sigint_left_default)?;
-    let mut child = if interactive && pair.master.tty_name().is_none() {
+    // The watcher can fail after startup but before either spawn path. There
+    // is no child to clean yet; stop joins the watcher and returns its cause.
+    terminal_session.check_before_spawn()?;
+    let child_result = if interactive && pair.master.tty_name().is_none() {
         // The slave cannot be opened by name (seen with musl in a chroot
         // without /proc), so portable-pty spawns the command from its own
         // slave descriptor. Where it can list /dev/fd it closes every
@@ -1826,12 +1964,27 @@ fn run_session(
             .map_err(|source| CliError::Spawn {
                 code: spawn_failure_exit_code(&program, cwd.as_deref()),
                 source,
-            })?
+            })
     } else {
-        spawn_with_pty_slave(&builder, &*pair.master, interactive, &caller_fds)?
+        spawn_with_pty_slave(&builder, &*pair.master, interactive, &caller_fds)
+    };
+    let mut child = match child_result {
+        Ok(child) => child,
+        Err(error) => {
+            if terminal_session.watcher_failed() {
+                return Err(terminal_session.stop_after_watcher_failure().into());
+            }
+            return Err(error);
+        }
     };
     let child_exit = close_slave_after_child_exit(pair.slave, child.process_id());
     set_forward_child_pid(child.process_id().map(|pid| pid as i32).unwrap_or(0));
+    if terminal_session.watcher_failed() {
+        return Err(cleanup_child_after_watcher_failure(
+            &mut terminal_session,
+            &mut child,
+        ));
+    }
     cleanup_child_on_err(signal_mask.restore(), &mut child)?;
 
     let (profile_input_tx, profile_input_rx) = if dynamic_profile_enabled(&options, interactive) {
@@ -1939,6 +2092,16 @@ fn run_session(
     );
 
     resize_watcher.stop();
+    if terminal_session.watcher_failed() {
+        thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while matches!(reader.read(&mut sink), Ok(n) if n > 0) {}
+        });
+        return Err(cleanup_child_after_watcher_failure(
+            &mut terminal_session,
+            &mut child,
+        ));
+    }
     // Reap the child on every exit path. If the stream errored the child may
     // still be running, so terminate it first — escalating past SIGHUP, which
     // the child may ignore — to avoid blocking forever on the reap. Drain the
@@ -1959,7 +2122,10 @@ fn run_session(
         reap_child(&mut child)
     };
     let input_worker_failure = take_input_worker_failure(&input_worker_failure);
-    terminal_session.stop();
+    let watcher_failure = terminal_session.stop();
+    if let Some(error) = watcher_failure {
+        return Err(error.into());
+    }
     if let Some(error) = input_worker_failure {
         return Err(error.into());
     }
@@ -2998,7 +3164,10 @@ enum RawModeLifecycle {
     Inactive,
     Active(RawModeState),
     Suspended(RawModeState),
-    Terminating,
+    /// A failed restore retains the active snapshot so ordinary cleanup can
+    /// try once more. The state changes before the restore call, so no later
+    /// continue can put raw mode back after termination starts.
+    Terminating(Option<RawModeState>),
 }
 
 impl RawModeLifecycle {
@@ -3025,7 +3194,7 @@ impl RawModeLifecycle {
                 };
                 Ok(true)
             }
-            Self::Terminating => Ok(false),
+            Self::Terminating(_) => Ok(false),
             Self::Active(_) | Self::Suspended(_) => Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
                 "raw terminal mode is already active",
@@ -3040,15 +3209,15 @@ impl RawModeLifecycle {
         &mut self,
         restore: impl FnOnce(Option<&RawModeState>) -> io::Result<()>,
     ) -> io::Result<()> {
-        match self {
-            Self::Active(terminal) => {
-                restore(Some(terminal))?;
-                *self = Self::Terminating;
-            }
-            Self::Inactive | Self::Suspended(_) | Self::Terminating => {
-                restore(None)?;
-                *self = Self::Terminating;
-            }
+        let active = match *self {
+            Self::Active(terminal) => Some(terminal),
+            Self::Terminating(terminal) => terminal,
+            Self::Inactive | Self::Suspended(_) => None,
+        };
+        *self = Self::Terminating(active);
+        restore(active.as_ref())?;
+        if let Self::Terminating(saved) = self {
+            *saved = None;
         }
         Ok(())
     }
@@ -3080,7 +3249,7 @@ impl RawModeLifecycle {
                 Ok(())
             }
             Self::Suspended(_) => self.resume_with(apply),
-            Self::Inactive | Self::Terminating => Ok(()),
+            Self::Inactive | Self::Terminating(_) => Ok(()),
         }
     }
 
@@ -3325,11 +3494,310 @@ fn terminal_attrs(fd: RawFd) -> io::Result<libc::termios> {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SessionSignalItem {
+    PipeByte(u8),
+    // Only the macOS kqueue source and the tests produce this item.
+    #[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+    Continue,
+}
+
+#[derive(Debug)]
+enum SessionSignalBatch {
+    Items(Vec<SessionSignalItem>),
+    PipeEnd,
+    Failure(io::Error),
+}
+
+trait SessionSignalSource {
+    fn wait(&mut self) -> SessionSignalBatch;
+    fn read_fd(&self) -> RawFd;
+}
+
+#[cfg(test)]
+static SIGNAL_SOURCE_WAIT_FAILURE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SIGNAL_SOURCE_WAIT_PAUSE_ARMED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SIGNAL_SOURCE_WAIT_PAUSE_ENTERED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static SIGNAL_SOURCE_WAIT_PAUSE_RELEASED: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static DIRECT_CONTINUE_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+fn injected_signal_source_wait_failure() -> Option<SessionSignalBatch> {
+    SIGNAL_SOURCE_WAIT_FAILURE
+        .swap(false, Ordering::SeqCst)
+        .then(|| SessionSignalBatch::Failure(io::Error::other("injected source wait failure")))
+}
+
+#[cfg(test)]
+fn pause_signal_source_wait_for_test() {
+    if !SIGNAL_SOURCE_WAIT_PAUSE_ARMED.swap(false, Ordering::SeqCst) {
+        return;
+    }
+    SIGNAL_SOURCE_WAIT_PAUSE_ENTERED.store(true, Ordering::SeqCst);
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while !SIGNAL_SOURCE_WAIT_PAUSE_RELEASED.load(Ordering::SeqCst) && Instant::now() < deadline {
+        thread::yield_now();
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+struct PipeSessionSignalSource {
+    read_fd: RawFd,
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl PipeSessionSignalSource {
+    fn new(read_fd: RawFd) -> Self {
+        Self { read_fd }
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl SessionSignalSource for PipeSessionSignalSource {
+    fn wait(&mut self) -> SessionSignalBatch {
+        #[cfg(test)]
+        {
+            pause_signal_source_wait_for_test();
+            if let Some(failure) = injected_signal_source_wait_failure() {
+                return failure;
+            }
+        }
+        match read_signal_bytes_once(self.read_fd) {
+            Ok(SignalPipeRead::Bytes(bytes)) => SessionSignalBatch::Items(
+                bytes.into_iter().map(SessionSignalItem::PipeByte).collect(),
+            ),
+            Ok(SignalPipeRead::WouldBlock) => SessionSignalBatch::Items(Vec::new()),
+            Ok(SignalPipeRead::End) => SessionSignalBatch::PipeEnd,
+            Err(error) => SessionSignalBatch::Failure(error),
+        }
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+}
+
+#[cfg(any(not(target_os = "macos"), test))]
+impl Drop for PipeSessionSignalSource {
+    fn drop(&mut self) {
+        close_fd(self.read_fd);
+        self.read_fd = -1;
+    }
+}
+
+#[cfg(target_os = "macos")]
+struct KqueueSessionSignalSource {
+    read_fd: RawFd,
+    queue_fd: RawFd,
+}
+
+#[cfg(all(target_os = "macos", test))]
+static SIGNAL_SOURCE_SETUP_FAILURE: AtomicU8 = AtomicU8::new(0);
+#[cfg(all(target_os = "macos", test))]
+static SIGNAL_SOURCE_SETUP_FDS: [AtomicI32; 3] =
+    [AtomicI32::new(-1), AtomicI32::new(-1), AtomicI32::new(-1)];
+#[cfg(all(target_os = "macos", test))]
+static SIGNAL_HANDLER_SETUP_FAILURE: AtomicI32 = AtomicI32::new(0);
+
+#[cfg(target_os = "macos")]
+fn injected_signal_source_setup_failure(step: u8) -> io::Result<()> {
+    #[cfg(test)]
+    if SIGNAL_SOURCE_SETUP_FAILURE.load(Ordering::SeqCst) == step {
+        return Err(io::Error::other("injected signal source setup failure"));
+    }
+    let _ = step;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+impl KqueueSessionSignalSource {
+    fn new(read_fd: RawFd) -> io::Result<Self> {
+        injected_signal_source_setup_failure(1)?;
+        set_fd_nonblocking(read_fd)?;
+        injected_signal_source_setup_failure(2)?;
+        // SAFETY: kqueue takes no arguments and returns a new descriptor.
+        let queue_fd = unsafe { libc::kqueue() };
+        if queue_fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        #[cfg(test)]
+        SIGNAL_SOURCE_SETUP_FDS[2].store(queue_fd, Ordering::SeqCst);
+        let setup = (|| {
+            set_fd_cloexec(queue_fd)?;
+            injected_signal_source_setup_failure(3)?;
+            register_kqueue_filter(queue_fd, read_fd as usize, libc::EVFILT_READ)?;
+            injected_signal_source_setup_failure(4)?;
+            register_kqueue_filter(queue_fd, libc::SIGCONT as usize, libc::EVFILT_SIGNAL)?;
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            close_fd(queue_fd);
+            return Err(error);
+        }
+        Ok(Self { read_fd, queue_fd })
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl SessionSignalSource for KqueueSessionSignalSource {
+    fn wait(&mut self) -> SessionSignalBatch {
+        #[cfg(test)]
+        {
+            pause_signal_source_wait_for_test();
+            if let Some(failure) = injected_signal_source_wait_failure() {
+                return failure;
+            }
+        }
+        let mut events = [
+            // SAFETY: kevent is a plain C struct filled by kevent(2).
+            unsafe { mem::zeroed::<libc::kevent>() },
+            // SAFETY: kevent is a plain C struct filled by kevent(2).
+            unsafe { mem::zeroed::<libc::kevent>() },
+        ];
+        let count = loop {
+            // SAFETY: `events` has room for two results; no change list or
+            // timeout is supplied, so this is a blocking wait.
+            let count = unsafe {
+                libc::kevent(
+                    self.queue_fd,
+                    std::ptr::null(),
+                    0,
+                    events.as_mut_ptr(),
+                    events.len() as libc::c_int,
+                    std::ptr::null(),
+                )
+            };
+            if count >= 0 {
+                break count as usize;
+            }
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(libc::EINTR) {
+                return SessionSignalBatch::Failure(error);
+            }
+        };
+        macos_signal_batch(&events[..count], self.read_fd)
+    }
+
+    fn read_fd(&self) -> RawFd {
+        self.read_fd
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for KqueueSessionSignalSource {
+    fn drop(&mut self) {
+        close_fd(self.queue_fd);
+        close_fd(self.read_fd);
+        self.queue_fd = -1;
+        self.read_fd = -1;
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn register_kqueue_filter(queue_fd: RawFd, ident: usize, filter: i16) -> io::Result<()> {
+    // SAFETY: kevent is a plain C struct whose fields are initialized below.
+    let mut change = unsafe { mem::zeroed::<libc::kevent>() };
+    change.ident = ident;
+    change.filter = filter;
+    change.flags = libc::EV_ADD | libc::EV_ENABLE;
+    // SAFETY: `change` is one initialized registration; no output list or
+    // timeout is supplied.
+    if unsafe {
+        libc::kevent(
+            queue_fd,
+            &change,
+            1,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null(),
+        )
+    } == 0
+    {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn macos_signal_batch(events: &[libc::kevent], read_fd: RawFd) -> SessionSignalBatch {
+    let mut pipe_ready = false;
+    let mut continue_ready = false;
+    for event in events {
+        let flags = event.flags;
+        let filter = event.filter;
+        let ident = event.ident;
+        let data = event.data;
+        if flags & libc::EV_ERROR != 0 {
+            let error = if data > 0 {
+                io::Error::from_raw_os_error(data as libc::c_int)
+            } else {
+                io::Error::other("kqueue reported EV_ERROR without an error number")
+            };
+            return SessionSignalBatch::Failure(error);
+        }
+        if filter == libc::EVFILT_READ && ident == read_fd as usize {
+            pipe_ready = true;
+        } else if filter == libc::EVFILT_SIGNAL && ident == libc::SIGCONT as usize {
+            if data <= 0 {
+                return SessionSignalBatch::Failure(io::Error::other(
+                    "kqueue reported SIGCONT without a positive count",
+                ));
+            }
+            continue_ready = true;
+        } else {
+            return SessionSignalBatch::Failure(io::Error::other(format!(
+                "kqueue reported an unexpected signal-watcher event: filter={filter} ident={ident}"
+            )));
+        }
+    }
+
+    let mut items = Vec::new();
+    if pipe_ready {
+        // EV_EOF is advisory: queued bytes can accompany it. Only the read
+        // result decides whether this turn contains bytes or pipe end.
+        match read_signal_bytes_once(read_fd) {
+            Ok(SignalPipeRead::Bytes(bytes)) => {
+                items.extend(bytes.into_iter().map(SessionSignalItem::PipeByte))
+            }
+            Ok(SignalPipeRead::WouldBlock) => {}
+            Ok(SignalPipeRead::End) => return SessionSignalBatch::PipeEnd,
+            Err(error) => return SessionSignalBatch::Failure(error),
+        }
+    }
+    if continue_ready {
+        items.push(SessionSignalItem::Continue);
+    }
+    SessionSignalBatch::Items(items)
+}
+
+#[cfg(target_os = "macos")]
+type PlatformSessionSignalSource = KqueueSessionSignalSource;
+#[cfg(not(target_os = "macos"))]
+type PlatformSessionSignalSource = PipeSessionSignalSource;
+
+#[cfg(target_os = "macos")]
+fn platform_session_signal_source(read_fd: RawFd) -> io::Result<PlatformSessionSignalSource> {
+    KqueueSessionSignalSource::new(read_fd)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn platform_session_signal_source(read_fd: RawFd) -> io::Result<PlatformSessionSignalSource> {
+    Ok(PipeSessionSignalSource::new(read_fd))
+}
+
 struct SessionSignalWatcher {
     write_fd: RawFd,
     thread: Option<thread::JoinHandle<()>>,
     previous_signal_handlers: Vec<(libc::c_int, libc::sigaction)>,
     raw_mode_state: SharedRawModeState,
+    shutdown: Arc<AtomicBool>,
+    failure: Arc<WatcherFailureState>,
+    defer_failure_completion: bool,
     sigint_left_default: bool,
 }
 
@@ -3342,24 +3810,38 @@ impl SessionSignalWatcher {
             caught.store(false, Ordering::SeqCst);
         }
         let (read_fd, write_fd) = pipe_fds()?;
+        #[cfg(all(target_os = "macos", test))]
+        {
+            SIGNAL_SOURCE_SETUP_FDS[0].store(read_fd, Ordering::SeqCst);
+            SIGNAL_SOURCE_SETUP_FDS[1].store(write_fd, Ordering::SeqCst);
+            SIGNAL_SOURCE_SETUP_FDS[2].store(-1, Ordering::SeqCst);
+        }
         if let Err(error) = set_fd_nonblocking(write_fd) {
             close_fd(read_fd);
             close_fd(write_fd);
             return Err(error);
         }
+        let source = match platform_session_signal_source(read_fd) {
+            Ok(source) => source,
+            Err(error) => {
+                close_fd(read_fd);
+                close_fd(write_fd);
+                return Err(error);
+            }
+        };
         RAW_MODE_SIGNAL_PIPE.arm(write_fd);
         let mut previous_signal_handlers = Vec::new();
         for signal in TERMINATING_SIGNALS
             .into_iter()
             .chain(JOB_CONTROL_SIGNALS)
-            .chain([libc::SIGCONT])
+            .chain(CONTINUE_HANDLER_SIGNALS)
         {
             if signal_is_ignored(signal) {
                 // Keep a disposition the caller chose (`nohup`, or `cmd &` in a
                 // non-interactive shell) instead of acting on the signal.
                 continue;
             }
-            match install_session_handler(signal) {
+            match install_session_handler_for_setup(signal) {
                 Ok(previous) => {
                     if is_message_signal(signal) {
                         MESSAGES_CAUGHT[usize::from(signal == libc::SIGUSR2)]
@@ -3368,8 +3850,8 @@ impl SessionSignalWatcher {
                     previous_signal_handlers.push((signal, previous));
                 }
                 Err(error) => {
-                    give_back_signal_handlers(&previous_signal_handlers);
-                    close_fd(read_fd);
+                    restore_signal_handlers_exactly(&previous_signal_handlers);
+                    drop(source);
                     if RAW_MODE_SIGNAL_PIPE.disarm() {
                         close_fd(write_fd);
                     }
@@ -3378,19 +3860,43 @@ impl SessionSignalWatcher {
             }
         }
         let thread_state = Arc::clone(&raw_mode_state);
-        let thread = spawn_supervised("signal handler", move || {
-            handle_session_signals(read_fd, thread_state, sigint_left_default)
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let thread_shutdown = Arc::clone(&shutdown);
+        let failure = Arc::new(WatcherFailureState::new());
+        let thread_failure = Arc::clone(&failure);
+        let thread = thread::spawn(move || {
+            run_session_signal_watcher(
+                source,
+                &thread_shutdown,
+                &thread_state,
+                sigint_left_default,
+                &thread_failure,
+            );
         });
         Ok(Self {
             write_fd,
             thread: Some(thread),
             previous_signal_handlers,
             raw_mode_state,
+            shutdown,
+            failure,
+            defer_failure_completion: false,
             sigint_left_default,
         })
     }
 
-    fn stop(&mut self) {
+    fn failed(&self) -> bool {
+        self.failure.failed()
+    }
+
+    fn failure_error(&self) -> Option<io::Error> {
+        self.failure.error()
+    }
+
+    fn stop_inner(&mut self) -> Option<io::Error> {
+        // This is the shutdown ordering point. A stop already selected by the
+        // watcher may still cross into terminal restoration or SIGSTOP.
+        self.shutdown.store(true, Ordering::SeqCst);
         if let Err(error) = terminate_raw_mode_from_signal_state(&self.raw_mode_state) {
             warn(format_args!(
                 "prismtty: could not restore terminal during cleanup: {error}"
@@ -3416,17 +3922,42 @@ impl SessionSignalWatcher {
         // Wait out any handler that is mid-write before the descriptor is
         // closed (or leak it if one stalls).
         let closable = RAW_MODE_SIGNAL_PIPE.disarm();
+        let mut joined = false;
         if self.write_fd >= 0 {
-            write_signal_byte(self.write_fd, RAW_SIGNAL_STOP_BYTE);
+            if let Err(error) = write_shutdown_wake(self.write_fd) {
+                if error.raw_os_error() == Some(libc::EPIPE) {
+                    // Shutdown or an End can let the source finish and close
+                    // its reader before this wake is written. A normal join
+                    // confirms that the closed reader completed the wake.
+                    // The join is bounded because the source drop that ends
+                    // `handle_session_signals` alone closes the reader. On a
+                    // normal return nothing follows it; after a source error
+                    // or panic, `failure.begin` arms the last resort first.
+                    if let Some(thread) = self.thread.take() {
+                        if thread.join().is_err() {
+                            self.failure.begin(io::Error::other(WATCHER_PANIC_MESSAGE));
+                        }
+                        joined = true;
+                    } else {
+                        self.failure.begin(error);
+                    }
+                } else {
+                    self.failure.begin(error);
+                }
+            }
+            #[cfg(test)]
+            record_end_at_stop_for_test();
             if closable {
                 close_fd(self.write_fd);
             }
             self.write_fd = -1;
         }
-        let Some(thread) = self.thread.take() else {
-            return;
-        };
-        let _ = thread.join();
+        if !joined {
+            let Some(thread) = self.thread.take() else {
+                return self.failure.error();
+            };
+            let _ = thread.join();
+        }
         // An End that a handler recorded and the watcher did not take (it
         // came after the watcher's last check) is taken here, on the stopping
         // thread: the session is ending, its command has been reaped or given
@@ -3439,12 +3970,27 @@ impl SessionSignalWatcher {
                 end_session_after_signal(signal, &self.raw_mode_state, self.sigint_left_default);
             }
         }
+        self.failure.error()
+    }
+
+    fn stop(&mut self) -> Option<io::Error> {
+        let error = self.stop_inner();
+        self.failure.mark_complete();
+        error
+    }
+
+    fn stop_before_raw_guard(&mut self) -> Option<io::Error> {
+        self.defer_failure_completion = true;
+        self.stop_inner()
     }
 }
 
 impl Drop for SessionSignalWatcher {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop_inner();
+        if !self.defer_failure_completion {
+            self.failure.mark_complete();
+        }
     }
 }
 
@@ -3474,10 +4020,18 @@ struct TerminalSession {
 impl TerminalSession {
     fn start(interactive: bool, sigint_left_default: bool) -> Result<Self, CliError> {
         let raw_mode_state = Arc::new(Mutex::new(RawModeLifecycle::Inactive));
-        let signal_watcher =
+        let mut signal_watcher =
             SessionSignalWatcher::start(Arc::clone(&raw_mode_state), sigint_left_default)?;
         let raw_mode = if interactive {
-            Some(RawModeGuard::enable(raw_mode_state)?)
+            match RawModeGuard::enable(raw_mode_state) {
+                Ok(raw_mode) => Some(raw_mode),
+                Err(error) => {
+                    if let Some(watcher_error) = signal_watcher.stop() {
+                        return Err(watcher_error.into());
+                    }
+                    return Err(error);
+                }
+            }
         } else {
             None
         };
@@ -3487,32 +4041,84 @@ impl TerminalSession {
         })
     }
 
-    fn stop(&mut self) {
+    fn watcher_failed(&self) -> bool {
+        self.signal_watcher
+            .as_ref()
+            .is_some_and(SessionSignalWatcher::failed)
+    }
+
+    fn watcher_error(&self) -> Option<io::Error> {
+        self.signal_watcher
+            .as_ref()
+            .and_then(SessionSignalWatcher::failure_error)
+    }
+
+    fn check_before_spawn(&mut self) -> Result<(), CliError> {
+        if self.watcher_failed() {
+            return Err(self.stop_after_watcher_failure().into());
+        }
+        Ok(())
+    }
+
+    fn stop(&mut self) -> Option<io::Error> {
+        let mut error = None;
+        let mut failure = None;
         if let Some(mut signal_watcher) = self.signal_watcher.take() {
-            signal_watcher.stop();
+            failure = Some(Arc::clone(&signal_watcher.failure));
+            error = signal_watcher.stop_before_raw_guard();
         }
         drop(self.raw_mode.take());
+        if let Some(failure) = failure {
+            // Failure paths with a registered child perform their bounded
+            // cleanup before this call. The watcher is joined and the raw
+            // guard has made its final cooked-mode retry now.
+            failure.mark_complete();
+        }
+        error
+    }
+
+    fn stop_after_watcher_failure(&mut self) -> io::Error {
+        let observed = self.watcher_error();
+        self.stop().or(observed).unwrap_or_else(|| {
+            io::Error::other("signal watcher failed without recording its error")
+        })
     }
 }
 
 impl Drop for TerminalSession {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
+fn cleanup_child_after_watcher_failure(
+    terminal_session: &mut TerminalSession,
+    child: &mut Box<dyn portable_pty::Child + Send + Sync>,
+) -> CliError {
+    let observed = terminal_session
+        .watcher_error()
+        .unwrap_or_else(|| io::Error::other("signal watcher failed without recording its error"));
+    let cleanup_error = cleanup_child_on_err::<(), _>(Err(observed), child)
+        .expect_err("an injected watcher error cannot become success");
+    terminal_session.stop().unwrap_or(cleanup_error).into()
+}
+
+const WATCHER_PANIC_MESSAGE: &str = "signal watcher stopped unexpectedly (panic)";
+
 fn handle_session_signals(
-    read_fd: RawFd,
-    raw_mode_state: SharedRawModeState,
+    mut source: impl SessionSignalSource,
+    shutdown: &AtomicBool,
+    raw_mode_state: &SharedRawModeState,
     sigint_left_default: bool,
-) {
-    handle_session_signals_with(
-        read_fd,
+) -> io::Result<()> {
+    handle_session_signal_source(
+        &mut source,
         &PENDING_END,
-        &raw_mode_state,
+        shutdown,
+        || process_direct_continue(raw_mode_state),
         || {
             with_terminal_restored_for_job_control(
-                || suspend_raw_mode_from_signal_state(&raw_mode_state),
+                || suspend_raw_mode_from_signal_state(raw_mode_state),
                 || {
                     forward_signal_to_child(libc::SIGSTOP as u8);
                     // SAFETY: raise has no memory-safety preconditions; SIGSTOP cannot be
@@ -3526,21 +4132,49 @@ fn handle_session_signals(
                     }
                     forward_signal_to_child(libc::SIGCONT as u8);
                 },
-                || reapply_raw_mode_from_signal_state(&raw_mode_state),
+                || reapply_raw_mode_from_signal_state(raw_mode_state),
             )
         },
         forward_message_to_command,
-        |signal| end_session_after_signal(signal, &raw_mode_state, sigint_left_default),
-    );
+        |signal| end_session_after_signal(signal, raw_mode_state, sigint_left_default),
+    )
 }
 
-/// Acts on the signal numbers the handlers queue in the self-pipe until the
-/// stop byte arrives. An ending signal recorded in `pending_end` outranks
-/// every queued byte: `end_session` takes it, and the watcher stops once that
-/// returns (the main thread then finishes the session). A message queued
-/// behind it is not delivered. `forward_message` passes on SIGUSR1 and
-/// SIGUSR2, and `stop_for_job_control` performs one supervised stop and
-/// returns once the wrapper has been continued.
+fn run_session_signal_watcher(
+    source: impl SessionSignalSource,
+    shutdown: &AtomicBool,
+    raw_mode_state: &SharedRawModeState,
+    sigint_left_default: bool,
+    failure: &Arc<WatcherFailureState>,
+) {
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        handle_session_signals(source, shutdown, raw_mode_state, sigint_left_default)
+    }));
+    let error = match result {
+        Ok(Ok(())) => return,
+        Ok(Err(error)) => error,
+        Err(_) => io::Error::other(WATCHER_PANIC_MESSAGE),
+    };
+    failure.begin(error);
+    #[cfg(test)]
+    if STALL_BEFORE_WATCHER_FAILURE_RESTORE.swap(false, Ordering::SeqCst) {
+        thread::sleep(Duration::from_secs(5));
+    }
+    if let Err(error) = terminate_raw_mode_from_signal_state(raw_mode_state) {
+        failure.add_restore_error(&error);
+    }
+    wake_main_loop_after_input_failure();
+}
+
+/// Acts on source items until an End or the independent shutdown flag wins.
+/// The stop byte remains a wake hint and a test fixture, not the shutdown
+/// protocol. An ending signal recorded in `pending_end` outranks every queued
+/// item: `end_session` takes it, and the watcher stops once that returns (the
+/// main thread then finishes the session). A message queued behind it is not
+/// delivered. `forward_message` passes on SIGUSR1 and SIGUSR2, and
+/// `stop_for_job_control` performs one supervised stop and returns once the
+/// wrapper has been continued.
+#[cfg(test)]
 fn handle_session_signals_with(
     read_fd: RawFd,
     pending_end: &PendingEnd,
@@ -3549,6 +4183,28 @@ fn handle_session_signals_with(
     mut forward_message: impl FnMut(libc::c_int),
     mut end_session: impl FnMut(libc::c_int),
 ) {
+    let mut source = PipeSessionSignalSource::new(read_fd);
+    let shutdown = AtomicBool::new(false);
+    let _ = handle_session_signal_source(
+        &mut source,
+        pending_end,
+        &shutdown,
+        || process_direct_continue(raw_mode_state),
+        &mut stop_for_job_control,
+        &mut forward_message,
+        &mut end_session,
+    );
+}
+
+fn handle_session_signal_source(
+    source: &mut impl SessionSignalSource,
+    pending_end: &PendingEnd,
+    shutdown: &AtomicBool,
+    mut direct_continue: impl FnMut(),
+    mut stop_for_job_control: impl FnMut() -> io::Result<()>,
+    mut forward_message: impl FnMut(libc::c_int),
+    mut end_session: impl FnMut(libc::c_int),
+) -> io::Result<()> {
     let mut pending = VecDeque::new();
     let mut resumed_at = None;
     loop {
@@ -3560,14 +4216,50 @@ fn handle_session_signals_with(
             }
             break;
         }
-        let Some(signal) = pending.pop_front() else {
-            match read_signal_bytes(read_fd) {
-                Some(bytes) => {
-                    pending.extend(bytes);
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let Some(item) = pending.pop_front() else {
+            let batch = source.wait();
+            // A signal or shutdown can arrive while the source blocks. End
+            // outranks shutdown, and both outrank anything just returned.
+            if pending_end.get().is_some() {
+                if let Some(signal) = pending_end.take() {
+                    end_session(signal);
+                }
+                break;
+            }
+            if shutdown.load(Ordering::SeqCst) {
+                break;
+            }
+            match batch {
+                SessionSignalBatch::Items(items) => {
+                    pending.extend(items);
                     continue;
                 }
-                None => break,
+                SessionSignalBatch::PipeEnd => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "signal pipe ended during an active session",
+                    ));
+                }
+                SessionSignalBatch::Failure(error) => return Err(error),
             }
+        };
+        // This load is the ordering point for the item. Shutdown recorded
+        // after it does not cancel work already selected here.
+        if pending_end.get().is_some() {
+            if let Some(signal) = pending_end.take() {
+                end_session(signal);
+            }
+            break;
+        }
+        if shutdown.load(Ordering::SeqCst) {
+            break;
+        }
+        let SessionSignalItem::PipeByte(signal) = item else {
+            direct_continue();
+            continue;
         };
         if signal == RAW_SIGNAL_STOP_BYTE {
             #[cfg(test)]
@@ -3586,12 +4278,7 @@ fn handle_session_signals_with(
             continue;
         }
         if signal == libc::SIGCONT {
-            if let Err(error) = reassert_raw_mode_from_signal_state(raw_mode_state) {
-                warn(format_args!(
-                    "prismtty: could not reapply raw terminal mode: {error}"
-                ));
-            }
-            RESIZE_SIGNAL_PIPE.notify(RESIZE_WAKE_BYTE);
+            direct_continue();
             continue;
         }
         if JOB_CONTROL_SIGNALS.contains(&signal) {
@@ -3613,12 +4300,33 @@ fn handle_session_signals_with(
             // them would stop the wrapper again right after `fg`: a
             // background read of the terminal raises SIGTTIN each time it
             // restarts, queueing a burst of them.
-            pending.extend(ready_signal_bytes(read_fd));
-            pending.retain(|byte| !JOB_CONTROL_SIGNALS.contains(&libc::c_int::from(*byte)));
+            pending.extend(
+                ready_signal_bytes(source.read_fd())
+                    .into_iter()
+                    .map(SessionSignalItem::PipeByte),
+            );
+            pending.retain(|item| {
+                !matches!(
+                    item,
+                    SessionSignalItem::PipeByte(byte)
+                        if JOB_CONTROL_SIGNALS.contains(&libc::c_int::from(*byte))
+                )
+            });
             resumed_at = Some(Instant::now());
         }
     }
-    close_fd(read_fd);
+    Ok(())
+}
+
+fn process_direct_continue(raw_mode_state: &Mutex<RawModeLifecycle>) {
+    #[cfg(test)]
+    DIRECT_CONTINUE_COUNT.fetch_add(1, Ordering::SeqCst);
+    if let Err(error) = reassert_raw_mode_from_signal_state(raw_mode_state) {
+        warn(format_args!(
+            "prismtty: could not reapply raw terminal mode: {error}"
+        ));
+    }
+    RESIZE_SIGNAL_PIPE.notify(RESIZE_WAKE_BYTE);
 }
 
 /// How long after a job-control resume a SIGTTIN or SIGTTOU that reaches the
@@ -3854,7 +4562,13 @@ fn set_fd_nonblocking(fd: RawFd) -> io::Result<()> {
     }
 }
 
-fn read_signal_bytes(read_fd: RawFd) -> Option<Vec<u8>> {
+enum SignalPipeRead {
+    Bytes(Vec<u8>),
+    WouldBlock,
+    End,
+}
+
+fn read_signal_bytes_once(read_fd: RawFd) -> io::Result<SignalPipeRead> {
     let mut buffer = [0_u8; 64];
     loop {
         // SAFETY: `buffer` is valid for writes of `buffer.len()` bytes for the call and `read_fd`
@@ -3867,16 +4581,29 @@ fn read_signal_bytes(read_fd: RawFd) -> Option<Vec<u8>> {
             )
         };
         if read > 0 {
-            return Some(buffer[..read as usize].to_vec());
+            return Ok(SignalPipeRead::Bytes(buffer[..read as usize].to_vec()));
         }
         if read == 0 {
-            return None;
+            return Ok(SignalPipeRead::End);
         }
         let error = io::Error::last_os_error();
-        if error.raw_os_error() != Some(libc::EINTR) {
-            return None;
+        match error.raw_os_error() {
+            Some(libc::EINTR) => {}
+            Some(libc::EAGAIN) => return Ok(SignalPipeRead::WouldBlock),
+            _ => return Err(error),
         }
     }
+}
+
+fn read_signal_bytes_result(read_fd: RawFd) -> io::Result<Option<Vec<u8>>> {
+    match read_signal_bytes_once(read_fd)? {
+        SignalPipeRead::Bytes(bytes) => Ok(Some(bytes)),
+        SignalPipeRead::End | SignalPipeRead::WouldBlock => Ok(None),
+    }
+}
+
+fn read_signal_bytes(read_fd: RawFd) -> Option<Vec<u8>> {
+    read_signal_bytes_result(read_fd).ok().flatten()
 }
 
 /// Reads whatever is already queued in the signal pipe without waiting. The
@@ -3908,6 +4635,33 @@ fn write_signal_byte(write_fd: RawFd, byte: u8) {
     // `write_fd` is our nonblocking pipe end.
     unsafe {
         libc::write(write_fd, bytes.as_ptr().cast::<libc::c_void>(), bytes.len());
+    }
+}
+
+/// Wakes the watcher after shutdown is recorded. This is ordinary thread
+/// code, so an interrupted write is retried. The signal handler deliberately
+/// keeps its one-shot write instead.
+fn write_shutdown_wake(write_fd: RawFd) -> io::Result<()> {
+    let byte = [RAW_SIGNAL_STOP_BYTE];
+    loop {
+        // SAFETY: `byte` is valid for one-byte reads and `write_fd` is the
+        // session's nonblocking pipe writer.
+        let written = unsafe { libc::write(write_fd, byte.as_ptr().cast(), byte.len()) };
+        if written == 1 {
+            return Ok(());
+        }
+        if written == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WriteZero,
+                "signal watcher shutdown write returned zero",
+            ));
+        }
+        let error = io::Error::last_os_error();
+        match error.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::EAGAIN) => return Ok(()),
+            _ => return Err(error),
+        }
     }
 }
 
@@ -4021,6 +4775,14 @@ fn install_session_handler(signal: libc::c_int) -> io::Result<libc::sigaction> {
     )
 }
 
+fn install_session_handler_for_setup(signal: libc::c_int) -> io::Result<libc::sigaction> {
+    #[cfg(all(target_os = "macos", test))]
+    if SIGNAL_HANDLER_SETUP_FAILURE.load(Ordering::SeqCst) == signal {
+        return Err(io::Error::other("injected signal handler setup failure"));
+    }
+    install_session_handler(signal)
+}
+
 /// `handler` is the address of an `extern "C"` function that lives for the
 /// whole process and takes the arguments `flags` asks for (SA_SIGINFO or
 /// not).
@@ -4048,9 +4810,19 @@ fn install_signal_handler(
     }
 }
 
+/// Restores setup changes exactly. Setup runs before raw mode or a child, so
+/// the session-end tail substitution must not leave a handler behind here.
+fn restore_signal_handlers_exactly(handlers: &[(libc::c_int, libc::sigaction)]) {
+    for (signal, previous) in handlers {
+        restore_signal_handler(*signal, previous);
+    }
+}
+
 /// Gives the signals in `handlers` back to their earlier actions, SIGUSR1
 /// and SIGUSR2 last and only if no End passed `MESSAGE_GATE` first. Returns
-/// whether all of them were given back.
+/// whether all of them were given back. On macOS, a stop signal whose earlier
+/// action was SIG_DFL gets a small stop tail instead of a handler-to-default
+/// swap while another thread may already be entering the handler.
 fn give_back_signal_handlers(handlers: &[(libc::c_int, libc::sigaction)]) -> bool {
     #[cfg(test)]
     give_back_step_for_test(GiveBackStep::Begin);
@@ -4059,7 +4831,19 @@ fn give_back_signal_handlers(handlers: &[(libc::c_int, libc::sigaction)]) -> boo
         .partition(|(signal, _)| is_message_signal(*signal));
     let give_back = |handlers: Vec<&(libc::c_int, libc::sigaction)>| {
         for (signal, previous) in handlers {
-            restore_signal_handler(*signal, previous);
+            if cfg!(target_os = "macos")
+                && previous.sa_sigaction == libc::SIG_DFL
+                && JOB_CONTROL_SIGNALS.contains(signal)
+            {
+                let handler: extern "C" fn(libc::c_int) = stop_after_the_session;
+                let _ = install_signal_handler(
+                    *signal,
+                    handler as libc::sighandler_t,
+                    libc::SA_RESTART,
+                );
+            } else {
+                restore_signal_handler(*signal, previous);
+            }
             #[cfg(test)]
             give_back_step_for_test(GiveBackStep::GivenBack(*signal));
         }
@@ -4084,6 +4868,23 @@ fn give_back_signal_handlers(handlers: &[(libc::c_int, libc::sigaction)]) -> boo
     #[cfg(test)]
     give_back_step_for_test(GiveBackStep::Done);
     given_back
+}
+
+/// The macOS tail left on a formerly-default SIGTSTP, SIGTTIN, or SIGTTOU.
+/// It intentionally reports SIGSTOP, and unlike the kernel defaults it can
+/// stop an orphaned group and can stop repeatedly. It also remains caught for
+/// an in-process caller and across a later fork until exec.
+///
+/// Async-signal-safe: it reads and restores thread-local errno and calls only
+/// raise(SIGSTOP), which POSIX specifies as async-signal-safe. It allocates,
+/// locks, and formats nothing.
+extern "C" fn stop_after_the_session(_signal: libc::c_int) {
+    let errno = nix::errno::Errno::last_raw();
+    // SAFETY: raise is async-signal-safe and SIGSTOP cannot be caught.
+    unsafe {
+        libc::raise(libc::SIGSTOP);
+    }
+    nix::errno::Errno::set_raw(errno);
 }
 
 /// Test only: the points of a give-back where a probe can act.
@@ -4123,6 +4924,7 @@ fn restore_signal_handler(signal: libc::c_int, previous: &libc::sigaction) {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::VecDeque;
     use std::io::Cursor;
     use std::os::fd::RawFd;
     use std::sync::{
@@ -4134,6 +4936,45 @@ mod tests {
 
     use nix::libc;
     use nix::sys::termios::{InputFlags, LocalFlags, OutputFlags};
+
+    struct InjectedSignalSource {
+        batches: VecDeque<super::SessionSignalBatch>,
+        read_fd: RawFd,
+    }
+
+    impl InjectedSignalSource {
+        fn new(batches: impl IntoIterator<Item = super::SessionSignalBatch>) -> Self {
+            Self {
+                batches: batches.into_iter().collect(),
+                read_fd: -1,
+            }
+        }
+    }
+
+    impl super::SessionSignalSource for InjectedSignalSource {
+        fn wait(&mut self) -> super::SessionSignalBatch {
+            self.batches.pop_front().unwrap_or_else(|| {
+                super::SessionSignalBatch::Items(vec![super::SessionSignalItem::PipeByte(
+                    super::RAW_SIGNAL_STOP_BYTE,
+                )])
+            })
+        }
+
+        fn read_fd(&self) -> RawFd {
+            self.read_fd
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn kevent_for_test(filter: i16, ident: usize, flags: u16, data: isize) -> libc::kevent {
+        // SAFETY: kevent is a plain C struct initialized field by field.
+        let mut event = unsafe { std::mem::zeroed::<libc::kevent>() };
+        event.filter = filter;
+        event.ident = ident;
+        event.flags = flags;
+        event.data = data;
+        event
+    }
 
     #[test]
     fn stdin_reader_waits_through_would_block_instead_of_failing() {
@@ -4322,6 +5163,449 @@ mod tests {
             "probe {probe} for {state}: {output:?}"
         );
         printed
+    }
+
+    /// Some developer machines run security tooling that continues a freshly
+    /// executed process when it stops (see `POST_EXEC_SETTLE` in
+    /// tests/pty_signals.rs; measured here up to about half a second after
+    /// the start). A probe that stops itself waits this long first, so that
+    /// only its parent continues it.
+    #[cfg(target_os = "macos")]
+    const PROBE_STOP_SETTLE: Duration = Duration::from_millis(2000);
+
+    /// macOS can report a stop that a process raised itself a moment before
+    /// the process is suspended, and a continue sent in that moment can be
+    /// lost: the process then stays suspended until another continue. The
+    /// parent sends its one continue only after this wait.
+    #[cfg(target_os = "macos")]
+    const OBSERVED_STOP_SETTLE: Duration = Duration::from_millis(50);
+
+    #[cfg(target_os = "macos")]
+    static CAUGHT_SIGCONT_COUNT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    #[cfg(target_os = "macos")]
+    extern "C" fn count_caught_sigcont(_signal: libc::c_int) {
+        CAUGHT_SIGCONT_COUNT.fetch_add(1, Ordering::SeqCst);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sigcont_exec_action_probe() {
+        if probe_state("sigcont_exec_action_probe").is_none() {
+            return;
+        }
+        println!(
+            "exec ignored={}",
+            signal_action_for_test(libc::SIGCONT) == libc::SIG_IGN
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sigcont_disposition_probe() {
+        let Some(state) = probe_state("sigcont_disposition_probe") else {
+            return;
+        };
+        std::thread::sleep(PROBE_STOP_SETTLE);
+        CAUGHT_SIGCONT_COUNT.store(0, Ordering::SeqCst);
+        super::DIRECT_CONTINUE_COUNT.store(0, Ordering::SeqCst);
+        let action = match state.as_str() {
+            "default" => libc::SIG_DFL,
+            "ignored" => libc::SIG_IGN,
+            "caught" => count_caught_sigcont as *const () as libc::sighandler_t,
+            _ => panic!("unknown disposition"),
+        };
+        // SAFETY: the caught action is an extern C handler that only updates
+        // an atomic; the local mask is initialized before use.
+        unsafe {
+            libc::signal(libc::SIGCONT, action);
+            let mut unblocked = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut unblocked);
+            libc::sigaddset(&mut unblocked, libc::SIGCONT);
+            libc::sigaddset(&mut unblocked, libc::SIGTSTP);
+            libc::pthread_sigmask(libc::SIG_UNBLOCK, &unblocked, std::ptr::null_mut());
+        }
+        let before = signal_action_for_test(libc::SIGCONT);
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let mut watcher = super::SessionSignalWatcher::start(raw_mode, true).expect("watcher");
+        let during = signal_action_for_test(libc::SIGCONT);
+        let saved_continue = watcher
+            .previous_signal_handlers
+            .iter()
+            .any(|(signal, _)| *signal == libc::SIGCONT);
+
+        // SAFETY: the target is this probe process. The running continue is
+        // followed by a supervised stop; the parent sends one continue only
+        // after it observes this process stopped.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGCONT);
+        }
+        assert!(
+            holds_within(Duration::from_secs(2), || {
+                super::DIRECT_CONTINUE_COUNT.load(Ordering::SeqCst) >= 1
+            }),
+            "watcher did not observe the running continue"
+        );
+        // kqueue reports a continue without waiting for a caught handler,
+        // and the system can give the signal to another thread, so the
+        // watcher can count first. A caught probe waits for its handler
+        // before each sample; the parent checks the counts.
+        let caught = state == "caught";
+        if caught {
+            holds_within(Duration::from_secs(2), || {
+                CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst) >= 1
+            });
+        }
+        let running_count = CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst);
+        // SAFETY: target is this probe process and the watcher catches SIGTSTP.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGTSTP);
+        }
+        assert!(
+            holds_within(Duration::from_secs(2), || {
+                super::DIRECT_CONTINUE_COUNT.load(Ordering::SeqCst) >= 2
+            }),
+            "watcher did not observe the post-stop continue"
+        );
+        if caught {
+            holds_within(Duration::from_secs(2), || {
+                CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst) >= 2
+            });
+        }
+        let resumed_count = CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst);
+        let _ = watcher.stop();
+        let after = signal_action_for_test(libc::SIGCONT);
+
+        let exec_ignored = if state == "ignored" {
+            let printed = run_probe("sigcont_exec_action_probe", "inherited");
+            printed.contains("exec ignored=true")
+        } else {
+            true
+        };
+        println!(
+            "unchanged={} saved={saved_continue} running={running_count} resumed={resumed_count} exec_ignored={exec_ignored}",
+            before == action && during == action && after == action
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sigcont_stopped_probe_that_never_finishes() {
+        if probe_state("sigcont_stopped_probe_that_never_finishes").is_none() {
+            return;
+        }
+        std::thread::sleep(PROBE_STOP_SETTLE);
+        std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_secs(2));
+            // SAFETY: this test-only last resort prevents a red-run child
+            // from surviving an unbounded parent helper.
+            unsafe { libc::_exit(77) }
+        });
+        // SAFETY: the parent helper observes this exact child stop and sends
+        // one continue before applying its completion deadline.
+        unsafe {
+            libc::raise(libc::SIGSTOP);
+        }
+        loop {
+            std::thread::park();
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn run_stopped_sigcont_probe(probe: &str, state: &str, finish_limit: Duration) -> String {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::process::ExitStatusExt;
+        use std::process::Stdio;
+
+        fn drain(pipe: &mut impl Read, output: &mut Vec<u8>) {
+            let mut bytes = [0_u8; 4096];
+            loop {
+                match pipe.read(&mut bytes) {
+                    Ok(0) => return,
+                    Ok(read) => output.extend_from_slice(&bytes[..read]),
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => return,
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                    Err(error) => panic!("read probe output: {error}"),
+                }
+            }
+        }
+
+        fn reap_after_kill(
+            child: &mut std::process::Child,
+            stdout: &mut impl Read,
+            stderr: &mut impl Read,
+            stdout_bytes: &mut Vec<u8>,
+            stderr_bytes: &mut Vec<u8>,
+        ) -> Option<std::process::ExitStatus> {
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                drain(stdout, stdout_bytes);
+                drain(stderr, stderr_bytes);
+                if let Some(status) = child.try_wait().expect("poll killed disposition probe") {
+                    drain(stdout, stdout_bytes);
+                    drain(stderr, stderr_bytes);
+                    return Some(status);
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                &format!("{module}::{probe}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, format!("{probe}:{state}"))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("run disposition probe");
+        let mut stdout = child.stdout.take().expect("probe stdout");
+        let mut stderr = child.stderr.take().expect("probe stderr");
+        super::set_fd_nonblocking(stdout.as_raw_fd()).expect("nonblocking probe stdout");
+        super::set_fd_nonblocking(stderr.as_raw_fd()).expect("nonblocking probe stderr");
+        let mut stdout_bytes = Vec::new();
+        let mut stderr_bytes = Vec::new();
+        let pid = child.id() as libc::pid_t;
+        // The probe sleeps `PROBE_STOP_SETTLE` before anything else.
+        let deadline = Instant::now() + PROBE_STOP_SETTLE + Duration::from_secs(5);
+        let mut stopped = false;
+        let mut ended_before_stop = None;
+        while Instant::now() < deadline {
+            drain(&mut stdout, &mut stdout_bytes);
+            drain(&mut stderr, &mut stderr_bytes);
+            let mut status = 0;
+            // SAFETY: status is valid and pid is the exact child started above.
+            let waited =
+                unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED | libc::WNOHANG) };
+            if waited == pid {
+                if libc::WIFSTOPPED(status) {
+                    stopped = true;
+                    break;
+                }
+                ended_before_stop = Some(status);
+                break;
+            }
+            assert!(
+                waited >= 0,
+                "waitpid failed: {}",
+                std::io::Error::last_os_error()
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        if ended_before_stop.is_some() {
+            drain(&mut stdout, &mut stdout_bytes);
+            drain(&mut stderr, &mut stderr_bytes);
+            panic!(
+                "probe {state} ended before its supervised stop: status={ended_before_stop:?} stdout={} stderr={}",
+                String::from_utf8_lossy(&stdout_bytes),
+                String::from_utf8_lossy(&stderr_bytes)
+            );
+        } else if stopped {
+            std::thread::sleep(OBSERVED_STOP_SETTLE);
+            // SAFETY: pid is the exact stopped child and this is the one
+            // supported continue sent after observed stopped status.
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+            }
+        } else {
+            // SAFETY: exact owned child cleanup. Continue first so a stopped
+            // process can take the uncatchable signal.
+            unsafe {
+                libc::kill(pid, libc::SIGCONT);
+                libc::kill(pid, libc::SIGKILL);
+            }
+            let status = reap_after_kill(
+                &mut child,
+                &mut stdout,
+                &mut stderr,
+                &mut stdout_bytes,
+                &mut stderr_bytes,
+            );
+            panic!(
+                "probe {state} did not reach its supervised stop: status={status:?} stdout={} stderr={}",
+                String::from_utf8_lossy(&stdout_bytes),
+                String::from_utf8_lossy(&stderr_bytes)
+            );
+        }
+
+        let finish_deadline = Instant::now() + finish_limit;
+        let mut timed_out = false;
+        let status = loop {
+            drain(&mut stdout, &mut stdout_bytes);
+            drain(&mut stderr, &mut stderr_bytes);
+            if let Some(status) = child.try_wait().expect("poll disposition probe") {
+                break Some(status);
+            }
+            if Instant::now() >= finish_deadline {
+                timed_out = true;
+                // SAFETY: exact owned child cleanup. Continue first in case a
+                // faulty probe stopped again before its deadline.
+                unsafe {
+                    libc::kill(pid, libc::SIGCONT);
+                    libc::kill(pid, libc::SIGKILL);
+                }
+                break reap_after_kill(
+                    &mut child,
+                    &mut stdout,
+                    &mut stderr,
+                    &mut stdout_bytes,
+                    &mut stderr_bytes,
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        drain(&mut stdout, &mut stdout_bytes);
+        drain(&mut stderr, &mut stderr_bytes);
+        let printed = String::from_utf8_lossy(&stdout_bytes).into_owned();
+        if timed_out {
+            panic!(
+                "probe {state} did not finish within {finish_limit:?}: status={status:?} stdout={printed} stderr={}",
+                String::from_utf8_lossy(&stderr_bytes)
+            );
+        }
+        let status = status.expect("completed probe was not reaped");
+        assert!(
+            status.success() && status.signal().is_none(),
+            "probe {state}: status={status:?} stdout={printed} stderr={}",
+            String::from_utf8_lossy(&stderr_bytes)
+        );
+        printed
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sigcont_dispositions_stay_unchanged_and_ignore_reaches_exec() {
+        for state in ["default", "ignored", "caught"] {
+            let printed = run_stopped_sigcont_probe(
+                "sigcont_disposition_probe",
+                state,
+                Duration::from_secs(5),
+            );
+            assert!(
+                printed.contains("unchanged=true saved=false")
+                    && printed.contains("exec_ignored=true"),
+                "{state}: {printed}"
+            );
+            if state == "caught" {
+                assert!(
+                    printed.contains("running=1 resumed=2"),
+                    "caught handler did not run for both continues: {printed}"
+                );
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stopped_sigcont_probe_fails_within_its_completion_limit() {
+        let started = Instant::now();
+        let result = std::panic::catch_unwind(|| {
+            run_stopped_sigcont_probe(
+                "sigcont_stopped_probe_that_never_finishes",
+                "parked",
+                Duration::from_millis(200),
+            )
+        });
+        let panic = result.expect_err("non-finishing probe unexpectedly succeeded");
+        let message = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("non-string panic");
+        assert!(
+            message.contains("did not finish within 200ms"),
+            "wrong bounded failure: {message}"
+        );
+        assert!(
+            started.elapsed() < PROBE_STOP_SETTLE + Duration::from_secs(1),
+            "probe completion limit was not enforced: {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    extern "C" fn caught_job_control_for_test(_signal: libc::c_int) {}
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn stop_tail_actions_probe() {
+        let Some(state) = probe_state("stop_tail_actions_probe") else {
+            return;
+        };
+        let action = match state.as_str() {
+            "default" => libc::SIG_DFL,
+            "ignored" => libc::SIG_IGN,
+            "caught" => caught_job_control_for_test as *const () as libc::sighandler_t,
+            _ => panic!("unknown action state"),
+        };
+        // SAFETY: the caught handler is an extern C no-op and all signals are
+        // changed before the watcher starts its thread.
+        unsafe {
+            for signal in super::JOB_CONTROL_SIGNALS
+                .into_iter()
+                .chain([libc::SIGCONT])
+            {
+                libc::signal(signal, action);
+            }
+        }
+        let mut watcher = super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        )
+        .expect("watcher");
+        let _ = watcher.stop();
+
+        let stop_actions: Vec<_> = super::JOB_CONTROL_SIGNALS
+            .map(signal_action_and_flags_for_test)
+            .into_iter()
+            .collect();
+        let continue_action = signal_action_and_flags_for_test(libc::SIGCONT);
+        let stops_ok = if state == "default" {
+            stop_actions.iter().all(|(handler, flags)| {
+                *handler == super::stop_after_the_session as *const () as libc::sighandler_t
+                    && flags & libc::SA_RESTART != 0
+                    && flags & libc::SA_NODEFER == 0
+            })
+        } else {
+            stop_actions.iter().all(|(handler, _)| *handler == action)
+        };
+        println!(
+            "stops_ok={stops_ok} continue_unchanged={}",
+            continue_action.0 == action
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_stop_actions_get_only_the_three_stop_tails() {
+        for state in ["default", "ignored", "caught"] {
+            let printed = run_probe("stop_tail_actions_probe", state);
+            assert!(
+                printed.contains("stops_ok=true continue_unchanged=true"),
+                "{state}: {printed}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn signal_action_and_flags_for_test(signal: libc::c_int) -> (usize, libc::c_int) {
+        // SAFETY: sigaction fills the plain C struct for a query-only call.
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        // SAFETY: null new action queries only; `action` is valid for output.
+        let result = unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) };
+        assert_eq!(result, 0);
+        (action.sa_sigaction, action.sa_flags)
     }
 
     extern "C" fn sigint_caught_by_the_probe(_: libc::c_int) {}
@@ -4949,6 +6233,9 @@ mod tests {
         let supervised = run_command
             .find("TerminalSession::start")
             .expect("signal watcher starts");
+        let pre_spawn_failure = run_command
+            .find("terminal_session.check_before_spawn()")
+            .expect("watcher failure is checked before spawn");
         let spawned = run_command.find("spawn_command").expect("child is spawned");
         let spawned_with_caller_stdin = run_command
             .find("spawn_with_pty_slave(")
@@ -4956,16 +6243,38 @@ mod tests {
         let published = run_command
             .find("set_forward_child_pid")
             .expect("child pid is published");
+        let post_registration_failure = run_command[published..]
+            .find("if terminal_session.watcher_failed()")
+            .map(|offset| published + offset)
+            .expect("watcher failure is checked after child registration");
         let unblocked = run_command
             .find("signal_mask.restore")
             .expect("session signals are unblocked");
+        let resize_stopped = run_command
+            .find("resize_watcher.stop")
+            .expect("resize watcher stops before reap");
+        let pre_reap_failure = run_command[resize_stopped..]
+            .find("if terminal_session.watcher_failed()")
+            .map(|offset| resize_stopped + offset)
+            .expect("watcher failure is checked before reap");
+        let reaped = run_command[resize_stopped..]
+            .find("reap_child")
+            .map(|offset| resize_stopped + offset)
+            .expect("child reap exists");
 
         assert!(blocked < supervised);
+        assert!(supervised < pre_spawn_failure);
+        assert!(pre_spawn_failure < spawned);
+        assert!(pre_spawn_failure < spawned_with_caller_stdin);
         assert!(supervised < spawned);
         assert!(supervised < spawned_with_caller_stdin);
         assert!(spawned < published);
         assert!(spawned_with_caller_stdin < published);
+        assert!(published < post_registration_failure);
+        assert!(post_registration_failure < unblocked);
         assert!(published < unblocked);
+        assert!(resize_stopped < pre_reap_failure);
+        assert!(pre_reap_failure < reaped);
     }
 
     #[test]
@@ -5046,14 +6355,20 @@ mod tests {
             .expect_err("restore failure must surface");
 
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
-        assert!(matches!(lifecycle, super::RawModeLifecycle::Active(_)));
+        assert!(matches!(
+            lifecycle,
+            super::RawModeLifecycle::Terminating(Some(_))
+        ));
         lifecycle
             .begin_termination_with(|active| {
                 assert!(active.is_some(), "retry retains the original termios state");
                 Ok(())
             })
             .expect("cleanup retry succeeds");
-        assert!(matches!(lifecycle, super::RawModeLifecycle::Terminating));
+        assert!(matches!(
+            lifecycle,
+            super::RawModeLifecycle::Terminating(None)
+        ));
     }
 
     #[test]
@@ -5139,7 +6454,7 @@ mod tests {
 
         for mut lifecycle in [
             super::RawModeLifecycle::Inactive,
-            super::RawModeLifecycle::Terminating,
+            super::RawModeLifecycle::Terminating(None),
         ] {
             lifecycle
                 .reassert_with(|_| panic!("raw mode applied outside a session"))
@@ -5247,6 +6562,760 @@ mod tests {
         assert_eq!(error.kind(), std::io::ErrorKind::Other);
         assert!(!suspended.load(Ordering::Acquire));
         assert!(!reapplied.load(Ordering::Acquire));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_co_ready_sources_always_emit_pipe_bytes_before_continue() {
+        for continue_first in [false, true] {
+            let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+            super::set_fd_nonblocking(read_fd).expect("nonblocking reader");
+            // SAFETY: the byte slice is valid and the descriptor is our pipe writer.
+            let written = unsafe { libc::write(write_fd, b"abc".as_ptr().cast(), 3) };
+            assert_eq!(written, 3);
+            let pipe = kevent_for_test(libc::EVFILT_READ, read_fd as usize, 0, 3);
+            let signal = kevent_for_test(libc::EVFILT_SIGNAL, libc::SIGCONT as usize, 0, 4);
+            let events = if continue_first {
+                [signal, pipe]
+            } else {
+                [pipe, signal]
+            };
+
+            let super::SessionSignalBatch::Items(items) =
+                super::macos_signal_batch(&events, read_fd)
+            else {
+                panic!("co-ready adapter did not produce items");
+            };
+            assert_eq!(
+                items,
+                [
+                    super::SessionSignalItem::PipeByte(b'a'),
+                    super::SessionSignalItem::PipeByte(b'b'),
+                    super::SessionSignalItem::PipeByte(b'c'),
+                    super::SessionSignalItem::Continue,
+                ],
+                "returned kevent array order changed policy order"
+            );
+            super::close_fd(read_fd);
+            super::close_fd(write_fd);
+        }
+    }
+
+    #[test]
+    fn end_between_co_ready_items_suppresses_continue() {
+        let pending_end = super::PendingEnd::new();
+        let shutdown = AtomicBool::new(false);
+        let mut source = InjectedSignalSource::new([super::SessionSignalBatch::Items(vec![
+            super::SessionSignalItem::PipeByte(libc::SIGUSR1 as u8),
+            super::SessionSignalItem::Continue,
+        ])]);
+        let continues = std::cell::Cell::new(0);
+        let ended = Mutex::new(Vec::new());
+
+        super::handle_session_signal_source(
+            &mut source,
+            &pending_end,
+            &shutdown,
+            || continues.set(continues.get() + 1),
+            || panic!("no stop was requested"),
+            |_| pending_end.record(libc::SIGTERM),
+            |signal| ended.lock().unwrap().push(signal),
+        )
+        .expect("End is an orderly watcher outcome");
+
+        assert_eq!(continues.get(), 0);
+        assert_eq!(*ended.lock().unwrap(), [libc::SIGTERM]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn continue_runs_after_one_bounded_read_before_residual_pipe_bytes() {
+        let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+        super::set_fd_nonblocking(read_fd).expect("nonblocking reader");
+        let bytes = [libc::SIGUSR1 as u8; 65];
+        // SAFETY: `bytes` is valid and the descriptor is our pipe writer.
+        let written = unsafe { libc::write(write_fd, bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(written, bytes.len() as isize);
+        let pipe = kevent_for_test(libc::EVFILT_READ, read_fd as usize, 0, 65);
+        let signal = kevent_for_test(libc::EVFILT_SIGNAL, libc::SIGCONT as usize, 0, 9);
+
+        let super::SessionSignalBatch::Items(first) =
+            super::macos_signal_batch(&[pipe, signal], read_fd)
+        else {
+            panic!("first batch was not items");
+        };
+        assert_eq!(first.len(), 65, "pipe read exceeded its 64-byte bound");
+        assert_eq!(first[64], super::SessionSignalItem::Continue);
+        let super::SessionSignalBatch::Items(residual) =
+            super::macos_signal_batch(&[pipe], read_fd)
+        else {
+            panic!("residual batch was not items");
+        };
+        assert_eq!(
+            residual,
+            [super::SessionSignalItem::PipeByte(libc::SIGUSR1 as u8)]
+        );
+        super::close_fd(read_fd);
+        super::close_fd(write_fd);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ev_eof_is_advisory_until_the_signal_pipe_reads_zero() {
+        let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+        super::set_fd_nonblocking(read_fd).expect("nonblocking reader");
+        let bytes = [libc::SIGUSR2 as u8; 129];
+        // SAFETY: `bytes` is valid and the descriptor is our pipe writer.
+        let written = unsafe { libc::write(write_fd, bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(written, bytes.len() as isize);
+        super::close_fd(write_fd);
+        let event = kevent_for_test(
+            libc::EVFILT_READ,
+            read_fd as usize,
+            libc::EV_EOF,
+            bytes.len() as isize,
+        );
+
+        let lengths: Vec<_> = (0..3)
+            .map(|_| match super::macos_signal_batch(&[event], read_fd) {
+                super::SessionSignalBatch::Items(items) => items.len(),
+                other => panic!("EV_EOF dropped unread bytes: {other:?}"),
+            })
+            .collect();
+        assert_eq!(lengths, [64, 64, 1]);
+        assert!(matches!(
+            super::macos_signal_batch(&[event], read_fd),
+            super::SessionSignalBatch::PipeEnd
+        ));
+        super::close_fd(read_fd);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn positive_coalesced_sigcont_count_yields_one_continue() {
+        let event = kevent_for_test(libc::EVFILT_SIGNAL, libc::SIGCONT as usize, 0, 17);
+        let super::SessionSignalBatch::Items(items) = super::macos_signal_batch(&[event], -1)
+        else {
+            panic!("positive SIGCONT count was rejected");
+        };
+        assert_eq!(items, [super::SessionSignalItem::Continue]);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn malformed_kqueue_events_are_watcher_failures() {
+        for event in [
+            kevent_for_test(
+                libc::EVFILT_SIGNAL,
+                libc::SIGCONT as usize,
+                libc::EV_ERROR,
+                libc::EINVAL as isize,
+            ),
+            kevent_for_test(libc::EVFILT_SIGNAL, libc::SIGCONT as usize, 0, 0),
+            kevent_for_test(libc::EVFILT_SIGNAL, libc::SIGTERM as usize, 0, 1),
+            kevent_for_test(libc::EVFILT_READ, 123_456, 0, 1),
+        ] {
+            assert!(matches!(
+                super::macos_signal_batch(&[event], -1),
+                super::SessionSignalBatch::Failure(_)
+            ));
+        }
+    }
+
+    #[test]
+    fn zero_read_is_a_failure_only_while_the_session_is_active() {
+        let pending_end = super::PendingEnd::new();
+        let active = AtomicBool::new(false);
+        let mut active_source = InjectedSignalSource::new([super::SessionSignalBatch::PipeEnd]);
+        let error = super::handle_session_signal_source(
+            &mut active_source,
+            &pending_end,
+            &active,
+            || {},
+            || Ok(()),
+            |_| {},
+            |_| {},
+        )
+        .expect_err("active EOF must fail the watcher");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
+
+        let shutdown = AtomicBool::new(true);
+        let mut stopping_source = InjectedSignalSource::new([super::SessionSignalBatch::PipeEnd]);
+        super::handle_session_signal_source(
+            &mut stopping_source,
+            &pending_end,
+            &shutdown,
+            || {},
+            || Ok(()),
+            |_| {},
+            |_| {},
+        )
+        .expect("EOF after shutdown is normal");
+    }
+
+    #[test]
+    fn full_pipe_shutdown_uses_the_flag_and_ignores_queued_stop_work() {
+        struct HeldSource {
+            entered: Arc<AtomicBool>,
+            released: Arc<AtomicBool>,
+        }
+        impl super::SessionSignalSource for HeldSource {
+            fn wait(&mut self) -> super::SessionSignalBatch {
+                self.entered.store(true, Ordering::SeqCst);
+                while !self.released.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+                super::SessionSignalBatch::Items(vec![super::SessionSignalItem::PipeByte(
+                    libc::SIGTSTP as u8,
+                )])
+            }
+
+            fn read_fd(&self) -> RawFd {
+                -1
+            }
+        }
+
+        let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+        super::set_fd_nonblocking(write_fd).expect("nonblocking writer");
+        let byte = [libc::SIGTSTP as u8];
+        // SAFETY: `byte` is valid and `write_fd` is our nonblocking pipe writer.
+        while unsafe { libc::write(write_fd, byte.as_ptr().cast(), 1) } == 1 {}
+        assert_eq!(
+            std::io::Error::last_os_error().raw_os_error(),
+            Some(libc::EAGAIN)
+        );
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let entered = Arc::new(AtomicBool::new(false));
+        let released = Arc::new(AtomicBool::new(false));
+        let stops = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        std::thread::scope(|scope| {
+            let thread_shutdown = Arc::clone(&shutdown);
+            let thread_entered = Arc::clone(&entered);
+            let thread_released = Arc::clone(&released);
+            let thread_stops = Arc::clone(&stops);
+            let watcher = scope.spawn(move || {
+                let mut source = HeldSource {
+                    entered: thread_entered,
+                    released: thread_released,
+                };
+                super::handle_session_signal_source(
+                    &mut source,
+                    &super::PendingEnd::new(),
+                    &thread_shutdown,
+                    || {},
+                    || {
+                        thread_stops.fetch_add(1, Ordering::SeqCst);
+                        Ok(())
+                    },
+                    |_| {},
+                    |_| {},
+                )
+            });
+            let until = Instant::now() + Duration::from_secs(1);
+            while !entered.load(Ordering::SeqCst) && Instant::now() < until {
+                std::thread::yield_now();
+            }
+            assert!(entered.load(Ordering::SeqCst), "source did not enter wait");
+            shutdown.store(true, Ordering::SeqCst);
+            super::write_shutdown_wake(write_fd).expect("EAGAIN means the pipe is readable");
+            released.store(true, Ordering::SeqCst);
+            watcher.join().unwrap().expect("shutdown is orderly");
+        });
+        assert_eq!(stops.load(Ordering::SeqCst), 0);
+        super::close_fd(read_fd);
+        super::close_fd(write_fd);
+    }
+
+    #[test]
+    fn full_pipe_production_shutdown_probe() {
+        if probe_state("full_pipe_production_shutdown_probe").is_none() {
+            return;
+        }
+        super::SIGNAL_SOURCE_WAIT_PAUSE_ENTERED.store(false, Ordering::SeqCst);
+        super::SIGNAL_SOURCE_WAIT_PAUSE_RELEASED.store(false, Ordering::SeqCst);
+        super::SIGNAL_SOURCE_WAIT_PAUSE_ARMED.store(true, Ordering::SeqCst);
+        let mut watcher = super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        )
+        .expect("watcher");
+        assert!(
+            holds_within(Duration::from_secs(2), || {
+                super::SIGNAL_SOURCE_WAIT_PAUSE_ENTERED.load(Ordering::SeqCst)
+            }),
+            "source did not enter its wait"
+        );
+        let byte = [libc::SIGTSTP as u8];
+        let mut filled = 0;
+        loop {
+            // SAFETY: `byte` is valid and the watcher owns this nonblocking writer.
+            let written = unsafe { libc::write(watcher.write_fd, byte.as_ptr().cast(), 1) };
+            if written == 1 {
+                filled += 1;
+                continue;
+            }
+            assert_eq!(
+                std::io::Error::last_os_error().raw_os_error(),
+                Some(libc::EAGAIN)
+            );
+            break;
+        }
+        let releaser = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(50));
+            super::SIGNAL_SOURCE_WAIT_PAUSE_RELEASED.store(true, Ordering::SeqCst);
+        });
+        let error = watcher.stop();
+        releaser.join().expect("releaser");
+        println!("filled={filled} stopped=true error={error:?}");
+    }
+
+    #[test]
+    fn full_pipe_production_stop_is_bounded_and_suppresses_queued_stop() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "full_pipe_production_shutdown_probe",
+            "full pipe",
+            Duration::from_secs(3),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("stopped=true error=None"),
+            "production stop did not join cleanly: {printed}"
+        );
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_probe() {
+        let Some(state) = probe_state("shutdown_wake_epipe_probe") else {
+            return;
+        };
+        let mut watcher = super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        )
+        .expect("watcher");
+        if state == "failure" {
+            watcher
+                .failure
+                .begin(std::io::Error::other("stored watcher failure"));
+        } else if state == "end" {
+            *super::forward_child_lock() = super::ReapState::Reaped(0);
+        }
+
+        watcher.shutdown.store(true, Ordering::SeqCst);
+        super::write_shutdown_wake(watcher.write_fd).expect("wake source after shutdown");
+        assert!(
+            holds_within(Duration::from_secs(2), || {
+                watcher
+                    .thread
+                    .as_ref()
+                    .is_some_and(std::thread::JoinHandle::is_finished)
+            }),
+            "watcher source did not finish before stop"
+        );
+        if state == "end" {
+            super::PENDING_END.record(libc::SIGTERM);
+        } else if state == "panic" {
+            // The reader is closed now. Put a thread that panicked outside
+            // the watcher's own catch in the place of the finished one.
+            let finished = watcher.thread.take().expect("watcher thread");
+            finished.join().expect("source finished without a panic");
+            let panicked = std::thread::spawn(|| panic!("injected watcher panic"));
+            assert!(
+                holds_within(Duration::from_secs(2), || panicked.is_finished()),
+                "injected panic did not finish"
+            );
+            watcher.thread = Some(panicked);
+        }
+
+        let error = watcher.stop();
+        println!(
+            "state={state} error={error:?} outcome={:?}",
+            super::published_end_outcome()
+        );
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_after_normal_source_exit_is_success() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "normal");
+        assert!(printed.contains("state=normal error=None"), "{printed}");
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_preserves_a_stored_watcher_failure() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "failure");
+        assert!(
+            printed.contains("stored watcher failure") && !printed.contains("Broken pipe"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_reports_a_watcher_panic_as_a_panic() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "panic");
+        assert!(
+            printed.contains("signal watcher stopped unexpectedly (panic)")
+                && !printed.contains("Broken pipe"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn shutdown_wake_epipe_still_lets_a_recorded_end_decide() {
+        let printed = run_probe("shutdown_wake_epipe_probe", "end");
+        assert!(
+            printed.contains("state=end error=None")
+                && printed.contains("signal: 15")
+                && printed.contains("leader_status: Some(0)")
+                && printed.contains("NormalEnd"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn watcher_source_failure_keeps_first_error_and_restore_context() {
+        let terminal = super::RawModeState {
+            stdin_fd: -1,
+            // SAFETY: termios is a plain C struct; the invalid descriptor
+            // makes the restore fail before these values are applied.
+            original: unsafe { std::mem::zeroed() },
+            // SAFETY: as above.
+            raw: unsafe { std::mem::zeroed() },
+            snapshot_stale: false,
+        };
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Active(terminal)));
+        let failure = Arc::new(super::WatcherFailureState::new());
+        let shutdown = AtomicBool::new(false);
+        let source = InjectedSignalSource::new([super::SessionSignalBatch::Failure(
+            std::io::Error::other("injected source failure"),
+        )]);
+
+        super::run_session_signal_watcher(source, &shutdown, &raw_mode, true, &failure);
+
+        let error = failure.error().expect("watcher error");
+        let message = error.to_string();
+        assert!(message.contains("injected source failure"), "{message}");
+        assert!(
+            message.contains("terminal restoration also failed"),
+            "{message}"
+        );
+        assert!(matches!(
+            *raw_mode.lock().unwrap(),
+            super::RawModeLifecycle::Terminating(Some(_))
+        ));
+        failure.begin(std::io::Error::other("later failure"));
+        assert!(
+            failure
+                .error()
+                .expect("first error remains")
+                .to_string()
+                .contains("injected source failure")
+        );
+        failure.mark_complete();
+    }
+
+    #[test]
+    fn watcher_failure_before_registration_probe() {
+        if probe_state("watcher_failure_before_registration_probe").is_none() {
+            return;
+        }
+        super::SIGNAL_SOURCE_WAIT_FAILURE.store(true, Ordering::SeqCst);
+        let mut session = super::TerminalSession::start(false, true).expect("session starts");
+        assert!(
+            holds_within(Duration::from_secs(2), || session.watcher_failed()),
+            "watcher did not publish the injected wait failure"
+        );
+        let spawned = std::cell::Cell::new(false);
+        let error = session
+            .check_before_spawn()
+            .map(|()| spawned.set(true))
+            .expect_err("failure must prevent spawn");
+        println!(
+            "spawned={} joined={} nonzero={} original={}",
+            spawned.get(),
+            session.signal_watcher.is_none(),
+            error.exit_code() != 0,
+            error.to_string().contains("injected source wait failure")
+        );
+    }
+
+    #[test]
+    fn watcher_failure_before_registration_prevents_spawn_joins_and_is_nonzero() {
+        let printed = run_probe(
+            "watcher_failure_before_registration_probe",
+            "injected wait failure",
+        );
+        assert!(
+            printed.contains("spawned=false joined=true nonzero=true original=true"),
+            "{printed}"
+        );
+    }
+
+    #[test]
+    fn watcher_panic_uses_the_same_failure_path() {
+        struct PanickingSource;
+        impl super::SessionSignalSource for PanickingSource {
+            fn wait(&mut self) -> super::SessionSignalBatch {
+                panic!("injected watcher panic");
+            }
+
+            fn read_fd(&self) -> RawFd {
+                -1
+            }
+        }
+
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Inactive));
+        let failure = Arc::new(super::WatcherFailureState::new());
+        super::run_session_signal_watcher(
+            PanickingSource,
+            &AtomicBool::new(false),
+            &raw_mode,
+            true,
+            &failure,
+        );
+        assert!(
+            failure
+                .error()
+                .expect("panic error")
+                .to_string()
+                .contains("panic")
+        );
+        failure.mark_complete();
+    }
+
+    #[test]
+    fn watcher_failure_deadline_probe() {
+        if probe_state("watcher_failure_deadline_probe").is_none() {
+            return;
+        }
+        super::WATCHER_FAILURE_LIMIT_MS.store(50, Ordering::SeqCst);
+        super::STALL_BEFORE_WATCHER_FAILURE_RESTORE.store(true, Ordering::SeqCst);
+        super::SIGNAL_SOURCE_WAIT_FAILURE.store(true, Ordering::SeqCst);
+        let _watcher = super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        )
+        .expect("watcher");
+        std::thread::sleep(Duration::from_secs(5));
+        std::process::exit(9);
+    }
+
+    #[test]
+    fn watcher_failure_last_resort_exits_one_at_its_deadline() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "watcher_failure_deadline_probe",
+            "force deadline",
+            Duration::from_secs(2),
+        );
+        assert!(!timed_out, "watchdog did not end the probe: {printed}");
+        assert_eq!(status.code(), Some(1), "{status:?} {printed}");
+    }
+
+    #[test]
+    fn watcher_failure_after_child_registration_probe() {
+        use std::os::fd::AsRawFd;
+
+        if probe_state("watcher_failure_after_child_registration_probe").is_none() {
+            return;
+        }
+        let terminal_pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("terminal pty");
+        let terminal_name = terminal_pair.master.tty_name().expect("terminal name");
+        let terminal = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(terminal_name)
+            .expect("open terminal");
+        // Give the probe a foreground controlling terminal so the production
+        // ownership check performs, rather than skips, cooked restoration.
+        // SAFETY: this isolated probe has no controlling terminal of its own;
+        // the descriptor names the slave PTY it just opened.
+        unsafe {
+            assert!(
+                libc::setsid() >= 0,
+                "setsid: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::ioctl(terminal.as_raw_fd(), libc::TIOCSCTTY as _, 0),
+                0,
+                "TIOCSCTTY: {}",
+                std::io::Error::last_os_error()
+            );
+            assert_eq!(
+                libc::tcsetpgrp(terminal.as_raw_fd(), libc::getpgrp()),
+                0,
+                "tcsetpgrp: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+        let terminal_state = super::raw_mode_state_for(terminal.as_raw_fd()).expect("raw state");
+        super::set_terminal_attrs_retrying_eintr(terminal.as_raw_fd(), &terminal_state.raw)
+            .expect("enter raw mode");
+        let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Active(terminal_state)));
+        let mut watcher =
+            super::SessionSignalWatcher::start(Arc::clone(&raw_mode), true).expect("watcher");
+
+        let (mut child, _child_pty) = spawn_command("sh", &["-c", "trap '' HUP; sleep 30"]);
+        let child_pid = child.process_id().expect("child pid") as libc::pid_t;
+        super::set_forward_child_pid(child_pid);
+
+        let closable = super::RAW_MODE_SIGNAL_PIPE.disarm();
+        assert!(closable, "no signal handler was in flight");
+        super::close_fd(watcher.write_fd);
+        watcher.write_fd = -1;
+        assert!(
+            holds_within(Duration::from_secs(2), || watcher.failed()),
+            "watcher did not report active EOF"
+        );
+        let observed = watcher.failure_error().expect("watcher error");
+        let returned = super::cleanup_child_on_err::<(), _>(Err(observed), &mut child)
+            .expect_err("failure remains an error");
+        let joined = watcher.stop().unwrap_or(returned);
+        let restored = super::terminal_attrs(terminal.as_raw_fd()).expect("terminal attrs");
+        let cooked = restored.c_lflag & (libc::ICANON | libc::ECHO)
+            == terminal_state.original.c_lflag & (libc::ICANON | libc::ECHO);
+        println!(
+            "error={} cooked={cooked} child_gone={} joined=true",
+            joined,
+            !super::process_group_exists(child_pid)
+        );
+        // This probe is the session leader of that terminal. Closing the
+        // master here would hang the terminal up and end the probe by SIGHUP
+        // before it can exit 0 (seen on Linux), so keep it open to the end.
+        std::mem::forget(terminal_pair);
+    }
+
+    #[test]
+    fn watcher_failure_after_registration_restores_cleans_joins_and_returns_cause() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "watcher_failure_after_child_registration_probe",
+            "active EOF",
+            Duration::from_secs(6),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("signal pipe ended during an active session")
+                && printed.contains("cooked=true child_gone=true joined=true"),
+            "{printed}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signal_source_setup_rollback_probe() {
+        let Some(state) = probe_state("signal_source_setup_rollback_probe") else {
+            return;
+        };
+        let step: u8 = state.parse().expect("setup step");
+        probe_signals_at_default();
+        let before = [libc::SIGTSTP, libc::SIGCONT].map(signal_action_for_test);
+        super::SIGNAL_SOURCE_SETUP_FAILURE.store(step, Ordering::SeqCst);
+
+        let result = super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        );
+        super::SIGNAL_SOURCE_SETUP_FAILURE.store(0, Ordering::SeqCst);
+        let after = [libc::SIGTSTP, libc::SIGCONT].map(signal_action_for_test);
+        let descriptors_closed = super::SIGNAL_SOURCE_SETUP_FDS.iter().all(|stored| {
+            let fd = stored.load(Ordering::SeqCst);
+            if fd < 0 {
+                return true;
+            }
+            // SAFETY: F_GETFD on an integer descriptor has no memory-safety preconditions.
+            (unsafe { libc::fcntl(fd, libc::F_GETFD) }) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        });
+        println!(
+            "failed={} closed={descriptors_closed} unarmed={} actions_unchanged={}",
+            result.is_err(),
+            super::RAW_MODE_SIGNAL_PIPE.write_fd.load(Ordering::SeqCst) == -1,
+            before == after
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_signal_source_setup_failures_roll_back_everything() {
+        for step in 1..=4 {
+            let printed = run_probe("signal_source_setup_rollback_probe", &step.to_string());
+            assert!(
+                printed.contains("failed=true closed=true unarmed=true actions_unchanged=true"),
+                "step {step}: {printed}"
+            );
+        }
+        let printed = run_probe("signal_handler_setup_rollback_probe", "fail after SIGTSTP");
+        assert!(
+            printed.contains("failed=true closed=true unarmed=true actions_unchanged=true"),
+            "handler rollback: {printed}"
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn signal_handler_setup_rollback_probe() {
+        if probe_state("signal_handler_setup_rollback_probe").is_none() {
+            return;
+        }
+        probe_signals_at_default();
+        let signals: Vec<_> = super::TERMINATING_SIGNALS
+            .into_iter()
+            .chain(super::JOB_CONTROL_SIGNALS)
+            .chain([libc::SIGCONT])
+            .collect();
+        let before: Vec<_> = signals
+            .iter()
+            .map(|signal| signal_action_for_test(*signal))
+            .collect();
+        super::SIGNAL_HANDLER_SETUP_FAILURE.store(libc::SIGTTIN, Ordering::SeqCst);
+        let result = super::SessionSignalWatcher::start(
+            Arc::new(Mutex::new(super::RawModeLifecycle::Inactive)),
+            true,
+        );
+        super::SIGNAL_HANDLER_SETUP_FAILURE.store(0, Ordering::SeqCst);
+        let after: Vec<_> = signals
+            .iter()
+            .map(|signal| signal_action_for_test(*signal))
+            .collect();
+        let descriptors_closed = super::SIGNAL_SOURCE_SETUP_FDS.iter().all(|stored| {
+            let fd = stored.load(Ordering::SeqCst);
+            if fd < 0 {
+                return true;
+            }
+            // SAFETY: F_GETFD on an integer descriptor has no memory-safety preconditions.
+            (unsafe { libc::fcntl(fd, libc::F_GETFD) }) == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::EBADF)
+        });
+        println!(
+            "failed={} closed={descriptors_closed} unarmed={} actions_unchanged={}",
+            result.is_err(),
+            super::RAW_MODE_SIGNAL_PIPE.write_fd.load(Ordering::SeqCst) == -1,
+            before == after
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_signal_kqueue_is_close_on_exec() {
+        let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+        let source = super::KqueueSessionSignalSource::new(read_fd).expect("kqueue source");
+        // SAFETY: F_GETFD reads flags from the live descriptor owned by source.
+        let flags = unsafe { libc::fcntl(source.queue_fd, libc::F_GETFD) };
+        assert!(flags >= 0 && flags & libc::FD_CLOEXEC != 0);
+        drop(source);
+        super::close_fd(write_fd);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn signal_action_for_test(signal: libc::c_int) -> usize {
+        // SAFETY: sigaction fills the plain C struct for a query-only call.
+        let mut action = unsafe { std::mem::zeroed::<libc::sigaction>() };
+        // SAFETY: null new action queries only; `action` is valid for output.
+        let result = unsafe { libc::sigaction(signal, std::ptr::null(), &mut action) };
+        assert_eq!(result, 0);
+        action.sa_sigaction
     }
 
     // A background read of the terminal raises SIGTTIN again every time it
@@ -5671,7 +7740,7 @@ mod tests {
 
     /// Starts the signal watcher as a session does, publishes that the main
     /// thread reaped the command (`exit 0`, or `killed` by SIGKILL), and stops
-    /// the watcher while the handler runs for a SIGTERM at its stop byte:
+    /// the watcher while the handler runs for a SIGTERM at its shutdown wake:
     /// after the watcher's last check, as one can arrive while the session
     /// stops. Prints the outcome published then, and whether SIGUSR1 and
     /// SIGUSR2 are caught by prismtty's handler.
