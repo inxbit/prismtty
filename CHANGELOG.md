@@ -31,8 +31,8 @@ All notable changes to PrismTTY are documented here.
   remains unknown and can be raw. The ordinary four-second ending-signal
   deadline is unchanged.
 
-  One SIGCONT sent after both PrismTTY and its command have been observed
-  stopped normally resumes the supervised stop. macOS can report a stop a
+  Normally, one SIGCONT sent after both PrismTTY and its command have been
+  observed stopped resumes the supervised stop. macOS can report a stop a
   moment before the process is suspended; a continue sent in that moment can
   be lost by the system, and another continue then resumes it. A continue
   delivered before or across the stop can also require another continue.

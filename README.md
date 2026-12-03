@@ -362,8 +362,8 @@ action during a PTY session and observes delivered continues through kqueue.
 An inherited ignored action remains ignored, and an inherited caught handler
 can still run with its own mask and behavior. A direct continue makes PrismTTY
 recheck raw mode and terminal size but is not forwarded to the wrapped
-command. Several continues can coalesce into one such recheck. One continue
-sent after both PrismTTY and its command have been observed stopped normally
+command. Several continues can coalesce into one such recheck. Normally, one
+continue sent after both PrismTTY and its command have been observed stopped
 resumes the supervised stop. macOS can report a stop a moment before the
 process is suspended; a continue sent in that moment can be lost by the system,
 and another continue then resumes it. A continue delivered before or across

@@ -42,9 +42,9 @@ const HEARTBEAT_FREEZE_WINDOW: Duration = Duration::from_millis(160);
 const POST_EXEC_SETTLE: Duration = Duration::from_millis(2000);
 /// macOS can report a stop that a process raised itself (the wrapper's
 /// supervised stop) a moment before the process is suspended, and a continue
-/// sent in that moment is lost: the process stays suspended until another
-/// continue. A test that sends one continue waits this long after it has seen
-/// the stop.
+/// sent in that moment can be lost: the process then stays suspended until
+/// another continue. A test that sends one continue waits this long after it
+/// has seen the stop.
 const OBSERVED_STOP_SETTLE: Duration = Duration::from_millis(50);
 
 struct PtyChildGuard {

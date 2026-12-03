@@ -3929,10 +3929,10 @@ impl SessionSignalWatcher {
                     // Shutdown or an End can let the source finish and close
                     // its reader before this wake is written. A normal join
                     // confirms that the closed reader completed the wake.
-                    // The join is bounded only because dropping the source at
-                    // the end of `handle_session_signals` is the one place
-                    // that closes the reader: every blocking call of the
-                    // watcher is behind it by then.
+                    // The join is bounded because the source drop that ends
+                    // `handle_session_signals` alone closes the reader. On a
+                    // normal return nothing follows it; after a source error
+                    // or panic, `failure.begin` arms the last resort first.
                     if let Some(thread) = self.thread.take() {
                         if thread.join().is_err() {
                             self.failure.begin(io::Error::other(WATCHER_PANIC_MESSAGE));
@@ -5174,9 +5174,9 @@ mod tests {
     const PROBE_STOP_SETTLE: Duration = Duration::from_millis(2000);
 
     /// macOS can report a stop that a process raised itself a moment before
-    /// the process is suspended, and a continue sent in that moment is lost:
-    /// the process stays suspended until another continue. The parent sends
-    /// its one continue only after this wait.
+    /// the process is suspended, and a continue sent in that moment can be
+    /// lost: the process then stays suspended until another continue. The
+    /// parent sends its one continue only after this wait.
     #[cfg(target_os = "macos")]
     const OBSERVED_STOP_SETTLE: Duration = Duration::from_millis(50);
 
@@ -5247,6 +5247,16 @@ mod tests {
             }),
             "watcher did not observe the running continue"
         );
+        // kqueue reports a continue without waiting for a caught handler,
+        // and the system can give the signal to another thread, so the
+        // watcher can count first. A caught probe waits for its handler
+        // before each sample; the parent checks the counts.
+        let caught = state == "caught";
+        if caught {
+            holds_within(Duration::from_secs(2), || {
+                CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst) >= 1
+            });
+        }
         let running_count = CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst);
         // SAFETY: target is this probe process and the watcher catches SIGTSTP.
         unsafe {
@@ -5258,6 +5268,11 @@ mod tests {
             }),
             "watcher did not observe the post-stop continue"
         );
+        if caught {
+            holds_within(Duration::from_secs(2), || {
+                CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst) >= 2
+            });
+        }
         let resumed_count = CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst);
         let _ = watcher.stop();
         let after = signal_action_for_test(libc::SIGCONT);
@@ -5362,7 +5377,8 @@ mod tests {
         let mut stdout_bytes = Vec::new();
         let mut stderr_bytes = Vec::new();
         let pid = child.id() as libc::pid_t;
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // The probe sleeps `PROBE_STOP_SETTLE` before anything else.
+        let deadline = Instant::now() + PROBE_STOP_SETTLE + Duration::from_secs(5);
         let mut stopped = false;
         let mut ended_before_stop = None;
         while Instant::now() < deadline {
