@@ -2569,8 +2569,8 @@ fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
 
 /// The host an ssh close line names. Through a shared connection (OpenSSH's
 /// ControlMaster) the client says `Shared connection to X closed.` instead;
-/// the host of that form has no blank in it, where the plain form has always
-/// taken any text.
+/// this matcher takes that form only with a host that has no blank in it,
+/// where the plain form has always taken any text.
 fn ssh_close_target(line: &str) -> Option<&str> {
     let shared = line.strip_prefix("shared connection to ");
     let (remainder, suffixes): (&str, &[&str]) = match shared {
@@ -3274,12 +3274,13 @@ mod tests {
         }
     }
 
-    // The shared form names its host as the plain one does and is taken
-    // under the same rules: a close naming another connection's host is not
-    // this one's, an alias closes under its HostName while no nested attempt
-    // was typed, and a failed nested attempt's close keeps the parent.
+    // The shared form names its host as the plain one does and ends a
+    // connection under the same rules: a close naming another connection's
+    // host is not this one's, an alias closes under its HostName while no
+    // nested attempt was typed, and a failed nested attempt's close keeps
+    // the parent.
     #[test]
-    fn a_shared_connection_s_close_line_follows_the_plain_line_s_target_rules() {
+    fn a_shared_connection_s_close_line_ends_the_connections_the_plain_line_does() {
         let store = ProfileStore::builtin();
         for prefix in ["Connection", "Shared connection"] {
             let close = |host: &str| format!("{prefix} to {host} closed.\n");
