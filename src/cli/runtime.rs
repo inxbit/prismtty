@@ -79,7 +79,7 @@ impl RuntimeRegistration {
     fn register() -> io::Result<(Self, RuntimeDirRemovalMonitor, bool)> {
         let (dir, origin) = runtime_dir();
         let pid = std::process::id();
-        let candidate = monitored_registration_candidate(&dir, origin, pid)?;
+        let candidate = monitored_registration_candidate(&dir, origin, pid, None)?;
         let RegistrationCandidate {
             runtime_dir,
             pid_file,
@@ -102,7 +102,12 @@ impl RuntimeRegistration {
     }
 
     fn replacement_after_removal(&self) -> io::Result<RegistrationCandidate> {
-        monitored_registration_candidate(&self.dir, self.origin, std::process::id())
+        monitored_registration_candidate(
+            &self.dir,
+            self.origin,
+            std::process::id(),
+            Some(&self.pid_file),
+        )
     }
 
     fn commit_replacement(&mut self, runtime_dir: Arc<Directory>, pid_file: RegisteredPidFile) {
@@ -143,7 +148,7 @@ pub(super) struct ReloadWatcher {
     registration: RuntimeRegistration,
     last_seen: Option<ReloadMarker>,
     acted_on_markers: VecDeque<ReloadMarker>,
-    newest_acted_on_time: Option<SystemTime>,
+    minimum_marker_time: SystemTime,
     next_removed_check: Instant,
     next_reopen_attempt: Instant,
     runtime_removed: bool,
@@ -162,11 +167,12 @@ impl ReloadWatcher {
         path_is_current: bool,
     ) -> Self {
         let last_seen = reload_marker(&registration.runtime_dir);
+        let minimum_marker_time = registration.registered_at;
         Self {
             registration,
             last_seen,
             acted_on_markers: VecDeque::with_capacity(ACTED_ON_MARKER_HISTORY_LEN),
-            newest_acted_on_time: None,
+            minimum_marker_time,
             next_removed_check: Instant::now(),
             next_reopen_attempt: Instant::now(),
             runtime_removed: !path_is_current,
@@ -197,10 +203,7 @@ impl ReloadWatcher {
         // its age: a directory moved into the place can bring an old one. In
         // the directory this session holds, any marker but one of the last 16
         // acted on is a request, so a clock set back does not hide one.
-        let minimum_marker_time = self
-            .newest_acted_on_time
-            .unwrap_or(self.registration.registered_at);
-        let brought_along = found_at_recovery && current.modified < minimum_marker_time;
+        let brought_along = found_at_recovery && current.modified < self.minimum_marker_time;
         if self.acted_on_markers.contains(&current) || brought_along {
             return false;
         }
@@ -208,10 +211,7 @@ impl ReloadWatcher {
             self.acted_on_markers.pop_front();
         }
         self.acted_on_markers.push_back(current);
-        self.newest_acted_on_time = Some(
-            self.newest_acted_on_time
-                .map_or(current.modified, |newest| newest.max(current.modified)),
-        );
+        self.minimum_marker_time = current.modified;
         true
     }
 
@@ -271,12 +271,14 @@ struct ReloadMarker {
 }
 
 fn directories_are_proven_distinct(left: &Directory, right: &Directory) -> bool {
+    matches!(directories_have_same_identity(left, right), Some(false))
+}
+
+fn directories_have_same_identity(left: &Directory, right: &Directory) -> Option<bool> {
     let (Ok(left), Ok(right)) = (left.file.metadata(), right.file.metadata()) else {
-        // Cleanup is optional; without both identities, unlinking could remove
-        // the PID file published through another handle to the same directory.
-        return false;
+        return None;
     };
-    left.dev() != right.dev() || left.ino() != right.ino()
+    Some(left.dev() == right.dev() && left.ino() == right.ino())
 }
 
 struct RuntimeDirRemovalMonitor {
@@ -437,10 +439,11 @@ fn monitored_registration_candidate(
     dir: &Path,
     origin: DirOrigin,
     pid: u32,
+    replacement: Option<&RegisteredPidFile>,
 ) -> io::Result<RegistrationCandidate> {
     let runtime_dir = Arc::new(open_runtime_dir(dir, origin)?);
     let removal_monitor = RuntimeDirRemovalMonitor::new(&runtime_dir)?;
-    let (pid_file, registered_at) = register_pid_file_in_runtime(&runtime_dir, pid)?;
+    let (pid_file, registered_at) = register_pid_file_in_runtime(&runtime_dir, pid, replacement)?;
     // A session killed outright, or ended by a signal in pipe mode, never
     // removes its file. Clear those here to keep pids.d bounded by the live
     // sessions.
@@ -464,18 +467,25 @@ fn register_pid_file(
     pid: u32,
 ) -> io::Result<(Arc<Directory>, RegisteredPidFile)> {
     let runtime_dir = Arc::new(open_runtime_dir(dir, origin)?);
-    let (pid_file, _) = register_pid_file_in_runtime(&runtime_dir, pid)?;
+    let (pid_file, _) = register_pid_file_in_runtime(&runtime_dir, pid, None)?;
     Ok((runtime_dir, pid_file))
 }
 
 fn register_pid_file_in_runtime(
     runtime_dir: &Arc<Directory>,
     pid: u32,
+    replacement: Option<&RegisteredPidFile>,
 ) -> io::Result<(RegisteredPidFile, SystemTime)> {
     let pid_dir = Arc::new(open_private_pid_dir(runtime_dir)?);
     #[cfg(test)]
     pid_dir_ready_for_test();
     let name = CString::new(pid.to_string()).expect("a decimal process id contains no NUL");
+    if replacement.is_some_and(|replacement| {
+        directories_have_same_identity(&replacement.pid_dir, &pid_dir) == Some(true)
+            && stat_at(&pid_dir, &name).is_ok_and(|metadata| stat_is_regular(&metadata))
+    }) {
+        return Ok((RegisteredPidFile { pid_dir, name }, SystemTime::now()));
+    }
     let path = pid_dir
         .path
         .join(std::ffi::OsStr::from_bytes(name.as_bytes()));
@@ -489,6 +499,8 @@ std::thread_local! {
         std::cell::RefCell::new(None);
     static PRIVATE_FILE_STEP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
+    static PRIVATE_FILE_AFTER_CREATE_FAILURE: std::cell::Cell<bool> =
+        const { std::cell::Cell::new(false) };
     static REMOVAL_MONITOR_STEP_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
         std::cell::RefCell::new(None);
     static REMOVAL_MONITOR_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -522,6 +534,31 @@ fn private_file_step_for_test() {
     if let Some(hook) = hook {
         hook();
     }
+}
+
+#[cfg(test)]
+fn clear_private_file_step_hook_for_test() {
+    PRIVATE_FILE_STEP_HOOK.with(|slot| {
+        slot.borrow_mut().take();
+    });
+}
+
+#[cfg(test)]
+fn fail_next_private_file_after_create_for_test() {
+    PRIVATE_FILE_AFTER_CREATE_FAILURE.with(|failure| {
+        assert!(!failure.replace(true));
+    });
+}
+
+#[cfg(test)]
+fn private_file_after_create_for_test() -> io::Result<()> {
+    PRIVATE_FILE_AFTER_CREATE_FAILURE.with(|failure| {
+        if failure.replace(false) {
+            Err(io::Error::other("private file post-create test failure"))
+        } else {
+            Ok(())
+        }
+    })
 }
 
 #[cfg(test)]
@@ -1048,9 +1085,17 @@ fn write_private_file_at_with_time(
             libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
         match open_file_at(dir, name, flags) {
             Ok(mut file) => {
-                file.set_permissions(fs::Permissions::from_mode(0o600))?;
-                file.write_all(contents)?;
-                return file.metadata()?.modified();
+                let result = (|| {
+                    #[cfg(test)]
+                    private_file_after_create_for_test()?;
+                    file.set_permissions(fs::Permissions::from_mode(0o600))?;
+                    file.write_all(contents)?;
+                    file.metadata()?.modified()
+                })();
+                if result.is_err() {
+                    let _ = unlink_entry(dir, name);
+                }
+                return result;
             }
             Err(error) if error.raw_os_error() == Some(libc::EEXIST) => continue,
             #[cfg(target_os = "macos")]
@@ -1226,6 +1271,7 @@ mod tests {
             path,
             super::DirOrigin::Default,
             std::process::id(),
+            None,
         )
         .expect("pid file registers with a removal monitor");
         let super::RegistrationCandidate {
@@ -2065,6 +2111,42 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn recovery_after_clock_rollback_accepts_request_newer_than_last_acted() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let mut watcher = watcher_for_runtime(&runtime);
+        let a_time = std::time::SystemTime::now() + std::time::Duration::from_secs(7200);
+        let b_time = a_time - std::time::Duration::from_secs(7200);
+        let c_time = a_time - std::time::Duration::from_secs(3600);
+        for time in [a_time, b_time] {
+            super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+                .expect("marker writes in held directory");
+            std::fs::File::options()
+                .write(true)
+                .open(runtime.join("reload"))
+                .expect("marker opens")
+                .set_times(std::fs::FileTimes::new().set_modified(time))
+                .expect("marker time sets");
+            assert!(watcher.reload_requested());
+        }
+        std::fs::remove_dir_all(&runtime).expect("old runtime removes");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("new marker writes");
+        std::fs::File::options()
+            .write(true)
+            .open(runtime.join("reload"))
+            .expect("new marker opens")
+            .set_times(std::fs::FileTimes::new().set_modified(c_time))
+            .expect("new marker time sets");
+        watcher.next_removed_check = std::time::Instant::now();
+        assert!(
+            watcher.reload_requested(),
+            "new request after rollback must be taken"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn reload_watcher_keeps_pid_when_initial_path_returns() {
         let temp = tempfile::tempdir().expect("tempdir creates");
         let runtime = temp.path().join("runtime");
@@ -2095,22 +2177,72 @@ mod tests {
         let runtime = temp.path().join("runtime");
         let moved_pid_dir = temp.path().join("moved-pids");
         let mut watcher = watcher_for_runtime(&runtime);
+        let pid_file = runtime
+            .join(super::PID_DIR_NAME)
+            .join(std::process::id().to_string());
+        let original_inode = std::fs::metadata(&pid_file)
+            .expect("registered pid file stats")
+            .ino();
+        let writer_ran = std::rc::Rc::new(std::cell::Cell::new(false));
         std::fs::rename(runtime.join(super::PID_DIR_NAME), &moved_pid_dir)
             .expect("pid directory moves aside");
         std::fs::remove_dir_all(&runtime).expect("runtime directory removes");
         std::fs::create_dir(&runtime).expect("replacement runtime creates");
         std::fs::rename(&moved_pid_dir, runtime.join(super::PID_DIR_NAME))
             .expect("pid directory moves into replacement");
+        super::set_private_file_step_hook_for_test({
+            let writer_ran = std::rc::Rc::clone(&writer_ran);
+            move || writer_ran.set(true)
+        });
+        watcher.next_removed_check = std::time::Instant::now();
+
+        let reload_requested = watcher.reload_requested();
+        super::clear_private_file_step_hook_for_test();
+        assert!(!reload_requested);
+        assert!(!watcher.runtime_removed, "recovery must commit");
+        assert!(
+            !writer_ran.get(),
+            "recovery must reuse the published pid file"
+        );
+        assert!(
+            pid_file.is_file(),
+            "registered pid file must remain after recovery"
+        );
+        assert_eq!(
+            std::fs::metadata(&pid_file)
+                .expect("registered pid file stats after recovery")
+                .ino(),
+            original_inode,
+            "recovery must keep the same pid file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_recovery_removes_a_new_pid_file_before_retry() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let mut watcher = watcher_for_runtime(&runtime);
+        std::fs::remove_dir_all(&runtime).expect("runtime directory removes");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("reload marker writes in replacement runtime");
+        let pid_file = runtime
+            .join(super::PID_DIR_NAME)
+            .join(std::process::id().to_string());
+        super::fail_next_private_file_after_create_for_test();
         watcher.next_removed_check = std::time::Instant::now();
 
         assert!(!watcher.reload_requested());
+        assert!(watcher.runtime_removed);
         assert!(
-            runtime
-                .join(super::PID_DIR_NAME)
-                .join(std::process::id().to_string())
-                .is_file(),
-            "registered pid file must remain after recovery"
+            !pid_file.exists(),
+            "failed recovery must remove the pid file it created"
         );
+
+        watcher.next_reopen_attempt = std::time::Instant::now();
+        assert!(watcher.reload_requested());
+        assert!(!watcher.runtime_removed, "retry must commit");
+        assert!(pid_file.is_file(), "retry must publish the pid file");
     }
 
     #[cfg(unix)]
