@@ -2,6 +2,18 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Since 1.2.0, when more than one rule hit a bounded regex match error in a
+  `profiles test` fixture, the command named only the first and stopped before
+  writing the rendered bytes from the operation that found it or anything
+  later. It now writes the whole rendered fixture, then fails once and names
+  each rule once in rule order with the same message a session uses. A match
+  error still switches that rule off for the rest of the fixture, and a line
+  longer than 64 KiB is still split across fixture chunks.
+
 ## 1.6.4 - 2026-12-02
 
 ### Security
