@@ -1442,7 +1442,7 @@ impl ProfileRuntime {
         }
         let prefix = self.last_output_line.to_ascii_lowercase();
         let ending = String::from_utf8_lossy(&complete[..end]).to_ascii_lowercase();
-        (!close_markers_after(&prefix, &ending).is_empty()).then_some(prefix)
+        (!close_markers_after(&prefix, &ending).0.is_empty()).then_some(prefix)
     }
 
     fn observe_released_output(
@@ -1476,6 +1476,7 @@ impl ProfileRuntime {
             return None;
         }
 
+        let starts_at_line_start = self.last_output_line.is_empty();
         match text.rfind(is_line_terminator) {
             Some(end) => {
                 if self.line_start_prompt.is_none() {
@@ -1512,6 +1513,7 @@ impl ProfileRuntime {
                                 force_profile_detection: context.force_profile_detection,
                                 ..ReleasedOutputContext::PLAIN
                             },
+                            true,
                             store,
                         );
                         if next.is_some() {
@@ -1523,7 +1525,7 @@ impl ProfileRuntime {
             }
             return decision.transition;
         }
-        self.observe_output_after_exits(visible_output, &text, context, store)
+        self.observe_output_after_exits(visible_output, &text, context, starts_at_line_start, store)
     }
 
     /// Telnet's quit, the close markers and profile detection, for output
@@ -1533,6 +1535,7 @@ impl ProfileRuntime {
         visible_output: &[u8],
         text: &str,
         context: ReleasedOutputContext,
+        starts_at_line_start: bool,
         store: &ProfileStore,
     ) -> Option<Vec<String>> {
         if self.telnet_quit_confirmed(visible_output) {
@@ -1556,8 +1559,8 @@ impl ProfileRuntime {
             return None;
         }
 
-        let text_lower = text.to_ascii_lowercase();
-        let mut close_markers = if context.first_line_is_ordinary {
+        let mut text_lower = text.to_ascii_lowercase();
+        let (mut close_markers, first_from_end) = if context.first_line_is_ordinary {
             text_lower
                 .find(is_line_terminator)
                 .map(|end| close_markers_after("", &text_lower[end + 1..]))
@@ -1568,18 +1571,28 @@ impl ProfileRuntime {
                 &text_lower,
             )
         };
+        let mut paid_line = None;
         if !close_markers.is_empty() {
-            // The close line of an exit whose `logout` came in an earlier
-            // read ends nothing more, whichever host it names, as in one
-            // read. It can still be evidence as in any later read: unless
-            // a later marker in this read returns first, the detection pass
-            // below scans the read, that line included, and then drops the
-            // complete lines.
+            // An owed close removes just its own pending text. Earlier
+            // detector decisions stand, including an intervening switch.
             let close_line_due = self
                 .logout_close_due
                 .take()
                 .is_some_and(|wait| wait.generation() == self.stack_generation);
             if close_line_due && close_markers[0].kind != CloseMarkerKind::Logout {
+                paid_line = first_from_end.and_then(|distance| {
+                    let end = text.rfind(is_line_terminator)? + 1;
+                    let (start, continued) = match end.checked_sub(distance) {
+                        // A window clear can expose a close-shaped suffix
+                        // of an ordinary physical line.
+                        Some(0) if !starts_at_line_start => return None,
+                        Some(start) => (start, false),
+                        None if context.marker_prefix.is_some() => (0, true),
+                        None => return None,
+                    };
+                    let len = physical_line_end(&text.as_bytes()[start..])?;
+                    Some((start..start + len, continued))
+                });
                 close_markers.remove(0);
             }
             let pending_match = self.pending_remote.as_ref().and_then(|pending| {
@@ -1665,6 +1678,27 @@ impl ProfileRuntime {
             }
         }
 
+        let paid_line_ended = paid_line.is_some();
+        let filtered;
+        let text = if let Some((span, continued)) = paid_line {
+            if continued {
+                let pending = unterminated_tail(&self.output_window).len();
+                let keep = self.output_window.len() - pending;
+                self.output_window.truncate(keep);
+                self.output_window_lower.truncate(keep);
+                self.output_bytes_since_detection =
+                    self.output_bytes_since_detection.saturating_sub(pending);
+            }
+            // ASCII folding preserves the byte offsets of the decoded line.
+            filtered = [&text[..span.start], &text[span.end..]].concat();
+            if filtered.is_empty() {
+                return None;
+            }
+            text_lower.replace_range(span, "");
+            filtered.as_str()
+        } else {
+            text
+        };
         // Detection can itself return to an ancestor. Commit the scanned
         // bytes only on paths that keep this frame's evidence.
         let mut window = std::mem::take(&mut self.output_window);
@@ -1687,7 +1721,10 @@ impl ProfileRuntime {
             return None;
         }
 
-        if !context.force_profile_detection && !self.should_detect_profiles(text) {
+        if !context.force_profile_detection
+            && !paid_line_ended
+            && !self.should_detect_profiles(text)
+        {
             self.output_window = window;
             self.output_window_lower = window_lower;
             return None;
@@ -3029,30 +3066,44 @@ fn trim_to_recent_chars(text: &mut String, limit: usize) {
 // Scan the same complete-line horizon as the joined strings, without
 // storing marker-only bytes in either profile window. Keep a byte before
 // the horizon so a clipped leading line cannot become a marker.
-fn close_markers_after(prefix: &str, text: &str) -> Vec<ObservedCloseMarker> {
+fn close_markers_after(prefix: &str, text: &str) -> (Vec<ObservedCloseMarker>, Option<usize>) {
     let Some(end) = text.rfind(is_line_terminator) else {
-        return observed_close_markers(recent_complete_lines(prefix, CLOSE_MARKER_WINDOW_LIMIT));
+        return (
+            observed_close_markers(recent_complete_lines(prefix, CLOSE_MARKER_WINDOW_LIMIT)),
+            None,
+        );
     };
     let complete = &text[..=end];
     if prefix.is_empty() || complete.len() > CLOSE_MARKER_WINDOW_LIMIT {
-        return observed_close_markers(recent_complete_lines(complete, CLOSE_MARKER_WINDOW_LIMIT));
+        return scan_close_markers(recent_complete_lines(complete, CLOSE_MARKER_WINDOW_LIMIT));
     }
     let prefix = recent_chars(prefix, CLOSE_MARKER_WINDOW_LIMIT + 4);
     let mut joined = String::with_capacity(prefix.len() + complete.len());
     joined.push_str(prefix);
     joined.push_str(complete);
-    observed_close_markers(recent_complete_lines(&joined, CLOSE_MARKER_WINDOW_LIMIT))
+    scan_close_markers(recent_complete_lines(&joined, CLOSE_MARKER_WINDOW_LIMIT))
 }
 
 fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
+    scan_close_markers(text).0
+}
+
+// Distance from the first matched physical line's start to the end of
+// this scan survives clipping the head or prepending a previous read.
+fn scan_close_markers(text: &str) -> (Vec<ObservedCloseMarker>, Option<usize>) {
     // Anchored to whole-line teardown shapes so benign output that merely
     // mentions these words (e.g. a log line "... connection to X closed and
     // reopened") does not pop a still-live remote profile. The caller passes
     // lowercased text.
-    text.split(is_line_terminator)
+    let mut first_from_end = None;
+    let mut remaining = text.len();
+    let markers = text
+        .split_inclusive(is_line_terminator)
         .filter_map(|line| {
+            let distance = remaining;
+            remaining -= line.len();
             let line = line.trim();
-            if line == "logout" {
+            let marker = if line == "logout" {
                 Some(ObservedCloseMarker {
                     kind: CloseMarkerKind::Logout,
                     target: None,
@@ -3111,9 +3162,12 @@ fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
                 })
             } else {
                 None
-            }
+            }?;
+            first_from_end.get_or_insert(distance);
+            Some(marker)
         })
-        .collect()
+        .collect();
+    (markers, first_from_end)
 }
 
 /// The bounded unterminated last line when it can still become a close marker.
@@ -5397,6 +5451,144 @@ mod tests {
     }
 
     #[test]
+    fn paid_close_evidence_keeps_a_line_continued_after_a_window_clear() {
+        let store = ProfileStore::builtin();
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        // The switch clears its window, but the next read continues the
+        // physical prompt line. It is not a whole close line in that read.
+        assert_eq!(
+            later_read_states(
+                &mut runtime,
+                &store,
+                &[
+                    b"logout\r",
+                    b"\nCisco IOS Software\r\nlab@sw1> ",
+                    b"Connection to arubaos-cx-1 closed.\r\n"
+                ],
+            ),
+            ["1:juniper", "1:cisco", "1:arubacx"],
+        );
+    }
+
+    #[test]
+    fn paid_close_evidence_excludes_only_the_marker_that_paid() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh sw1");
+        // Only the first of two eligible closes pays. A marker outside
+        // the scan horizon also remains ordinary detector evidence.
+        let first = "Connection to pan-os-1 closed.\r\nConnection to junos-sw1 closed.\r\n";
+        let clipped = format!(
+            "Connection to junos-sw1 closed.\r\n{}\r\nConnection to pan-os-1 closed.\r\n",
+            "x".repeat(260)
+        );
+        for read in [first, &clipped] {
+            assert_eq!(
+                later_read_states(
+                    &mut initial.clone(),
+                    &store,
+                    &[b"logout\r\n", read.as_bytes()]
+                ),
+                ["0:linux-unix", "1:juniper"]
+            );
+        }
+    }
+
+    #[test]
+    fn paid_close_evidence_keeps_a_banner_next_to_a_split_marker() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh sw1");
+        let states = later_read_states(
+            &mut initial.clone(),
+            &store,
+            &[
+                b"logout\r\n",
+                b"Connection to junos-sw1",
+                b" closed.\r\nCisco IOS Software\r\n",
+            ],
+        );
+        // A paid line contributes no pending keyword to this pass. The
+        // separate later Cisco banner supplies the same switch on its own.
+        assert_eq!(states, ["0:linux-unix", "0:linux-unix", "1:cisco"]);
+    }
+
+    #[test]
+    fn paid_close_evidence_does_not_identify_a_device_at_local() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh junos-sw1");
+        // Rule: a whole line that pays the debt has the same device
+        // evidence as an empty read. Ordinary later output still counts.
+        for close in [
+            "Connection to junos-sw1 closed.\r\n",
+            "Shared connection to ios-xe-1 closed.\r",
+            "Connection to Cisco IOS Software closed.\n",
+        ] {
+            let states = later_read_states(
+                &mut initial.clone(),
+                &store,
+                &[
+                    b"logout\r\n",
+                    close.as_bytes(),
+                    b"test\r\n",
+                    b"backup of junos-sw1 done\r\n",
+                ],
+            );
+            assert_eq!(
+                states,
+                ["0:linux-unix", "0:linux-unix", "0:linux-unix", "1:juniper"],
+                "{close:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn paid_close_evidence_preserves_surrounding_later_evidence() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh junos-sw1");
+        // Removing the one paid line leaves the genuine Cisco banner,
+        // before or after it, exactly as on the marker-free control.
+        for (before, after) in [
+            ("Cisco IOS Software\r\n", "ordinary\r\n"),
+            ("ordinary\r\n", "Cisco IOS Software\r\n"),
+        ] {
+            for marker in ["", "Connection to junos-sw1 closed.\r\n"] {
+                let read = format!("{before}{marker}{after}");
+                let states = later_read_states(
+                    &mut initial.clone(),
+                    &store,
+                    &[b"logout\r\n", read.as_bytes()],
+                );
+                assert_eq!(states, ["0:linux-unix", "1:cisco"], "{read:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn paid_close_evidence_drops_a_pending_split_marker_and_honors_a_cancelled_wait() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh junos-sw1");
+        // The split line pays the same debt as a whole marker. A key
+        // before the line starts cancels the wait, so that line pays nothing.
+        let mut split = initial.clone();
+        let states = later_read_states(
+            &mut split,
+            &store,
+            &[b"logout\r\n", b"Con", b"nection to junos-sw1 closed.\r\n"],
+        );
+        assert_eq!(states, ["0:linux-unix", "0:linux-unix", "0:linux-unix"]);
+        let mut cancelled = initial;
+        cancelled.observe_output(b"logout\r\n", &store);
+        cancelled.observe_input(b"x");
+        assert_eq!(
+            later_read_states(
+                &mut cancelled,
+                &store,
+                &[b"Connection to junos-sw1 closed.\r\n"]
+            ),
+            ["1:juniper"]
+        );
+    }
+
+    #[test]
     fn marker_tail_an_exit_read_contributes_no_banner_bytes() {
         let store = ProfileStore::builtin();
         let three_juniper_frames = || {
@@ -5812,8 +6004,9 @@ mod tests {
     }
 
     // Every byte of every later read is evidence, in order, however the later
-    // reads are cut: with every exit and close line in the first read, the
-    // rest cut once more ends as the rest in one read.
+    // reads are cut (an owed close line that pays its `logout` is the one
+    // exception): with every exit and close line in the first read, the rest
+    // cut once more ends as the rest in one read.
     #[test]
     fn later_reads_end_alike_however_they_are_cut_after_the_exits() {
         let store = ProfileStore::builtin();
