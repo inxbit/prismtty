@@ -1171,7 +1171,8 @@ impl ProfileRuntime {
             let rest = &visible_output[rest_from..];
             if kept.is_empty() {
                 // The line outgrew the close line window: it is skipped up to
-                // its end.
+                // its end. A prompt or vendor signal on that same physical
+                // line is skipped too.
                 if line_end.is_none() {
                     self.logout_close_partial = Some(kept);
                     return None;
@@ -1221,6 +1222,44 @@ impl ProfileRuntime {
             // whole, with what follows it.
             line.push_str(&String::from_utf8_lossy(rest));
             return self.observe_output_inner(line.as_bytes(), store);
+        }
+
+        if self.logout_close_due == Some(self.stack_generation) {
+            let unfinished_from = visible_output
+                .iter()
+                .rposition(|byte| matches!(byte, b'\r' | b'\n'))
+                .map_or(0, |end| end + 1);
+            let unfinished = String::from_utf8_lossy(&visible_output[unfinished_from..]);
+            let unfinished_lower = unfinished.to_ascii_lowercase();
+            if let Some(candidate) =
+                unterminated_line_that_can_become_close_marker(&unfinished_lower)
+            {
+                let kept = if candidate.is_empty() {
+                    String::new()
+                } else {
+                    unfinished.into_owned()
+                };
+                let first_transition = if unfinished_from == 0 {
+                    None
+                } else {
+                    self.observe_output_inner(&visible_output[..unfinished_from], store)
+                };
+                if self.logout_close_due == Some(self.stack_generation)
+                    && self.logout_close_partial.is_none()
+                {
+                    self.logout_close_partial = Some(kept);
+                    self.last_output_line.clear();
+                    return first_transition;
+                }
+
+                let before_rest = self.transition_state();
+                let next_transition =
+                    self.observe_output_inner(&visible_output[unfinished_from..], store);
+                if next_transition.is_some() {
+                    self.transition_rollback = Some(before_rest);
+                }
+                return next_transition.or(first_transition);
+            }
         }
 
         let text = String::from_utf8_lossy(visible_output);
@@ -2252,8 +2291,8 @@ impl ProfileRuntime {
                 .is_some_and(|marker| marker.kind != CloseMarkerKind::Logout)
             {
                 later = &later[1..];
-            } else {
-                // A later read may bring it. Another pop here ends the wait.
+            } else if later.is_empty() {
+                // A later read may bring the close line.
                 self.logout_close_due = Some(self.stack_generation);
                 if let Some(unfinished_close) = unfinished_close {
                     self.logout_close_partial = Some(unfinished_close);
@@ -2702,7 +2741,7 @@ fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
 }
 
 /// The bounded unterminated last line when it can still become a close marker.
-/// `logout` is deliberately absent: a second one starts another exit.
+/// A saved `logout` is read as the next exit once its line is complete.
 fn unterminated_line_that_can_become_close_marker(text: &str) -> Option<&str> {
     let unfinished = text.rsplit(is_line_terminator).next().unwrap_or(text);
     let line = unfinished.trim_start();
@@ -2721,16 +2760,18 @@ fn unterminated_line_that_can_become_close_marker(text: &str) -> Option<&str> {
         "terminating...",
         "thanks for using picocom",
     ];
-    let possible = CLOSE_LINE_STARTS
-        .iter()
-        .any(|start| start.starts_with(line) || line.starts_with(start));
+    let possible_logout = "logout".starts_with(line) || line.trim_end() == "logout";
+    let possible = possible_logout
+        || CLOSE_LINE_STARTS
+            .iter()
+            .any(|start| start.starts_with(line) || line.starts_with(start));
     if !possible {
         return None;
     }
     if unfinished.len() > CLOSE_MARKER_WINDOW_LIMIT {
         Some("")
     } else {
-        Some(line)
+        Some(unfinished)
     }
 }
 
@@ -4248,6 +4289,32 @@ mod tests {
         }
     }
 
+    fn assert_every_three_read_partition_matches_whole(
+        store: &ProfileStore,
+        case: &str,
+        initial: &ProfileRuntime,
+        output: &str,
+    ) {
+        let bytes = output.as_bytes();
+        let mut whole = initial.clone();
+        whole.observe_output(bytes, store);
+        let expected = (whole.stack_len(), whole.active_profiles());
+
+        for first in 0..=bytes.len() {
+            for second in first..=bytes.len() {
+                let mut split = initial.clone();
+                split.observe_output(&bytes[..first], store);
+                split.observe_output(&bytes[first..second], store);
+                split.observe_output(&bytes[second..], store);
+                assert_eq!(
+                    (split.stack_len(), split.active_profiles()),
+                    expected,
+                    "{case}, cuts at bytes {first} and {second}"
+                );
+            }
+        }
+    }
+
     #[test]
     fn teardown_final_state_does_not_depend_on_output_read_boundaries() {
         let store = ProfileStore::builtin();
@@ -4295,13 +4362,50 @@ mod tests {
             1,
             &["generic", "juniper"],
         );
-        // Main already loses a partial close line after an earlier marker
-        // popped a frame. The different-host plain and shared sequences, both
-        // two-exit sequences, and the three-frame sequence therefore have
-        // pre-existing cut-dependent results. Keep them out of this invariant
-        // rather than widening this change. The scoped every-cut tests below
-        // stop before the outer close line and cover this branch's partial
-        // child close.
+        // The different-host plain and shared sequences and both two-exit
+        // sequences have cut-dependent results on main. In the three-frame
+        // sequence, cuts 10 through 16 inside the second `logout` were added
+        // by round three and are covered below; its other differing cuts
+        // predate that round. Keep those broader cases out of this invariant.
+    }
+
+    #[test]
+    fn teardown_final_state_matches_one_read_across_every_three_read_partition() {
+        let store = ProfileStore::builtin();
+        let same_host = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        for (case, output) in [
+            (
+                "one plain ssh exit to the same host",
+                "logout\r\nConnection to sw1 closed.\r\n",
+            ),
+            (
+                "one shared ssh exit to the same host",
+                "logout\r\nShared connection to sw1 closed.\r\n",
+            ),
+            (
+                "one bracketed ssh exit to the same host",
+                "logout\r\n[Connection to sw1 closed by foreign host]\r\n",
+            ),
+            (
+                "a short unrelated line before the ssh close",
+                "logout\r\ns\r\nConnection to sw1 closed.\r\n",
+            ),
+            (
+                "a longer unrelated line before the ssh close",
+                "logout\r\nstatus\r\nConnection to sw1 closed.\r\n",
+            ),
+            ("a parent prompt after logout", "logout\r\nlab@sw1> "),
+        ] {
+            assert_every_three_read_partition_matches_whole(&store, case, &same_host, output);
+        }
+
+        let nested_telnet = juniper_then_cisco(&store, "telnet", "router-a", "core-sw");
+        assert_every_three_read_partition_matches_whole(
+            &store,
+            "one nested telnet exit",
+            &nested_telnet,
+            "logout\r\nConnection closed by foreign host.\r\n",
+        );
     }
 
     #[test]
@@ -4358,6 +4462,50 @@ mod tests {
             split.stack.last().map(|frame| frame.prompt_seen),
             Some(true)
         );
+    }
+
+    #[test]
+    fn every_cut_inside_a_second_logout_unwinds_all_three_connections() {
+        let store = ProfileStore::builtin();
+        let mut initial = juniper_in_juniper(&store, "ssh router-a", "ssh router-b");
+        initial.observe_input(b"ssh router-c\r");
+        initial.observe_output(b"Cisco IOS Software\n", &store);
+        initial.accept_transition();
+        for (case, output, last_cut) in [
+            (
+                "plain logout",
+                concat!(
+                    "logout\r\n",
+                    "logout\r\n",
+                    "Connection to router-b closed.\r\n",
+                    "Connection to router-a closed.\r\n"
+                ),
+                16,
+            ),
+            (
+                "logout with trailing space",
+                concat!(
+                    "logout\r\n",
+                    "logout \r\n",
+                    "Connection to router-b closed.\r\n",
+                    "Connection to router-a closed.\r\n"
+                ),
+                17,
+            ),
+        ] {
+            for cut in 9..=last_cut {
+                let mut runtime = initial.clone();
+                runtime.observe_output(&output.as_bytes()[..cut], &store);
+                runtime.observe_output(&output.as_bytes()[cut..], &store);
+
+                assert_eq!(runtime.stack_len(), 0, "{case}, cut at byte {cut}");
+                assert_eq!(
+                    runtime.active_profiles(),
+                    names(&["generic", "linux-unix"]),
+                    "{case}, cut at byte {cut}"
+                );
+            }
+        }
     }
 
     // If the read ends inside a possible close line, later input ends only the
@@ -4447,6 +4595,7 @@ mod tests {
         for prompt in [
             "sw1> ",
             "cab@sw1> ",
+            "  cab@sw1> ",
             "lab@sw1> ",
             "tab@sw1> ",
             "[lab@sw1 ~]$ ",
@@ -4505,6 +4654,62 @@ mod tests {
         );
         assert_eq!(runtime.stack_len(), 1);
         assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+    }
+
+    fn assert_new_partial_close_survives_profile_detection(
+        store: &ProfileStore,
+        parent: &str,
+        child: &str,
+        earlier_kept_line: bool,
+    ) {
+        let output = format!(
+            concat!(
+                "logout\r\n",
+                "Cisco IOS Software\r\n",
+                "Connection to {} closed.\r\n",
+                "Connection to {} closed.\r\n"
+            ),
+            child, parent
+        );
+        let mut whole = juniper_then_cisco(store, "ssh", parent, child);
+        whole.observe_output(output.as_bytes(), store);
+        let expected = (whole.stack_len(), whole.active_profiles());
+        assert_eq!(expected, (0, names(&["generic", "linux-unix"])));
+
+        let first_read = if earlier_kept_line {
+            "logout\r\nC"
+        } else {
+            "logout\r\n"
+        };
+        let banner_start = if earlier_kept_line { "isco" } else { "Cisco" };
+        let second_read = format!("{banner_start} IOS Software\r\nConnection to {child} clo");
+        let parent_close = format!("Connection to {parent} closed.\r\n");
+        let mut runtime = juniper_then_cisco(store, "ssh", parent, child);
+        runtime.observe_output(first_read.as_bytes(), store);
+        runtime.observe_output(second_read.as_bytes(), store);
+        runtime.observe_output(b"sed.\r\n", store);
+        runtime.observe_output(parent_close.as_bytes(), store);
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            expected,
+            "{parent} > {child}"
+        );
+    }
+
+    #[test]
+    fn a_new_partial_close_survives_after_a_kept_line_is_released() {
+        let store = ProfileStore::builtin();
+        for (parent, child) in [("sw1", "sw1"), ("router-a", "sw1")] {
+            assert_new_partial_close_survives_profile_detection(&store, parent, child, true);
+        }
+    }
+
+    #[test]
+    fn a_new_partial_close_survives_without_an_earlier_kept_line() {
+        let store = ProfileStore::builtin();
+        for (parent, child) in [("sw1", "sw1"), ("router-a", "sw1")] {
+            assert_new_partial_close_survives_profile_detection(&store, parent, child, false);
+        }
     }
 
     #[test]
