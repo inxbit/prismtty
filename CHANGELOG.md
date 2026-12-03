@@ -17,10 +17,13 @@ All notable changes to PrismTTY are documented here.
   rule could take PrismTTY to about 186 MB before the depth limit stopped it,
   and the same rule now stops at about 14 MB. The heap limit is for one match
   of one rule. A rule that colors its whole match and runs without the JIT
-  compiler keeps the memory of its largest match for as long as its rules stay
-  loaded, so a rule file made of many such rules can still hold a lot of
-  memory: about 2 GB was measured with 470 rules, inside the limits of 512
-  rules and 256 KiB of patterns, before and after this change.
+  compiler also kept the memory of its largest match for as long as its rules
+  stayed loaded, so a rule file made of many such rules held it many times
+  over: about 2 GB was measured with 470 rules, inside the limits of 512 rules
+  and 256 KiB of patterns. Such a rule, and one the JIT compiler refuses, now
+  frees that memory each time it has searched a piece of output, and the same
+  file peaked at about 25 MB. Rules that run with the JIT compiler are
+  searched as before.
 
 ### Fixed
 
