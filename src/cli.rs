@@ -129,7 +129,7 @@ pub fn run() -> ExitCode {
     match run_inner(std::env::args_os().skip(1).collect()) {
         Ok(code) => code,
         // `| head` or quitting `less` ends a pipeline; it is not an error worth
-        // a message. PTY mode has already reaped the child by this point.
+        // a message. PTY mode has already attempted bounded child cleanup.
         Err(CliError::Io(error)) if error.kind() == io::ErrorKind::BrokenPipe => {
             ExitCode::from(BROKEN_PIPE_EXIT_STATUS)
         }

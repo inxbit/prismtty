@@ -147,6 +147,9 @@ thread_local! {
 static FAILED_THREAD_CHILD_PID: AtomicI32 = AtomicI32::new(-1);
 
 #[cfg(test)]
+const FAILED_THREAD_CHILD_PID_FILE: &str = "PRISMTTY_FAILED_THREAD_CHILD_PID_FILE";
+
+#[cfg(test)]
 fn fail_thread_start(start: ThreadStart) {
     THREAD_START_FAILURE.with(|failure| {
         assert!(
@@ -172,7 +175,28 @@ fn spawn_thread_at(
         }
     });
     if fail {
-        FAILED_THREAD_CHILD_PID.store(FORWARD_CHILD_PID.load(Ordering::SeqCst), Ordering::SeqCst);
+        let child_pid = FORWARD_CHILD_PID.load(Ordering::SeqCst);
+        FAILED_THREAD_CHILD_PID.store(child_pid, Ordering::SeqCst);
+        if child_pid > 0 {
+            if let Some(path) = std::env::var_os(FAILED_THREAD_CHILD_PID_FILE) {
+                // Persist the exact pid before the injected error so the parent can clean it up
+                // even if the isolated probe later panics, hangs, or is killed.
+                if let Err(error) = std::fs::write(&path, format!("{child_pid}\n")) {
+                    // SAFETY: this test seam owns the exact positive child pid it failed to
+                    // publish. Kill only that pid and reap it before reporting the test error.
+                    let (killed, reaped) = unsafe {
+                        let killed = libc::kill(child_pid, libc::SIGKILL);
+                        let mut status = 0;
+                        let reaped = libc::waitpid(child_pid, &mut status, 0);
+                        (killed, reaped)
+                    };
+                    panic!(
+                        "record wrapped child pid in {}: {error}; kill={killed} waitpid={reaped}",
+                        path.display()
+                    );
+                }
+            }
+        }
         return Err(io::Error::from_raw_os_error(libc::EAGAIN));
     }
     spawn_thread(body)
@@ -7385,8 +7409,10 @@ mod tests {
             .write(true)
             .open(pair.master.tty_name().expect("outer terminal name"))
             .expect("open outer terminal");
-        // SAFETY: this isolated probe has no controlling terminal. The descriptor is the slave
-        // of the PTY it just opened, and dup2 targets its own stdin.
+        // The parent runner keeps this probe in the parent's process group, so it cannot already
+        // be a group leader and setsid can reliably detach it. The descriptor is the slave of the
+        // PTY it just opened, and dup2 targets its own stdin.
+        // SAFETY: this isolated probe has no controlling terminal.
         unsafe {
             assert!(
                 libc::setsid() >= 0,
@@ -7459,6 +7485,150 @@ mod tests {
         (pid, group_gone, reaped)
     }
 
+    fn recorded_thread_failure_child(
+        path: &std::path::Path,
+    ) -> Result<Option<libc::pid_t>, String> {
+        let text = match std::fs::read_to_string(path) {
+            Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("read {}: {error}", path.display())),
+        };
+        let pid = text
+            .trim()
+            .parse::<libc::pid_t>()
+            .map_err(|error| format!("parse {} as a pid: {error}", path.display()))?;
+        if pid <= 0 {
+            return Err(format!("{} contained invalid pid {pid}", path.display()));
+        }
+        Ok(Some(pid))
+    }
+
+    fn exact_process_exists(pid: libc::pid_t) -> Result<bool, std::io::Error> {
+        // SAFETY: signal 0 only queries the exact positive pid validated by the caller.
+        if unsafe { libc::kill(pid, 0) } == 0 {
+            return Ok(true);
+        }
+        let error = std::io::Error::last_os_error();
+        if error.raw_os_error() == Some(libc::ESRCH) {
+            Ok(false)
+        } else {
+            Err(error)
+        }
+    }
+
+    fn clean_failed_thread_probe_child(pid: libc::pid_t) -> String {
+        let before = exact_process_exists(pid);
+        // SAFETY: `pid` is the exact positive wrapped-command pid read from this probe's private
+        // pid file. Always target that pid on failure, even if the first query found it gone, and
+        // never target its process group.
+        let kill_result = if unsafe { libc::kill(pid, libc::SIGKILL) } == 0 {
+            "sent SIGKILL".to_owned()
+        } else {
+            let error = std::io::Error::last_os_error();
+            if error.raw_os_error() == Some(libc::ESRCH) {
+                "SIGKILL found it already gone".to_owned()
+            } else {
+                format!("SIGKILL failed: {error}")
+            }
+        };
+        let until = Instant::now() + Duration::from_secs(5);
+        let after = loop {
+            let state = exact_process_exists(pid);
+            if !matches!(&state, Ok(true)) || Instant::now() >= until {
+                break state;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        format!("pid={pid} before={before:?} {kill_result} after_wait={after:?}")
+    }
+
+    fn assert_thread_start_probe_within(
+        probe: &str,
+        state: &str,
+        limit: Duration,
+        expects_wrapped_child: bool,
+        check: impl FnOnce(&std::process::ExitStatus, &str) -> Result<(), String>,
+    ) {
+        use std::io::Read;
+        use std::os::unix::process::CommandExt;
+
+        let temp = tempfile::tempdir().expect("thread-start probe temp directory");
+        let pid_file = temp.path().join("wrapped-command.pid");
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                &format!("{module}::{probe}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, format!("{probe}:{state}"))
+            .env(super::FAILED_THREAD_CHILD_PID_FILE, &pid_file)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // Keep the probe in the parent's group until its own setsid call. Its pid therefore
+        // cannot already be the process-group id, even if the outer runner leads a group.
+        // SAFETY: getpgrp has no preconditions and only queries the calling process.
+        let parent_process_group = unsafe { libc::getpgrp() };
+        command.process_group(parent_process_group);
+        let mut child = command.spawn().expect("run the thread-start probe");
+        let until = Instant::now() + limit;
+        let mut timed_out = false;
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("poll the thread-start probe") {
+                break status;
+            }
+            if Instant::now() >= until {
+                timed_out = true;
+                let _ = child.kill();
+                break child.wait().expect("reap the timed-out thread-start probe");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        let mut printed = String::new();
+        if let Some(mut out) = child.stdout.take() {
+            let _ = out.read_to_string(&mut printed);
+        }
+        if let Some(mut err) = child.stderr.take() {
+            let _ = err.read_to_string(&mut printed);
+        }
+
+        let recorded = recorded_thread_failure_child(&pid_file);
+        let mut failure = if timed_out {
+            Some(format!("timed out after {limit:?}"))
+        } else {
+            check(&status, &printed).err()
+        };
+        if failure.is_none() {
+            failure = match (&recorded, expects_wrapped_child) {
+                (Ok(Some(pid)), true) => match exact_process_exists(*pid) {
+                    Ok(false) => None,
+                    Ok(true) => Some(format!("recorded wrapped command {pid} is still present")),
+                    Err(error) => Some(format!("query recorded wrapped command {pid}: {error}")),
+                },
+                (Ok(None), true) => Some("probe did not record its wrapped command pid".to_owned()),
+                (Ok(Some(pid)), false) => Some(format!(
+                    "pre-spawn probe unexpectedly recorded child pid {pid}"
+                )),
+                (Ok(None), false) => None,
+                (Err(error), _) => Some(error.clone()),
+            };
+        }
+        if let Some(failure) = failure {
+            let cleanup = match recorded {
+                Ok(Some(pid)) => clean_failed_thread_probe_child(pid),
+                Ok(None) => "no wrapped command pid was recorded".to_owned(),
+                Err(error) => format!("wrapped command pid unavailable: {error}"),
+            };
+            panic!(
+                "thread-start probe {probe} for {state} failed: {failure}; status={status:?} timed_out={timed_out} cleanup=[{cleanup}] output={printed}"
+            );
+        }
+    }
+
     fn setup_fds_are_closed(fds: &[std::sync::atomic::AtomicI32]) -> bool {
         fds.iter().all(|stored| {
             let fd = stored.load(Ordering::SeqCst);
@@ -7491,8 +7661,9 @@ mod tests {
             Ok(_) => panic!("signal watcher start unexpectedly succeeded"),
             Err(error) => error,
         };
+        // This probe checks one handler, the raw-mode pipe slot, and the pipe's two descriptors.
         eprintln!(
-            "would_block={} handlers_restored={} unarmed={} descriptors_closed={}",
+            "would_block={} sigusr1_restored={} pipe_unarmed={} two_descriptors_closed={}",
             error.kind() == std::io::ErrorKind::WouldBlock,
             signal_action(libc::SIGUSR1) == before,
             super::RAW_MODE_SIGNAL_PIPE.write_fd.load(Ordering::SeqCst) == -1,
@@ -7501,18 +7672,23 @@ mod tests {
     }
 
     #[test]
-    fn signal_watcher_failed_start_rolls_back_its_setup() {
-        let (status, printed, timed_out) = run_ending_probe_within(
+    fn signal_watcher_failed_start_restores_one_handler_and_pipe_resources() {
+        assert_thread_start_probe_within(
             "signal_watcher_thread_start_failure_probe",
             "fail signal watcher start",
             Duration::from_secs(10),
-        );
-        assert!(!timed_out && status.success(), "{status:?} {printed}");
-        assert!(
-            printed.contains(
-                "would_block=true handlers_restored=true unarmed=true descriptors_closed=true"
-            ),
-            "{printed}"
+            false,
+            |status, printed| {
+                if !status.success() {
+                    return Err(format!("probe status was {status:?}"));
+                }
+                if !printed.contains(
+                    "would_block=true sigusr1_restored=true pipe_unarmed=true two_descriptors_closed=true",
+                ) {
+                    return Err("one-handler or pipe-resource assertion was false".to_owned());
+                }
+                Ok(())
+            },
         );
     }
 
@@ -7545,15 +7721,22 @@ mod tests {
 
     #[test]
     fn input_worker_failed_start_cleans_child_and_restores_terminal() {
-        let (status, printed, timed_out) = run_ending_probe_within(
+        assert_thread_start_probe_within(
             "input_worker_thread_start_failure_probe",
             "fail input worker start",
             Duration::from_secs(12),
-        );
-        assert!(!timed_out && status.success(), "{status:?} {printed}");
-        assert!(
-            printed.contains("would_block=true group_gone=true reaped=true terminal_restored=true"),
-            "{printed}"
+            true,
+            |status, printed| {
+                if !status.success() {
+                    return Err(format!("probe status was {status:?}"));
+                }
+                if !printed
+                    .contains("would_block=true group_gone=true reaped=true terminal_restored=true")
+                {
+                    return Err("child or terminal assertion was false".to_owned());
+                }
+                Ok(())
+            },
         );
     }
 
@@ -7595,17 +7778,22 @@ mod tests {
 
     #[test]
     fn resize_watcher_failed_start_cleans_child_signal_and_pipe_state() {
-        let (status, printed, timed_out) = run_ending_probe_within(
+        assert_thread_start_probe_within(
             "resize_watcher_thread_start_failure_probe",
             "fail resize watcher start",
             Duration::from_secs(12),
-        );
-        assert!(!timed_out && status.success(), "{status:?} {printed}");
-        assert!(
-            printed.contains(
-                "would_block=true group_gone=true reaped=true terminal_restored=true sigwinch_restored=true unarmed=true descriptors_closed=true"
-            ),
-            "{printed}"
+            true,
+            |status, printed| {
+                if !status.success() {
+                    return Err(format!("probe status was {status:?}"));
+                }
+                if !printed.contains(
+                    "would_block=true group_gone=true reaped=true terminal_restored=true sigwinch_restored=true unarmed=true descriptors_closed=true",
+                ) {
+                    return Err("child, terminal, signal, or pipe assertion was false".to_owned());
+                }
+                Ok(())
+            },
         );
     }
 
@@ -7644,34 +7832,36 @@ mod tests {
         assert_eq!(restored_stdout, 1);
         let error = thread_start_error(result);
         let (_pid, group_gone, reaped) = failed_thread_child_is_gone_and_reaped();
-        let quiet_exit = if error.kind() == std::io::ErrorKind::BrokenPipe {
-            crate::cli::BROKEN_PIPE_EXIT_STATUS
-        } else {
-            1
-        };
+        // This unit-level probe checks the returned BrokenPipe; CLI exit mapping is outside its
+        // scope.
         eprintln!(
-            "quiet_exit={quiet_exit} group_gone={group_gone} reaped={reaped} error={:?}",
+            "group_gone={group_gone} reaped={reaped} error={:?}",
             error.kind(),
         );
     }
 
     #[test]
-    fn stream_error_drain_failed_start_keeps_141_and_cleans_child() {
-        let (status, printed, timed_out) = run_ending_probe_within(
+    fn stream_error_drain_failed_start_keeps_broken_pipe_and_cleans_child() {
+        assert_thread_start_probe_within(
             "stream_error_drain_thread_start_failure_probe",
             "fail stream error drain start",
             Duration::from_secs(12),
-        );
-        assert!(!timed_out && status.success(), "{status:?} {printed}");
-        assert!(
-            printed.contains("quiet_exit=141 group_gone=true reaped=true error=BrokenPipe"),
-            "{printed}"
-        );
-        assert!(
-            !printed.contains("prismtty:")
-                && !printed.contains("Resource temporarily unavailable")
-                && !printed.contains("failed to spawn thread"),
-            "the ignored drain-start failure produced a diagnostic: {printed}"
+            true,
+            |status, printed| {
+                if !status.success() {
+                    return Err(format!("probe status was {status:?}"));
+                }
+                if !printed.contains("group_gone=true reaped=true error=BrokenPipe") {
+                    return Err("BrokenPipe or child-reap assertion was false".to_owned());
+                }
+                if printed.contains("prismtty:")
+                    || printed.contains("Resource temporarily unavailable")
+                    || printed.contains("failed to spawn thread")
+                {
+                    return Err("ignored drain-start failure produced a diagnostic".to_owned());
+                }
+                Ok(())
+            },
         );
     }
 
