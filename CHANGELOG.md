@@ -6,20 +6,27 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
-- In 1.6.7, the first letters of a line that arrived in the same read as the
-  end of a connection could count as device evidence when they could still
-  have begun a close line (`C`, `Connection to `, `l`, or blanks). Joined with
-  the rest of the line from the next read, they could switch the colors: a
-  line `Cisco IOS Software` cut after its `C` opened a Cisco connection, at
-  the local shell too, where 1.6.6 and one read of the same bytes did not.
-  PrismTTY now keeps such letters only to recognize a close line once the
-  line is complete; what arrives in later reads still counts as it arrives.
-  A close line begun this way now also ends its connection when the
-  configuration is reloaded before its rest arrives. Also in 1.6.7, when the
-  parent's prompt confirmed a typed exit, text held from the read of an
-  earlier exit counted as evidence and could open a connection at the local
-  shell. As in 1.6.6, when a banner and another banner or a prompt follow an
-  exit closely, the first one decides.
+- In 1.6.7, output that arrived in the same read as the end of a connection,
+  after it, could count as device evidence when it began a line shaped like
+  a close line (`C`, `Connection to `, `l`, or blanks). Joined with the rest
+  of the line from the next read, it could switch the colors, at the local
+  shell too. A line `Cisco IOS Software` cut after its `C` opened a Cisco
+  connection. So did a close line for another host whose name holds a
+  vendor's name, such as `Connection to Cisco IOS Software closed.`, after a
+  close line, after a `logout`, and after a typed exit. PrismTTY now uses
+  such a start of a line only to recognize a close line once the line is
+  complete, under the usual host rules. Device detection reads what arrives
+  in later reads, as it arrives.
+- Two results follow from the same rule and differ from 1.6.6 as well. When
+  the parent's prompt confirms a typed exit, output after that prompt in the
+  same read is no evidence, as after a close line or a `logout`; 1.6.6 used
+  it at the next read. And a `logout` that is only the end of a longer line
+  begun in the read of an exit (`Connection to ` followed by `logout`) ends
+  nothing, as when the whole line arrives in one read.
+- Unchanged: a profile switch clears an unfinished line that follows it in
+  the same detection pass, and when signals of two devices arrive together,
+  profile priority and the number of prompt sightings decide which colors
+  appear.
 
 ## 1.6.7 - 2026-12-03
 
