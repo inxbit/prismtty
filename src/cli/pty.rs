@@ -7169,6 +7169,13 @@ mod tests {
             holds_within(Duration::from_secs(2), || watcher.failed()),
             "watcher did not report active EOF"
         );
+        // `failed` turns true a moment before the error is stored. The
+        // product's cleanup falls back there and takes the stored error from
+        // `stop`; this probe waits for it.
+        assert!(
+            holds_within(Duration::from_secs(2), || watcher.failure_error().is_some()),
+            "watcher stored no error"
+        );
         let observed = watcher.failure_error().expect("watcher error");
         let returned = super::cleanup_child_on_err::<(), _>(Err(observed), &mut child)
             .expect_err("failure remains an error");
@@ -7176,9 +7183,10 @@ mod tests {
         let restored = super::terminal_attrs(terminal.as_raw_fd()).expect("terminal attrs");
         let cooked = restored.c_lflag & (libc::ICANON | libc::ECHO)
             == terminal_state.original.c_lflag & (libc::ICANON | libc::ECHO);
-        // The cleanup kills the group and reaps its leader. A descendant it
-        // killed leaves the group only when its new parent reaps it; on a
-        // Linux CI runner the group was still there right after the cleanup.
+        // The watcher's failure path kills the group and the cleanup reaps
+        // its leader. Another killed member stays in the group until its new
+        // parent reaps it: on Linux runners it was still there at this point
+        // and gone microseconds later.
         let child_gone = holds_within(Duration::from_secs(2), || {
             !super::process_group_exists(child_pid)
         });
