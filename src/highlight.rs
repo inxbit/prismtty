@@ -70,6 +70,8 @@ const MAX_TENTATIVE_UTF8_SUFFIX_BYTES: usize = 2;
 const PCRE2_JIT_STACK_LIMIT_BYTES: usize = 32 * 1024;
 const PCRE2_MATCH_LIMIT: usize = 100_000;
 const PCRE2_DEPTH_LIMIT: usize = 1_000;
+/// Maximum interpreter heap PCRE2 may use for one match, in KiB.
+const PCRE2_HEAP_LIMIT_KIB: usize = 4 * 1024;
 const MAX_COMPILED_RULES: usize = 512;
 /// Longest visible prompt (ASCII whitespace trimmed) that `looks_like_prompt_tail`
 /// accepts. A prompt candidate end is never ASCII whitespace, so no candidate end
@@ -2744,10 +2746,11 @@ fn compile_rule(
     rule: RuleSpec,
     identities: &mut RuleIdentityRegistry,
 ) -> Result<CompiledRule, HighlightError> {
+    validate_rule_resource_limits(&rule)?;
     let identity = identities.identity_for(&rule);
     let description = rule.description;
     let bounded_pattern = format!(
-        "(*LIMIT_MATCH={PCRE2_MATCH_LIMIT})(*LIMIT_DEPTH={PCRE2_DEPTH_LIMIT}){}",
+        "(*LIMIT_MATCH={PCRE2_MATCH_LIMIT})(*LIMIT_DEPTH={PCRE2_DEPTH_LIMIT})(*LIMIT_HEAP={PCRE2_HEAP_LIMIT_KIB}){}",
         rule.regex
     );
     let regex = RegexBuilder::new()
@@ -2778,6 +2781,54 @@ fn compile_rule(
         style,
         exclusive: rule.exclusive,
     })
+}
+
+fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<(), HighlightError> {
+    let mut rest = rule.regex.as_str();
+    while let Some(after_open) = rest.strip_prefix("(*") {
+        let Some(end) = after_open.find(')') else {
+            break;
+        };
+        let item = &after_open[..end];
+        let (name, value) = item
+            .split_once('=')
+            .map_or((item, None), |(name, value)| (name, Some(value)));
+        let ceiling = match name {
+            "LIMIT_MATCH" => Some(PCRE2_MATCH_LIMIT),
+            "LIMIT_DEPTH" | "LIMIT_RECURSION" => Some(PCRE2_DEPTH_LIMIT),
+            "LIMIT_HEAP" => Some(PCRE2_HEAP_LIMIT_KIB),
+            // A later PCRE2 may add a limit under a new name. One this code
+            // cannot check is refused, not passed through.
+            _ if name.starts_with("LIMIT_") => {
+                return Err(configuration_validation_error(format!(
+                    "rule '{}': the pattern's {name} setting is not a limit PrismTTY can check",
+                    rule.description,
+                )));
+            }
+            _ => None,
+        };
+        if let Some(ceiling) = ceiling {
+            if !value.is_some_and(|value| decimal_digits_at_most(value, ceiling)) {
+                return Err(configuration_validation_error(format!(
+                    "rule '{}': the pattern's {name} setting must be a decimal number no greater than {ceiling}",
+                    rule.description,
+                )));
+            }
+        }
+        rest = &after_open[end + 1..];
+    }
+    Ok(())
+}
+
+fn decimal_digits_at_most(value: &str, ceiling: usize) -> bool {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let significant = value.trim_start_matches('0');
+    significant.is_empty()
+        || significant
+            .parse::<usize>()
+            .is_ok_and(|value| value <= ceiling)
 }
 
 fn configuration_validation_error(message: String) -> HighlightError {
@@ -7275,6 +7326,44 @@ rules:
             .expect("failed rule recorded");
         assert_eq!(failed.description, "bounded pathological rule");
         assert_eq!(failed.count, 1, "failed rule must not be retried");
+    }
+
+    #[test]
+    fn heap_limit_error_quarantines_the_rule_and_records_one_error() {
+        let regex = format!("(*NO_JIT){}(?<r>a(?&r)?b)", "()".repeat(5_000));
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: bounded interpreter heap\n    regex: '{regex}'\n    color: bold\n"
+        ))
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rule compiles");
+        let mut input = vec![b'a'; 400];
+        input.extend(std::iter::repeat_n(b'b', 400));
+        input.push(b'\n');
+
+        let error = highlighter
+            .try_highlight_bytes(&input)
+            .expect_err("the heap limit stops the batch match");
+        assert_eq!(error.description, "bounded interpreter heap");
+        assert!(error.message.contains("heap limit exceeded"), "{error}");
+
+        let mut streaming = StreamingHighlighter::new_with_benchmark(highlighter);
+        let _ = streaming.push(&input);
+        let _ = streaming.push(&input);
+        let failed = streaming
+            .benchmark_report()
+            .expect("benchmark enabled")
+            .first_rule_error()
+            .expect("failed rule recorded");
+
+        assert_eq!(failed.description, "bounded interpreter heap");
+        assert_eq!(failed.count, 1, "failed rule must not be retried");
+        assert!(
+            failed
+                .last
+                .is_some_and(|last| last.contains("heap limit exceeded")),
+            "{:?}",
+            failed.last
+        );
     }
 
     // A rule in UTF mode cannot be searched across a byte that is not UTF-8:

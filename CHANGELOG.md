@@ -4,6 +4,24 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Security
+
+- Since 1.2.0, a rule file could raise PrismTTY's PCRE2 match or depth limit.
+  A rule's own `(*LIMIT_MATCH=...)` or `(*LIMIT_DEPTH=...)` at the start of
+  its pattern came after PrismTTY's, and PCRE2 used the later one. A rule that
+  sets `LIMIT_MATCH`, `LIMIT_DEPTH`, `LIMIT_RECURSION` or `LIMIT_HEAP` above
+  PrismTTY's own limit is now refused when its rules are compiled: at start,
+  and at a reload or a profile switch during a session, which is then ignored
+  while the old rules stay. A lower setting still works. A match that PCRE2
+  runs without its JIT compiler now also has a heap limit of 4,096 KiB: one
+  rule could take PrismTTY to about 186 MB before the depth limit stopped it,
+  and the same rule now stops at about 14 MB. The heap limit is for one match
+  of one rule. A rule that colors its whole match and runs without the JIT
+  compiler keeps the memory of its largest match for as long as its rules stay
+  loaded, so a rule file made of many such rules can still hold a lot of
+  memory: about 2 GB was measured with 470 rules, inside the limits of 512
+  rules and 256 KiB of patterns, before and after this change.
+
 ### Fixed
 
 - After you left a device over a shared ssh connection (OpenSSH's
