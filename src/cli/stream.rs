@@ -590,9 +590,6 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     }
     prepare_layout_state(&mut session, &chunk_filter, &first_chunk);
     session.push(writer, &trace, &first_chunk)?;
-    while let Some(warning) = session.slow_rule_warning() {
-        super::diagnostic(format_args!("{warning}"));
-    }
     if let Some(reason) = should_flush_input_echo(
         input.interactive,
         input.pty_fd,
@@ -604,6 +601,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         trace.log("FLUSH", reason.as_bytes());
         session.flush_input_echo(writer, &trace)?;
     }
+    report_rule_messages(&mut session, writer, &trace, &input)?;
     flush_before_wait(&mut session, writer, &trace, &input)?;
 
     loop {
@@ -637,6 +635,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             if echo_held {
                 trace.log("FLUSH", b"holdback");
                 session.flush_input_echo(writer, &trace)?;
+                report_rule_messages(&mut session, writer, &trace, &input)?;
                 flush_before_wait(&mut session, writer, &trace, &input)?;
             }
         }
@@ -725,9 +724,6 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         }
         prepare_layout_state(&mut session, &chunk_filter, &chunk);
         session.push(writer, &trace, &chunk)?;
-        while let Some(warning) = session.slow_rule_warning() {
-            super::diagnostic(format_args!("{warning}"));
-        }
         if let Some(reason) = should_flush_input_echo(
             input.interactive,
             input.pty_fd,
@@ -739,6 +735,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             trace.log("FLUSH", reason.as_bytes());
             session.flush_input_echo(writer, &trace)?;
         }
+        report_rule_messages(&mut session, writer, &trace, &input)?;
         flush_before_wait(&mut session, writer, &trace, &input)?;
     }
 
@@ -768,9 +765,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     }
     session.finish(writer, &trace)?;
     // A last line with no newline is matched only now.
-    while let Some(warning) = session.slow_rule_warning() {
-        super::diagnostic(format_args!("{warning}"));
-    }
+    report_rule_messages(&mut session, writer, &trace, &input)?;
     writer.flush()?;
     session.report_current();
 
@@ -782,6 +777,24 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         );
     }
 
+    Ok(())
+}
+
+/// Gives every pending rule message after output that caused it is visible.
+fn report_rule_messages<W: Write>(
+    session: &mut HighlightSession<'_>,
+    writer: &mut W,
+    trace: &IoTrace,
+    input: &InputSource,
+) -> Result<(), CliError> {
+    let Some(first) = session.slow_rule_warning() else {
+        return Ok(());
+    };
+    flush_before_wait(session, writer, trace, input)?;
+    super::diagnostic(format_args!("{first}"));
+    while let Some(warning) = session.slow_rule_warning() {
+        super::diagnostic(format_args!("{warning}"));
+    }
     Ok(())
 }
 
@@ -4968,6 +4981,318 @@ mod tests {
         threshold: std::time::Duration,
     ) -> Vec<String> {
         std::iter::from_fn(|| session.slow_rule_warning_at(threshold)).collect()
+    }
+
+    const RULE_MESSAGE_PROBE: &str = "PRISMTTY_RULE_MESSAGE_PROBE";
+    const RULE_MESSAGE_PROBE_DIR: &str = "PRISMTTY_RULE_MESSAGE_PROBE_DIR";
+    const RULE_MESSAGE_TEXT: &str = "rule 'runaway rule' stopped after a bounded regex match error";
+
+    fn rule_message_probe_test_name() -> String {
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        format!("{module}::rule_message_stream_probe")
+    }
+
+    fn write_rule_message_probe_config(dir: &std::path::Path) {
+        std::fs::create_dir_all(dir.join("runtime")).expect("runtime directory creates");
+        std::fs::write(
+            dir.join("rules.yml"),
+            "rules:\n  - description: runaway rule\n    regex: '^(a+)+$'\n    \
+             color: bold\n  - description: colored word\n    regex: '\\bdown\\b'\n    \
+             color: f#ff0000\n",
+        )
+        .expect("probe config writes");
+    }
+
+    fn set_rule_message_reload_marker(path: &std::path::Path, seconds: u64) {
+        use std::io::Write;
+        use std::time::{Duration, SystemTime};
+
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(path)
+            .expect("reload marker opens");
+        (&file)
+            .write_all(seconds.to_string().as_bytes())
+            .expect("reload marker writes");
+        file.set_times(
+            std::fs::FileTimes::new()
+                .set_modified(SystemTime::UNIX_EPOCH + Duration::from_secs(seconds)),
+        )
+        .expect("reload marker time changes");
+    }
+
+    struct RuleMessageProbeReader {
+        mode: String,
+        reads: usize,
+        token: Vec<u8>,
+        recent_input: Option<std::sync::Arc<Mutex<Vec<u8>>>>,
+    }
+
+    impl std::io::Read for RuleMessageProbeReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let bytes = match (self.mode.as_str(), self.reads) {
+                ("idle", 0) => self.token.clone(),
+                ("idle", 1) => {
+                    std::io::stdin().read_exact(&mut [0_u8; 1])?;
+                    Vec::new()
+                }
+                ("read", 0) => b"ready\n".to_vec(),
+                ("read", 1) => self.token.clone(),
+                ("read", 2) => {
+                    std::io::stdin().read_exact(&mut [0_u8; 1])?;
+                    if let Some(recent) = &self.recent_input {
+                        *recent.lock().unwrap() = self.token.clone();
+                    }
+                    self.token.clone()
+                }
+                ("color", 0) => {
+                    let mut line = vec![b'a'; 40];
+                    line.extend_from_slice(b"b down\n");
+                    line
+                }
+                _ => Vec::new(),
+            };
+            self.reads += 1;
+            buffer[..bytes.len()].copy_from_slice(&bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    // Runs only in the isolated test process started by the tests below. Its
+    // stdin is the gate that keeps the next read and EOF from happening before
+    // the parent has inspected this process's stderr.
+    #[test]
+    fn rule_message_stream_probe() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+
+        let Ok(mode) = std::env::var(RULE_MESSAGE_PROBE) else {
+            return;
+        };
+        let dir = std::path::PathBuf::from(
+            std::env::var_os(RULE_MESSAGE_PROBE_DIR).expect("probe directory is set"),
+        );
+        let token = format!("{}b", "a".repeat(40)).into_bytes();
+        let recent_input = (mode == "read").then(|| std::sync::Arc::new(Mutex::new(token.clone())));
+        let reader = RuleMessageProbeReader {
+            mode: mode.clone(),
+            reads: 0,
+            token,
+            recent_input: recent_input.clone(),
+        };
+        let options = crate::cli::args::Options {
+            config: Some(dir.join("rules.yml")),
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            ..Default::default()
+        };
+        let prepared = super::prepare_session(&options, true).expect("session prepares");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+
+        let pty = (mode != "color").then(|| nix::pty::openpty(None, None).expect("openpty"));
+        let pty_fd = pty.as_ref().map(|pty| pty.master.as_raw_fd());
+        let holdback: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = match mode.as_str() {
+            "idle" => Some(std::sync::Arc::new(|| true)),
+            "read" => Some(std::sync::Arc::new(|| {
+                panic!("the read-triggered echo must not reach the idle holdback")
+            })),
+            _ => None,
+        };
+        let input = super::InputSource {
+            interactive: true,
+            pty_fd,
+            idle_fd: pty_fd,
+            recent_input,
+            terminal: None,
+            holdback,
+        };
+        let reload_watcher = (mode == "read").then(super::super::runtime::ReloadWatcher::new);
+
+        if mode == "color" {
+            let stdout = std::io::stdout();
+            let mut writer = std::io::BufWriter::new(stdout.lock());
+            super::highlight_stream(
+                reader,
+                &mut writer,
+                prepared,
+                input,
+                reload_watcher,
+                trace,
+                None,
+            )
+            .expect("highlight stream succeeds");
+            writer.flush().expect("probe stdout flushes");
+        } else {
+            super::highlight_stream(
+                reader,
+                &mut Vec::new(),
+                prepared,
+                input,
+                reload_watcher,
+                trace,
+                None,
+            )
+            .expect("highlight stream succeeds");
+        }
+    }
+
+    fn run_gated_rule_message_probe(mode: &str) -> (bool, bool, String) {
+        use std::io::{BufRead, BufReader, Write};
+        use std::process::Stdio;
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        let temp = tempfile::tempdir().expect("probe tempdir");
+        write_rule_message_probe_config(temp.path());
+        let reload_marker = temp.path().join("runtime/reload");
+        if mode == "read" {
+            set_rule_message_reload_marker(&reload_marker, 100);
+        }
+
+        let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                &rule_message_probe_test_name(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RULE_MESSAGE_PROBE, mode)
+            .env(RULE_MESSAGE_PROBE_DIR, temp.path())
+            .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("probe starts");
+        let stderr = child.stderr.take().expect("probe stderr");
+        let (line_tx, line_rx) = mpsc::channel();
+        let stderr_reader = std::thread::spawn(move || {
+            let mut all = String::new();
+            for line in BufReader::new(stderr).lines() {
+                let line = line.expect("probe stderr reads");
+                all.push_str(&line);
+                all.push('\n');
+                let _ = line_tx.send(line);
+            }
+            all
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut warning_before_gate = false;
+        while Instant::now() < deadline {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            match line_rx.recv_timeout(remaining) {
+                Ok(line) if line.contains(RULE_MESSAGE_TEXT) => {
+                    warning_before_gate = true;
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => break,
+            }
+        }
+        let running_before_gate = child.try_wait().expect("probe status polls").is_none();
+        if mode == "read" {
+            set_rule_message_reload_marker(&reload_marker, 200);
+        }
+        let mut gate = child.stdin.take().expect("probe gate");
+        let gate_result = gate.write_all(b"g");
+        drop(gate);
+        let status = child.wait().expect("probe exits");
+        let stderr = stderr_reader.join().expect("stderr reader joins");
+        assert!(gate_result.is_ok(), "probe gate did not open: {stderr}");
+        assert!(status.success(), "probe failed: {stderr}");
+        (warning_before_gate, running_before_gate, stderr)
+    }
+
+    #[test]
+    fn rule_message_from_idle_echo_is_reported_before_the_stream_reads_again() {
+        let (warning_before_gate, running_before_gate, stderr) =
+            run_gated_rule_message_probe("idle");
+        assert!(
+            running_before_gate,
+            "stream ended before the gate: {stderr}"
+        );
+        assert!(
+            warning_before_gate,
+            "idle echo warning was not written before the gated read: {stderr}"
+        );
+        assert_eq!(stderr.matches(RULE_MESSAGE_TEXT).count(), 1, "{stderr}");
+    }
+
+    #[test]
+    fn rule_message_from_read_echo_is_reported_before_a_successful_reload() {
+        let (warning_before_gate, running_before_gate, stderr) =
+            run_gated_rule_message_probe("read");
+        assert!(
+            running_before_gate,
+            "stream ended before the gate: {stderr}"
+        );
+        assert!(
+            warning_before_gate,
+            "read echo warning was not written before the gated reload: {stderr}"
+        );
+        assert_eq!(
+            stderr.matches(RULE_MESSAGE_TEXT).count(),
+            2,
+            "the reload generation must name the rule again: {stderr}"
+        );
+    }
+
+    #[test]
+    fn rule_message_in_stdin_mode_closes_an_open_color_first() {
+        use std::io::Read;
+        use std::os::fd::FromRawFd;
+        use std::process::Stdio;
+
+        let temp = tempfile::tempdir().expect("probe tempdir");
+        write_rule_message_probe_config(temp.path());
+        let mut fds = [0; 2];
+        // SAFETY: pipe initializes both descriptors, which are each placed
+        // under one File owner immediately.
+        let (mut read_end, write_end) = unsafe {
+            assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe");
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let stderr = write_end.try_clone().expect("pipe write end clones");
+        let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                &rule_message_probe_test_name(),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(RULE_MESSAGE_PROBE, "color")
+            .env(RULE_MESSAGE_PROBE_DIR, temp.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(write_end))
+            .stderr(Stdio::from(stderr))
+            .status()
+            .expect("probe runs");
+        let mut combined = Vec::new();
+        read_end
+            .read_to_end(&mut combined)
+            .expect("combined output reads");
+        assert!(status.success(), "{}", String::from_utf8_lossy(&combined));
+
+        let message = combined
+            .windows(RULE_MESSAGE_TEXT.len())
+            .position(|window| window == RULE_MESSAGE_TEXT.as_bytes())
+            .expect("rule message is present");
+        assert!(
+            combined[..message]
+                .windows(b"\x1b[39m".len())
+                .any(|window| window == b"\x1b[39m"),
+            "the open color was not closed before the message: {}",
+            String::from_utf8_lossy(&combined)
+        );
     }
 
     // A rule that a match error switches off is named once, and each such

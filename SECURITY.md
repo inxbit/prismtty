@@ -63,7 +63,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   rules stay loaded, so many such rules together can still hold a lot of
   memory (about 2 GB was measured with 470 rules, inside the limits of 512
   rules and 256 KiB of patterns). Limit and other runtime match errors are
-  counted in rule telemetry and surfaced once per session.
+  counted in rule telemetry, and each rule a match error switches off is named
+  once between successful reloads.
   These limits are defense in depth, not proof that every accepted pattern is
   cheap: expensive patterns (for example unanchored lookaheads such as
   `(?=.*foo)`) can still consume substantial CPU on long lines. PrismTTY also
