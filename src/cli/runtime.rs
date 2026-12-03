@@ -1780,7 +1780,7 @@ mod tests {
         assert!(!watcher.reload_requested());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn reload_watcher_recovers_when_runtime_is_deleted_during_first_registration() {
         let temp = tempfile::tempdir().expect("tempdir creates");
@@ -1796,7 +1796,7 @@ mod tests {
         assert!(watcher.reload_requested());
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(unix)]
     #[test]
     fn reload_watcher_recovers_when_replacement_is_deleted_during_registration() {
         let temp = tempfile::tempdir().expect("tempdir creates");
