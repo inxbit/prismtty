@@ -25,7 +25,9 @@ All notable changes to PrismTTY are documented here.
   the same host was typed for both connections, or the child's alias resolved
   to it. Telnet's close line names no host. The next close marker is paired
   with that exit until input, a reload, another exit, or a new connection
-  intervenes. A close line already begun before intervening input remains part
+  intervenes. Two `logout` lines in one read now end two connections; before,
+  the second was ignored unless a close line naming the next connection
+  followed. A close line already begun before intervening input remains part
   of the earlier exit when its rest arrives. If the client never prints its
   close line, or a device or program on it printed the `logout`, the next close
   line is taken as the missing one; when that was the outer connection's own
