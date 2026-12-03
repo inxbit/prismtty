@@ -11,7 +11,8 @@ exclude=(
   ':!scripts/privacy-scan.sh'
 )
 
-if git grep --untracked --exclude-standard -n -E "$path_pattern|$host_pattern" -- . "${exclude[@]}"; then
+# Host names ignore case, and so do paths on the default macOS file system.
+if git grep --untracked --exclude-standard -n -i -E "$path_pattern|$host_pattern" -- . "${exclude[@]}"; then
   echo "Sensitive real-world capture marker found. Use synthetic fixtures instead."
   exit 1
 fi
@@ -156,9 +157,15 @@ def outside_documentation_ipv6(*texts):
 # CONTRIBUTING.md asks for generated PNGs to carry their prompt or capture
 # notes in a text chunk. `git grep -I` skips binary files, so the text chunks
 # of PNG files (tEXt, zTXt, iTXt) are read here and go through the same
-# checks. Nothing else in a PNG is read, and a binary file of any other kind
-# is not read at all: megabytes of compressed data or font tables spell
-# addresses by chance.
+# checks. Nothing else in a PNG is read, and WebP images, MP4 and QuickTime
+# files with an ftyp box, TrueType, OpenType and WOFF fonts and archives,
+# known by their first bytes, are not read at all: megabytes of compressed
+# data or font tables spell addresses by chance. Text that begins with those
+# bytes is not read either. Any
+# other file git reads as binary fails the scan, since its addresses would go
+# unread: text with a NUL byte in its first 8000 bytes, as a telnet capture
+# has after a bare carriage return, text in UTF-16, text that .gitattributes
+# marks binary or -diff, and a binary file of a kind not listed here.
 #
 # A PNG is read as untrusted input. A chunk that runs past the end of the
 # file, compressed text that does not end where it should, and anything over
@@ -169,10 +176,27 @@ READ_LIMIT = 32 * 1024 * 1024
 TEXT_LIMIT = 8 * 1024 * 1024
 PIECES_LIMIT = 100_000
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+# The first bytes of the fonts and archives that are not read.
+UNREAD_SIGNATURES = (
+    b"wOF2",  # web font
+    b"wOFF",  # web font
+    b"\x00\x01\x00\x00",  # TrueType font
+    b"true",  # TrueType font
+    b"OTTO",  # OpenType font
+    b"ttcf",  # font collection
+    b"PK\x03\x04",  # zip
+    b"\x1f\x8b",  # gzip
+    b"\xfd7zXZ\x00",  # xz
+    b"\x28\xb5\x2f\xfd",  # zstd
+    b"BZh",  # bzip2
+)
 
 
 def unreadable(path, problem):
-    print(f"{path}: {problem}; the privacy scan cannot check it.")
+    print(
+        f"{path}: {problem}; the privacy scan cannot check it. "
+        "Store it as text, or add its first bytes to UNREAD_SIGNATURES."
+    )
     sys.exit(1)
 
 
@@ -289,7 +313,7 @@ def open_in_repository(root, raw_path):
 # says which file a number belongs to.
 marker_matches = tempfile.TemporaryFile()
 marker_search = subprocess.Popen(
-    ["grep", "-a", "-n", "-E", os.environ["marker_pattern"]],
+    ["grep", "-a", "-n", "-i", "-E", os.environ["marker_pattern"]],
     stdin=subprocess.PIPE,
     stdout=marker_matches,
 )
@@ -310,7 +334,18 @@ for raw_path in binary_paths:
         status = os.fstat(descriptor)
         if not stat.S_ISREG(status.st_mode):
             continue
-        if binary_file.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+        head = binary_file.read(len(PNG_SIGNATURE))
+        if head != PNG_SIGNATURE:
+            head += binary_file.read(4)
+            unread = (
+                head.startswith(UNREAD_SIGNATURES)
+                # A WebP image, an MP4 or QuickTime file.
+                or (head[:4] == b"RIFF" and head[8:12] == b"WEBP")
+                or head[4:8] == b"ftyp"
+            )
+            # An empty file is listed with the binary files: it has no line.
+            if status.st_size > 0 and not unread:
+                unreadable(path, "a file git reads as binary, of a kind the scan does not know")
             continue
         if status.st_size > READ_LIMIT:
             unreadable(path, f"a PNG file larger than {READ_LIMIT} bytes")
