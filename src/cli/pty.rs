@@ -1336,7 +1336,10 @@ const TRANSIENT_EOF_RETRY_MS: libc::c_int = 20;
 struct TransientEofReader<R, E = std::fs::File> {
     inner: R,
     exit_read: E,
-    returned_data: bool,
+    /// Whether data was returned since the last idle report. The stream gets
+    /// one idle turn per quiet episode, like one quiet check on a terminal
+    /// that is not revoked; a stream that never received data gets none.
+    data_since_idle: bool,
     provisional_eof_started: Option<Instant>,
 }
 
@@ -1346,7 +1349,7 @@ impl<R, E> TransientEofReader<R, E> {
         Self {
             inner,
             exit_read,
-            returned_data: false,
+            data_since_idle: false,
             provisional_eof_started: None,
         }
     }
@@ -1361,16 +1364,17 @@ impl<R: Read, E: Read + AsRawFd> Read for TransientEofReader<R, E> {
         loop {
             let read = self.inner.read(buf)?;
             if read != 0 {
-                self.returned_data = true;
+                self.data_since_idle = true;
                 self.provisional_eof_started = None;
                 return Ok(read);
             }
-            let timeout_ms = if self.returned_data {
+            let timeout_ms = if self.data_since_idle {
                 let started = self
                     .provisional_eof_started
                     .get_or_insert_with(Instant::now);
                 let remaining = PROGRAM_OUTPUT_HOLDBACK.saturating_sub(started.elapsed());
                 if remaining.is_zero() {
+                    self.data_since_idle = false;
                     self.provisional_eof_started = None;
                     return Err(provisional_eof_idle());
                 }
@@ -11412,6 +11416,35 @@ mod tests {
         resume.store(true, Ordering::Release);
         let read = reader.read(&mut buffer).expect("read after false EOF");
         assert_eq!(&buffer[..read], b"late");
+    }
+
+    // One quiet episode gives the stream one idle turn. While the EOF goes on
+    // with no new data, the reader waits for the child's exit and does not
+    // report idle again.
+    #[test]
+    fn transient_eof_reader_reports_idle_once_per_quiet_episode() {
+        use std::io::{Read, Write};
+
+        let (exit_read, mut exit_write) = test_pipe();
+        let mut reader = super::TransientEofReader::new(
+            FalseEofThenData {
+                first: true,
+                resume: Arc::new(AtomicBool::new(false)),
+            },
+            exit_read,
+        );
+        let mut buffer = [0_u8; 16];
+        let read = reader.read(&mut buffer).expect("initial read");
+        assert_eq!(&buffer[..read], b"early");
+        reader.read(&mut buffer).expect_err("provisional idle");
+
+        let reporter = std::thread::spawn(move || {
+            std::thread::sleep(crate::cli::stream::PROGRAM_OUTPUT_HOLDBACK * 2);
+            exit_write.write_all(&[1]).expect("report child exit");
+        });
+        let end = reader.read(&mut buffer);
+        reporter.join().expect("exit reporter");
+        assert_eq!(end.expect("a second idle report instead of the end"), 0);
     }
 
     struct CountingEof(Arc<AtomicUsize>);

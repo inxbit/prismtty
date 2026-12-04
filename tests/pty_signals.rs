@@ -2595,7 +2595,7 @@ fn output_tail_is_flushed_while_revoked_child_lives() {
 
     let shown = session
         .capture
-        .wait_until(Duration::from_millis(600), |output| held_tail_drawn(output));
+        .wait_until(Duration::from_millis(600), held_tail_drawn);
     assert!(
         held_tail_drawn(&shown),
         "held output was not drawn within 600 ms of revoke: {:?}",
