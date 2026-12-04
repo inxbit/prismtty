@@ -19,13 +19,15 @@ All notable changes to PrismTTY are documented here.
 
 ### Documentation
 
-- SECURITY.md now says that PCRE2's match limit counts for each position at
-  which a match starts and does not bound the CPU of searching a whole read,
-  that PrismTTY sets no CPU limit for one rule or one read (one measured rule
-  took 3.3 seconds for one 8 KiB read), and that the warning after five
-  seconds of cumulative matching time does not switch the rule off. A cap that
-  switches such a rule off was measured and not taken: ordinary rules with a
-  lookahead came within a factor of two of it on one long line.
+- SECURITY.md: clarified that PCRE2's match limit applies separately at each
+  attempted start position and does not bound the CPU cost of searching a whole
+  read. PrismTTY sets no per-rule or per-read CPU budget; one measured process
+  used 3.3 seconds of user CPU to handle an 8,181-byte stdin read. The named
+  five-second cumulative wall-clock matching warning does not disable the rule
+  and can recur after a successful reload. A proposed rule-disabling cap was
+  not adopted because one plausible lookahead rule used 62 ms of user CPU above
+  the empty configuration on an 8 KiB line at background priority, against a
+  116 ms per-read budget.
 
 ## 1.6.8 - 2026-12-03
 
