@@ -6,6 +6,14 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
+- macOS: when a wrapped command revoked its PTY, reopened the same terminal and
+  kept writing, PrismTTY treated the master's transient zero-byte read as the
+  end and did not draw the later output. That read is now provisional until the
+  existing child-exit waiter reports the real end. PrismTTY keeps the same
+  highlighting stream and waits up to 20 milliseconds between such reads,
+  avoiding a busy loop when the command does not reopen the terminal. A held
+  partial line is still drawn after the usual 250-millisecond quiet-output
+  holdback.
 - SIGABRT, SIGTRAP, SIGILL, SIGFPE, SIGSYS, SIGBUS, SIGSEGV and, on macOS,
   SIGEMT could end PrismTTY while its terminal was still in raw mode. PrismTTY
   now makes a best-effort attempt to restore the complete saved terminal mode

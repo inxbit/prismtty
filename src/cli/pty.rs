@@ -29,6 +29,8 @@ use super::args::Options;
 use super::profile_selection::dynamic_profile_enabled;
 use super::runtime::{register_for_reload, unregister_before_exit};
 use super::stream::{InputSource, PreparedSession, PtyProbe, highlight_stream, prepare_session};
+#[cfg(any(target_os = "macos", test))]
+use super::stream::{PROGRAM_OUTPUT_HOLDBACK, provisional_eof_idle};
 use super::trace::IoTrace;
 
 const STRIPPED_ITERM_ENV: [&str; 6] = [
@@ -1005,8 +1007,8 @@ fn close_slave_after_child_exit(
     notice
 }
 
-/// Whether the child's exit may end the session before the PTY's EOF, and
-/// if so the notice that carries it from the waiter to the read loop.
+/// Whether the read loop needs a notice of the child's exit, and if so the
+/// notice that carries it from the waiter.
 ///
 /// On Linux a PTY is not hung up when its session leader exits: a background
 /// job the command left behind keeps the slave open, and reading the master
@@ -1027,7 +1029,8 @@ fn close_slave_after_child_exit(
 /// as N_HDLC with output stopped) can lose bytes it wrote successfully.
 ///
 /// macOS revokes the terminal when the session leader exits, so EOF arrives
-/// at once there and there is no notice.
+/// at once there. The notice distinguishes that final EOF from the transient
+/// EOF produced when a living child revokes and reopens its terminal.
 #[cfg(target_os = "linux")]
 fn child_exit_notice() -> Option<Arc<ChildExitNotice>> {
     kernel_release()
@@ -1035,7 +1038,12 @@ fn child_exit_notice() -> Option<Arc<ChildExitNotice>> {
         .then(Default::default)
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn child_exit_notice() -> Option<Arc<ChildExitNotice>> {
+    Some(Default::default())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn child_exit_notice() -> Option<Arc<ChildExitNotice>> {
     None
 }
@@ -1059,8 +1067,11 @@ enum ChildExitState {
     Exited,
     /// The wait ended without a real exit; the pipe is not there yet.
     Unknown,
-    /// The pipe's write end, waiting for the exit. Only Linux installs one.
-    #[cfg_attr(not(any(target_os = "linux", test)), allow(dead_code))]
+    /// The pipe's write end, waiting for the exit.
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", test)),
+        allow(dead_code)
+    )]
     Writer(OwnedFd),
     /// Settled: the byte was written, or the write end closed without one.
     Done,
@@ -1089,7 +1100,7 @@ impl ChildExitNotice {
     /// Gives the notice the pipe's write end, to write to now if the child
     /// has already exited, or once it does. A write end that comes after an
     /// unknown end of the wait is closed without a byte.
-    #[cfg(any(target_os = "linux", test))]
+    #[cfg(any(target_os = "linux", target_os = "macos", test))]
     fn install(&self, exit_write: OwnedFd) {
         let mut state = self
             .state
@@ -1220,7 +1231,7 @@ fn master_readiness(revents: libc::c_short) -> MasterReadiness {
 
 /// Polls `fds` for input and returns each one's `revents`, retrying a poll a
 /// signal interrupted.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn poll_input<const N: usize>(
     fds: [RawFd; N],
     timeout_ms: libc::c_int,
@@ -1299,7 +1310,7 @@ impl<R: Read, E: Read + AsRawFd> ChildExitReader<R, E> {
 
 /// Reads the one byte of the exit pipe: true for the byte, false for a pipe
 /// closed without one.
-#[cfg(any(target_os = "linux", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 fn read_exit_byte(exit_read: &mut impl Read) -> io::Result<bool> {
     let mut byte = [0_u8; 1];
     loop {
@@ -1307,6 +1318,80 @@ fn read_exit_byte(exit_read: &mut impl Read) -> io::Result<bool> {
             Ok(read) => return Ok(read == 1),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => return Err(error),
+        }
+    }
+}
+
+/// Delay between reads after a macOS PTY master returns EOF while its child is
+/// still alive. A revoked master can return EOF continuously until the child
+/// reopens the slave, so an immediate retry would spin a CPU.
+#[cfg(any(target_os = "macos", test))]
+const TRANSIENT_EOF_RETRY_MS: libc::c_int = 20;
+
+/// Keeps a transient macOS PTY EOF below the stream layer. The exit pipe is
+/// written only after the child has exited; until then a zero-byte master read
+/// waits before trying again. Keeping that EOF here preserves the highlighter,
+/// detector and incomplete-control-sequence state for output after a reopen.
+#[cfg(any(target_os = "macos", test))]
+struct TransientEofReader<R, E = std::fs::File> {
+    inner: R,
+    exit_read: E,
+    /// Whether data was returned since the last idle report. The stream gets
+    /// one idle turn per quiet episode, like one quiet check on a terminal
+    /// that is not revoked; a stream that never received data gets none.
+    data_since_idle: bool,
+    provisional_eof_started: Option<Instant>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<R, E> TransientEofReader<R, E> {
+    fn new(inner: R, exit_read: E) -> Self {
+        Self {
+            inner,
+            exit_read,
+            data_since_idle: false,
+            provisional_eof_started: None,
+        }
+    }
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<R: Read, E: Read + AsRawFd> Read for TransientEofReader<R, E> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if buf.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let read = self.inner.read(buf)?;
+            if read != 0 {
+                self.data_since_idle = true;
+                self.provisional_eof_started = None;
+                return Ok(read);
+            }
+            let timeout_ms = if self.data_since_idle {
+                let started = self
+                    .provisional_eof_started
+                    .get_or_insert_with(Instant::now);
+                let remaining = PROGRAM_OUTPUT_HOLDBACK.saturating_sub(started.elapsed());
+                if remaining.is_zero() {
+                    self.data_since_idle = false;
+                    self.provisional_eof_started = None;
+                    return Err(provisional_eof_idle());
+                }
+                let remaining_ms = libc::c_int::try_from(remaining.as_micros().div_ceil(1000))
+                    .unwrap_or(libc::c_int::MAX);
+                remaining_ms.min(TRANSIENT_EOF_RETRY_MS)
+            } else {
+                TRANSIENT_EOF_RETRY_MS
+            };
+            let [exit] = poll_input([self.exit_read.as_raw_fd()], timeout_ms)?;
+            if exit != 0 {
+                // A byte means a real child exit. A pipe closed without one
+                // means the waiter could not establish the exit; preserve the
+                // old EOF behavior rather than waiting without an end notice.
+                let _ = read_exit_byte(&mut self.exit_read)?;
+                return Ok(0);
+            }
         }
     }
 }
@@ -1433,9 +1518,39 @@ fn end_reads_at_child_exit(
     ))
 }
 
-/// The terminal ends the session when the child exits, so the reader reads
-/// to EOF unchanged.
-#[cfg(not(target_os = "linux"))]
+/// macOS can report EOF once when a living child revokes its terminal, then
+/// deliver output after the child reopens it. Keep reading until the existing
+/// child waiter reports the real exit, with a delay between zero-byte reads.
+#[cfg(target_os = "macos")]
+fn end_reads_at_child_exit(
+    reader: Box<dyn Read + Send>,
+    _master: Option<RawFd>,
+    child_exit: Option<Arc<ChildExitNotice>>,
+    _prepared: &mut PreparedSession<'_>,
+) -> Box<dyn Read + Send> {
+    let Some(child_exit) = child_exit else {
+        return reader;
+    };
+    let Ok((exit_read, exit_write)) = pipe_fds() else {
+        return reader;
+    };
+    // SAFETY: both descriptors were just created by pipe_fds and nothing else
+    // owns them.
+    let (exit_read, exit_write) = unsafe {
+        (
+            OwnedFd::from_raw_fd(exit_read),
+            OwnedFd::from_raw_fd(exit_write),
+        )
+    };
+    child_exit.install(exit_write);
+    Box::new(TransientEofReader::new(
+        reader,
+        std::fs::File::from(exit_read),
+    ))
+}
+
+/// Other terminals end the session at EOF, so their readers stay unchanged.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn end_reads_at_child_exit(
     reader: Box<dyn Read + Send>,
     _master: Option<RawFd>,
@@ -5652,7 +5767,7 @@ mod tests {
     use std::os::fd::RawFd;
     use std::sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc,
     };
     use std::time::{Duration, Instant};
@@ -11246,6 +11361,148 @@ mod tests {
         read
     }
 
+    struct FalseEofThenData {
+        first: bool,
+        resume: Arc<AtomicBool>,
+    }
+
+    impl std::io::Read for FalseEofThenData {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if self.first {
+                self.first = false;
+                buffer[..5].copy_from_slice(b"early");
+                return Ok(5);
+            }
+            if !self.resume.load(Ordering::Acquire) {
+                return Ok(0);
+            }
+            buffer[..4].copy_from_slice(b"late");
+            Ok(4)
+        }
+    }
+
+    // A zero-byte master read while the child-exit pipe is still open is not
+    // passed to the stream as EOF. After the ordinary holdback it reports one
+    // private idle turn, then can return output from a reopened slave.
+    #[test]
+    fn transient_eof_reader_keeps_output_after_a_false_eof() {
+        use std::io::Read;
+
+        let (exit_read, _exit_write) = test_pipe();
+        let resume = Arc::new(AtomicBool::new(false));
+        let mut reader = super::TransientEofReader::new(
+            FalseEofThenData {
+                first: true,
+                resume: Arc::clone(&resume),
+            },
+            exit_read,
+        );
+        let mut buffer = [0_u8; 16];
+        let read = reader.read(&mut buffer).expect("initial read");
+        assert_eq!(&buffer[..read], b"early");
+
+        let started = Instant::now();
+        let idle = reader.read(&mut buffer).expect_err("provisional idle");
+        assert!(
+            idle.get_ref()
+                .is_some_and(|source| source.is::<crate::cli::stream::ProvisionalEofIdle>()),
+            "unexpected idle result: {idle}"
+        );
+        assert!(
+            started.elapsed() >= crate::cli::stream::PROGRAM_OUTPUT_HOLDBACK,
+            "the provisional idle arrived before the holdback"
+        );
+
+        resume.store(true, Ordering::Release);
+        let read = reader.read(&mut buffer).expect("read after false EOF");
+        assert_eq!(&buffer[..read], b"late");
+    }
+
+    // One quiet episode gives the stream one idle turn. While the EOF goes on
+    // with no new data, the reader waits for the child's exit and does not
+    // report idle again.
+    #[test]
+    fn transient_eof_reader_reports_idle_once_per_quiet_episode() {
+        use std::io::{Read, Write};
+
+        let (exit_read, mut exit_write) = test_pipe();
+        let mut reader = super::TransientEofReader::new(
+            FalseEofThenData {
+                first: true,
+                resume: Arc::new(AtomicBool::new(false)),
+            },
+            exit_read,
+        );
+        let mut buffer = [0_u8; 16];
+        let read = reader.read(&mut buffer).expect("initial read");
+        assert_eq!(&buffer[..read], b"early");
+        reader.read(&mut buffer).expect_err("provisional idle");
+
+        let reporter = std::thread::spawn(move || {
+            std::thread::sleep(crate::cli::stream::PROGRAM_OUTPUT_HOLDBACK * 2);
+            exit_write.write_all(&[1]).expect("report child exit");
+        });
+        let end = reader.read(&mut buffer);
+        reporter.join().expect("exit reporter");
+        assert_eq!(end.expect("a second idle report instead of the end"), 0);
+    }
+
+    struct CountingEof(Arc<AtomicUsize>);
+
+    impl std::io::Read for CountingEof {
+        fn read(&mut self, _buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Ok(0)
+        }
+    }
+
+    // A master that keeps returning EOF is sampled only once per retry
+    // interval, and a reported child exit wakes the reader before another
+    // interval has to pass.
+    #[test]
+    fn transient_eof_reader_waits_without_spinning_until_child_exit() {
+        use std::io::{Read, Write};
+
+        let (exit_read, mut exit_write) = test_pipe();
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut reader = super::TransientEofReader::new(CountingEof(Arc::clone(&reads)), exit_read);
+        // The clock starts before the reporter, so its sleep cannot end
+        // before the measured interval begins.
+        let started = Instant::now();
+        let reporter = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(90));
+            exit_write.write_all(&[1]).expect("report child exit");
+        });
+        assert_eq!(reader.read(&mut [0_u8; 16]).expect("read at exit"), 0);
+        let elapsed = started.elapsed();
+        reporter.join().expect("exit reporter");
+        assert!(
+            elapsed >= Duration::from_millis(60),
+            "ended too early: {elapsed:?}"
+        );
+        let expected_retry = Duration::from_millis(20);
+        let intervals = elapsed.as_nanos().div_ceil(expected_retry.as_nanos());
+        let allowed_reads = usize::try_from(intervals)
+            .unwrap_or(usize::MAX)
+            .saturating_add(2);
+        let read_count = reads.load(Ordering::Relaxed);
+        assert!(
+            read_count <= allowed_reads,
+            "the EOF reader made {read_count} reads in {elapsed:?}; allowed {allowed_reads}"
+        );
+    }
+
+    #[test]
+    fn transient_eof_reader_accepts_an_immediate_child_exit() {
+        use std::io::Read;
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let mut reader =
+            super::TransientEofReader::new(CountingEof(Arc::clone(&reads)), reported_exit());
+        assert_eq!(reader.read(&mut [0_u8; 16]).expect("read at exit"), 0);
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+    }
+
     /// A reader over `file` that polls `file` itself, as on Linux the reader
     /// polls the master descriptor it reads.
     fn exit_reader(
@@ -11615,8 +11872,9 @@ mod tests {
         assert!(exit_pipe_bytes(exit_read).is_empty(), "waiter never ran");
     }
 
-    // The waiter reports a real exit after it has closed the slave, on Linux
-    // from 4.12; elsewhere there is no notice and nothing changes.
+    // The waiter reports a real exit after it has closed the slave: on Linux
+    // from 4.12, and on macOS so a transient revoke EOF can be distinguished
+    // from the child's end. Elsewhere there is no notice and nothing changes.
     #[test]
     fn waiter_reports_the_child_exit_where_the_kernel_allows_it() {
         let pair = portable_pty::native_pty_system()
@@ -11630,7 +11888,9 @@ mod tests {
         #[cfg(target_os = "linux")]
         let expected =
             super::kernel_release().is_some_and(|release| super::pty_drain_is_reliable(&release));
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(target_os = "macos")]
+        let expected = true;
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
         let expected = false;
         assert_eq!(notice.is_some(), expected);
         if let Some(notice) = notice {

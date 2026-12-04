@@ -20,6 +20,12 @@ use std::time::{Duration, Instant};
 
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    #[link_name = "revoke"]
+    fn revoke_terminal(path: *const libc::c_char) -> libc::c_int;
+}
+
 const CAPTURE_POLL_INTERVAL: Duration = Duration::from_millis(20);
 const RECEIVE_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const CAPTURE_BYTE_LIMIT: usize = 1024 * 1024;
@@ -2474,6 +2480,138 @@ fn signal_after_pty_eof_still_terminates_wrapped_child() {
         "wrapped child survived a signal delivered after PTY EOF"
     );
     wrapped_guard.disarm();
+}
+
+/// Runs the helper test below as PrismTTY's command and returns its status and
+/// captured output. The helper waits after disrupting the slave so the reader
+/// has time to observe the zero-byte master read before it reopens the path.
+fn run_reopened_pty_helper(mode: &str) -> (std::process::ExitStatus, Vec<u8>, String) {
+    let scratch = Scratch::new();
+    std::fs::copy(
+        std::env::current_exe().expect("test binary"),
+        scratch.path("reopen-helper"),
+    )
+    .expect("copy helper binary");
+    let mut session = OnTerminal::start(
+        &scratch,
+        &[],
+        &format!(
+            "PTY3_REOPEN_MODE={mode} exec \"$SCRATCH/reopen-helper\" \
+             --exact reopened_pty_output_helper --nocapture --test-threads=1"
+        ),
+    );
+    let status = session.wait(Duration::from_secs(5));
+    let output = session
+        .capture
+        .wait_until(Duration::from_secs(1), |output| {
+            contains_bytes(output, b"POST-2")
+        });
+    let error = std::fs::read_to_string(scratch.path("reopen-error")).unwrap_or_default();
+    (status, output, error)
+}
+
+fn assert_reopened_output(mode: &str) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let (status, output, error) = run_reopened_pty_helper(mode);
+    assert!(
+        !(mode == "revoke" && status.code() == Some(72)),
+        "revoke(2) was refused: {}",
+        error.trim()
+    );
+    assert_eq!(
+        (status.signal(), status.code()),
+        (None, Some(23)),
+        "{mode}: wrapper status; output={:?}; error={error:?}",
+        String::from_utf8_lossy(&output)
+    );
+    for line in [b"POST-0", b"POST-1", b"POST-2"] {
+        assert!(
+            contains_bytes(&output, line),
+            "{mode}: output after reopen is missing {line:?}: {:?}; error={error:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+}
+
+/// revoke(2) makes the macOS PTY master return a transient zero-byte read. The
+/// same master must keep supplying output after the living child reopens the
+/// slave, without ending and rebuilding the highlighter in between.
+#[cfg(target_os = "macos")]
+#[test]
+fn output_continues_after_the_child_revokes_and_reopens_its_terminal() {
+    assert_reopened_output("revoke");
+}
+
+/// Closing the command's three terminal descriptors is a more common way to
+/// reopen a terminal. PrismTTY's parent-held slave keeps this from looking like
+/// the end, on both supported systems.
+#[test]
+fn output_continues_after_the_child_closes_and_reopens_its_terminal() {
+    assert_reopened_output("close");
+}
+
+/// Whether the held word of the tail helper reached the terminal. The wrapper
+/// may color it, so it need not follow "status " byte for byte.
+#[cfg(target_os = "macos")]
+fn held_tail_drawn(output: &[u8]) -> bool {
+    contains_bytes(output, b"status ") && contains_bytes(output, b"fail")
+}
+
+/// A provisional EOF keeps one stream alive, but it must still give a held
+/// partial line the same bounded idle flush as an ordinary quiet terminal.
+#[cfg(target_os = "macos")]
+#[test]
+fn output_tail_is_flushed_while_revoked_child_lives() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let scratch = Scratch::new();
+    std::fs::copy(
+        std::env::current_exe().expect("test binary"),
+        scratch.path("reopen-helper"),
+    )
+    .expect("copy helper binary");
+    let mut session = OnTerminal::start(
+        &scratch,
+        &[],
+        "PTY3_REOPEN_MODE=tail exec \"$SCRATCH/reopen-helper\" \
+         --exact reopened_pty_output_helper --nocapture --test-threads=1",
+    );
+    let revoked = scratch.path("tail-revoked");
+    assert!(
+        wait_for_condition(Duration::from_secs(2), || revoked.exists()
+            || !session.alive()),
+        "the helper neither revoked its terminal nor exited"
+    );
+    if !revoked.exists() {
+        let status = session.wait(Duration::from_secs(1));
+        let error = std::fs::read_to_string(scratch.path("reopen-error")).unwrap_or_default();
+        panic!(
+            "revoke(2) was refused: status={:?}; {}",
+            (status.signal(), status.code()),
+            error.trim()
+        );
+    }
+
+    let shown = session
+        .capture
+        .wait_until(Duration::from_millis(600), held_tail_drawn);
+    assert!(
+        held_tail_drawn(&shown),
+        "held output was not drawn within 600 ms of revoke: {:?}",
+        String::from_utf8_lossy(&shown)
+    );
+    assert!(
+        session.alive(),
+        "the tail appeared only after the command exited"
+    );
+    let status = session.wait(Duration::from_secs(4));
+    assert_eq!(
+        (status.signal(), status.code()),
+        (None, Some(17)),
+        "the helper's status changed: {:?}",
+        String::from_utf8_lossy(&session.output())
+    );
 }
 
 /// A stream failure (stdout closing mid-session) must terminate and reap a
@@ -6141,6 +6279,147 @@ fn hangup_forwarding_shell() {
     unsafe {
         libc::_exit(1);
     }
+}
+
+/// Command used by the reopen and revoked-tail tests. It writes directly to
+/// the terminal descriptors and calls _exit so the test harness cannot add
+/// output after the measured lines. Without its environment selector it is an
+/// empty test.
+#[test]
+fn reopened_pty_output_helper() {
+    let Some(mode) = std::env::var_os("PTY3_REOPEN_MODE") else {
+        return;
+    };
+    let mode = mode.to_string_lossy();
+
+    fn write_fd(fd: libc::c_int, bytes: &[u8]) -> bool {
+        let mut written = 0;
+        while written < bytes.len() {
+            // SAFETY: `bytes[written..]` is readable for the length passed;
+            // write reports a bad descriptor or other failure without touching
+            // memory outside it.
+            let result =
+                unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
+            if result > 0 {
+                written += result as usize;
+            } else if result < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    // SAFETY: ttyname returns a process-owned NUL-terminated path while the
+    // descriptor is open; copying it immediately makes it independent of the
+    // later revoke or closes.
+    let tty = unsafe { libc::ttyname(libc::STDOUT_FILENO) };
+    if tty.is_null() {
+        // SAFETY: the helper owns no Rust cleanup that must run.
+        unsafe { libc::_exit(70) };
+    }
+    // SAFETY: `tty` was checked non-null and ttyname returned a NUL-terminated
+    // string.
+    let tty = unsafe { std::ffi::CStr::from_ptr(tty) }.to_owned();
+    if !write_fd(libc::STDOUT_FILENO, b"READY\n") {
+        // SAFETY: the helper owns no Rust cleanup that must run.
+        unsafe { libc::_exit(71) };
+    }
+    thread::sleep(Duration::from_millis(250));
+    let initial_output: &[u8] = if mode == "tail" {
+        b"PRE\nstatus fail"
+    } else {
+        b"PRE\n"
+    };
+    if !write_fd(libc::STDOUT_FILENO, initial_output) {
+        // SAFETY: the helper owns no Rust cleanup that must run.
+        unsafe { libc::_exit(71) };
+    }
+
+    if mode == "revoke" || mode == "tail" {
+        #[cfg(target_os = "macos")]
+        {
+            // A revoke sends SIGHUP through the terminal; the helper must stay
+            // alive long enough to reopen it, like a login-style program.
+            // SAFETY: SIG_IGN is a valid disposition and `tty` is a copied,
+            // NUL-terminated terminal path.
+            unsafe {
+                libc::signal(libc::SIGHUP, libc::SIG_IGN);
+                if revoke_terminal(tty.as_ptr()) != 0 {
+                    let error = std::io::Error::last_os_error();
+                    let _ = std::fs::write(
+                        std::env::var_os("SCRATCH")
+                            .map(std::path::PathBuf::from)
+                            .unwrap_or_default()
+                            .join("reopen-error"),
+                        format!(
+                            "revoke_errno={} {error}\n",
+                            error.raw_os_error().unwrap_or(-1)
+                        ),
+                    );
+                    libc::_exit(72);
+                }
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        // SAFETY: this helper mode is unsupported off macOS.
+        unsafe {
+            libc::_exit(73);
+        }
+    } else if mode == "close" {
+        // SAFETY: the helper intentionally gives up its three slave
+        // descriptors and does not use them again before open/dup2 below.
+        unsafe {
+            libc::close(libc::STDIN_FILENO);
+            libc::close(libc::STDOUT_FILENO);
+            libc::close(libc::STDERR_FILENO);
+        }
+    } else {
+        // SAFETY: this is an invalid private helper invocation.
+        unsafe { libc::_exit(74) };
+    }
+
+    if mode == "tail" {
+        let marker = std::env::var_os("SCRATCH")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_default()
+            .join("tail-revoked");
+        if std::fs::write(marker, b"revoked\n").is_err() {
+            // SAFETY: the helper owns no Rust cleanup that must run.
+            unsafe { libc::_exit(78) };
+        }
+        thread::sleep(Duration::from_secs(3));
+        // SAFETY: direct exit keeps the helper's output exact.
+        unsafe { libc::_exit(17) };
+    }
+
+    thread::sleep(Duration::from_millis(200));
+    // SAFETY: `tty` is a copied, NUL-terminated terminal path.
+    let reopened = unsafe { libc::open(tty.as_ptr(), libc::O_RDWR) };
+    if reopened < 0 {
+        // SAFETY: the helper owns no Rust cleanup that must run.
+        unsafe { libc::_exit(75) };
+    }
+    for target in [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO] {
+        // SAFETY: `reopened` is open and target is a standard descriptor.
+        if unsafe { libc::dup2(reopened, target) } < 0 {
+            // SAFETY: the helper owns no Rust cleanup that must run.
+            unsafe { libc::_exit(76) };
+        }
+    }
+    if reopened > libc::STDERR_FILENO {
+        // SAFETY: the duplicate descriptors now own the terminal.
+        unsafe { libc::close(reopened) };
+    }
+    if !write_fd(libc::STDOUT_FILENO, b"POST-0\nPOST-1\nPOST-2\n") {
+        // SAFETY: the helper owns no Rust cleanup that must run.
+        unsafe { libc::_exit(77) };
+    }
+    // SAFETY: direct exit keeps the helper's output exact.
+    unsafe { libc::_exit(23) };
 }
 
 /// The command of the test below, when PTY3_USR1_CATCHER names a marker file;

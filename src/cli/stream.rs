@@ -53,7 +53,33 @@ const SLOW_RULE_WARN_THRESHOLD: Duration = Duration::from_secs(5);
 /// milliseconds apart still highlights as one span; short enough that output
 /// the program has already sent never waits on its next byte, which can be
 /// seconds away (Cisco `ping` prints one dot per two-second probe).
-const PROGRAM_OUTPUT_HOLDBACK: Duration = Duration::from_millis(250);
+pub(super) const PROGRAM_OUTPUT_HOLDBACK: Duration = Duration::from_millis(250);
+
+/// A macOS PTY reader uses this private error to give the stream an idle turn
+/// after repeated provisional EOF reads. It is not the end of the stream and
+/// carries no I/O failure: the loop flushes only held display state, then asks
+/// the same reader for more bytes.
+#[derive(Debug)]
+pub(super) struct ProvisionalEofIdle;
+
+impl std::fmt::Display for ProvisionalEofIdle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("PTY output stayed at a provisional EOF")
+    }
+}
+
+impl std::error::Error for ProvisionalEofIdle {}
+
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn provisional_eof_idle() -> io::Error {
+    io::Error::new(io::ErrorKind::WouldBlock, ProvisionalEofIdle)
+}
+
+fn is_provisional_eof_idle(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|source| source.downcast_ref::<ProvisionalEofIdle>().is_some())
+}
 
 /// Describes the stream's input source for interactive echo handling. It groups
 /// the facts the read loop needs to surface buffered echo promptly without
@@ -613,33 +639,33 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         // The watched command's prompt is the waiting line: once the
         // terminal stays quiet for the same holdback, check that the
         // command ended.
-        let echo_held = input.interactive && !session.buffered_echo().is_empty();
-        let prompt_held = profile_runtime
-            .as_ref()
-            .is_some_and(ProfileRuntime::waiting_prompt_pending);
-        if (echo_held || prompt_held)
+        if held_output_pending(&session, &profile_runtime, &input)
             && !session.child_exit_seen()
             && input.quiet_for(PROGRAM_OUTPUT_HOLDBACK)
         {
-            if let Some(runtime) = profile_runtime.as_mut().filter(|_| prompt_held) {
-                if let Some(next_profile_names) = runtime.confirm_completion(terminal) {
-                    apply_automatic_profile_switch(
-                        &mut session,
-                        writer,
-                        &trace,
-                        Some(runtime),
-                        next_profile_names,
-                    );
-                }
-            }
-            if echo_held {
-                trace.log("FLUSH", b"holdback");
-                session.flush_input_echo(writer, &trace)?;
-                report_rule_messages(&mut session, writer, &trace, &input)?;
-                flush_before_wait(&mut session, writer, &trace, &input)?;
-            }
+            flush_held_after_quiet(
+                &mut session,
+                &mut profile_runtime,
+                terminal,
+                writer,
+                &trace,
+                &input,
+            )?;
         }
-        let read = read_retrying_eintr(&mut reader, &mut buffer)?;
+        let read = match read_retrying_eintr(&mut reader, &mut buffer) {
+            Err(error) if is_provisional_eof_idle(&error) => {
+                flush_held_after_quiet(
+                    &mut session,
+                    &mut profile_runtime,
+                    terminal,
+                    writer,
+                    &trace,
+                    &input,
+                )?;
+                continue;
+            }
+            result => result?,
+        };
         if read == 0 {
             break;
         }
@@ -777,6 +803,52 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         );
     }
 
+    Ok(())
+}
+
+fn held_output_pending(
+    session: &HighlightSession<'_>,
+    profile_runtime: &Option<ProfileRuntime>,
+    input: &InputSource,
+) -> bool {
+    (input.interactive && !session.buffered_echo().is_empty())
+        || profile_runtime
+            .as_ref()
+            .is_some_and(ProfileRuntime::waiting_prompt_pending)
+}
+
+/// Draws only state held for a quiet-source decision. The stream itself stays
+/// open: detector samples, incomplete controls, the overlay and the highlighter
+/// all remain available to the next real read.
+fn flush_held_after_quiet<W: Write>(
+    session: &mut HighlightSession<'_>,
+    profile_runtime: &mut Option<ProfileRuntime>,
+    terminal: &dyn TerminalProbe,
+    writer: &mut W,
+    trace: &IoTrace,
+    input: &InputSource,
+) -> Result<(), CliError> {
+    let echo_held = input.interactive && !session.buffered_echo().is_empty();
+    let prompt_held = profile_runtime
+        .as_ref()
+        .is_some_and(ProfileRuntime::waiting_prompt_pending);
+    if let Some(runtime) = profile_runtime.as_mut().filter(|_| prompt_held) {
+        if let Some(next_profile_names) = runtime.confirm_completion(terminal) {
+            apply_automatic_profile_switch(
+                session,
+                writer,
+                trace,
+                Some(runtime),
+                next_profile_names,
+            );
+        }
+    }
+    if echo_held {
+        trace.log("FLUSH", b"holdback");
+        session.flush_input_echo(writer, trace)?;
+        report_rule_messages(session, writer, trace, input)?;
+        flush_before_wait(session, writer, trace, input)?;
+    }
     Ok(())
 }
 
@@ -6048,6 +6120,83 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    /// Supplies a held partial line, one provisional-EOF idle turn, then more
+    /// output. The snapshot is taken when the stream asks for the later bytes,
+    /// after it has handled the idle turn but before it can see those bytes.
+    struct ProvisionalIdleReader {
+        step: u8,
+        written: SharedWriter,
+        shown_after_idle: Option<Vec<u8>>,
+    }
+
+    impl std::io::Read for &mut ProvisionalIdleReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            match self.step {
+                0 => {
+                    self.step = 1;
+                    let chunk = b"PRE\nstatus fail";
+                    buffer[..chunk.len()].copy_from_slice(chunk);
+                    Ok(chunk.len())
+                }
+                1 => {
+                    self.step = 2;
+                    Err(super::provisional_eof_idle())
+                }
+                2 => {
+                    self.step = 3;
+                    self.shown_after_idle = Some(self.written.0.borrow().clone());
+                    let chunk = b" done\n";
+                    buffer[..chunk.len()].copy_from_slice(chunk);
+                    Ok(chunk.len())
+                }
+                _ => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn provisional_eof_idle_flushes_a_tail_without_ending_the_stream() {
+        use std::os::fd::AsRawFd;
+
+        let mut config = tempfile::NamedTempFile::new().expect("temp config");
+        std::io::Write::write_all(&mut config, b"rules: []\n").expect("write config");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut writer = SharedWriter::default();
+        let mut reader = ProvisionalIdleReader {
+            step: 0,
+            written: writer.clone(),
+            shown_after_idle: None,
+        };
+        let input = super::InputSource {
+            interactive: true,
+            pty_fd: Some(pty.master.as_raw_fd()),
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            // The ordinary quiet-source path must not flush the tail; this
+            // test exercises only the reader's provisional-idle turn.
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let prepared = super::prepare_session(&options, true).expect("session prepares");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        super::highlight_stream(&mut reader, &mut writer, prepared, input, None, trace, None)
+            .expect("stream succeeds");
+
+        let shown_after_idle = reader.shown_after_idle.expect("idle snapshot");
+        assert_eq!(super::strip_ansi(&shown_after_idle), b"PRE\nstatus fail");
+        assert_eq!(
+            super::strip_ansi(&writer.0.borrow()),
+            b"PRE\nstatus fail done\n"
+        );
     }
 
     /// Returns one chunk, then records what had been written by the time the
