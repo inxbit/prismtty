@@ -8217,7 +8217,8 @@ mod tests {
 
     /// Holds teardown just after its original grace, then makes the leader
     /// exit 7 and releases teardown only once that exit is waitable. A live
-    /// same-group peer keeps a late group HUP successful.
+    /// same-group peer keeps a late group HUP successful; if the peer ended
+    /// by itself first, it left a marker and the result does not count.
     #[test]
     fn ordinary_exit_after_grace_poll_probe() {
         if probe_state("ordinary_exit_after_grace_poll_probe").is_none() {
@@ -8225,8 +8226,9 @@ mod tests {
         }
         let scratch = tempfile::tempdir().expect("probe scratch directory");
         let ready = scratch.path().join("ready");
+        let expired = scratch.path().join("expired");
         let script = "trap '' TERM HUP; trap 'exit 7' USR1; \
-                      (trap '' TERM HUP USR1; sleep 6) & \
+                      (trap '' TERM HUP USR1; sleep 6; printf expired > \"$2\") & \
                       printf ready > \"$1\"; while :; do sleep 0.1; done";
         let (child, _pty) = spawn_command(
             "sh",
@@ -8235,6 +8237,7 @@ mod tests {
                 script,
                 "sh",
                 ready.to_str().expect("UTF-8 probe path"),
+                expired.to_str().expect("UTF-8 probe path"),
             ],
         );
         let pid = child.process_id().expect("probe child pid") as libc::pid_t;
@@ -8280,8 +8283,10 @@ mod tests {
         let ordinary_7 = group_end
             .leader_status
             .is_some_and(|status| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7);
+        let peer_outlived_teardown = !expired.exists();
         println!(
-            "entered={entered} waitable={waitable} ordinary_7={ordinary_7} hangup_sent={}",
+            "entered={entered} waitable={waitable} peer_outlived_teardown={peer_outlived_teardown} \
+             ordinary_7={ordinary_7} hangup_sent={}",
             group_end.hangup_sent
         );
     }
@@ -8289,12 +8294,17 @@ mod tests {
     // The leader cannot exit until the test-only post-grace pause is entered,
     // and teardown is released only after WNOWAIT observes its exit 7. The
     // final check must therefore preserve that ordinary exit without a late
-    // HUP; no wall-clock boundary decides this result.
+    // HUP; no wall-clock boundary decides this result. The peer must still
+    // be there at the end: without it a late group HUP would fail and the
+    // result would be the same with the final check missing.
     #[test]
     fn an_ordinary_exit_after_the_last_grace_poll_keeps_its_code() {
         let printed = run_probe("ordinary_exit_after_grace_poll_probe", "exit 7");
         assert!(
-            printed.contains("entered=true waitable=true ordinary_7=true hangup_sent=false"),
+            printed.contains(
+                "entered=true waitable=true peer_outlived_teardown=true ordinary_7=true \
+                 hangup_sent=false"
+            ),
             "{printed}"
         );
     }
