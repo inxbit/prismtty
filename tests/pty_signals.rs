@@ -5795,12 +5795,14 @@ fn a_late_hangup_ends_a_shells_other_process_groups_and_keeps_143() {
     let scratch = Scratch::new();
     let output = scratch.path("output");
     let beat = scratch.path("beat");
+    let worker_status = scratch.path("worker-status");
     let mut command = scratch.wrapper(
         &[],
         "exec \"$PTY3_HANGUP_SHELL_BIN\" --exact hangup_forwarding_shell --nocapture --test-threads=1",
     );
     command
         .env("PTY3_HANGUP_SHELL_BEAT", &beat)
+        .env("PTY3_HANGUP_WORKER_STATUS", &worker_status)
         .env(
             "PTY3_HANGUP_SHELL_BIN",
             std::env::current_exe().expect("test binary"),
@@ -5826,6 +5828,11 @@ fn a_late_hangup_ends_a_shells_other_process_groups_and_keeps_143() {
     assert!(
         took >= Duration::from_millis(1500) && took < Duration::from_secs(5),
         "the bounded teardown took {took:?}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&worker_status).expect("worker wait status"),
+        format!("signal={:?} code=None\n", Some(libc::SIGHUP)),
+        "the shell's separate-process-group job did not die from SIGHUP"
     );
     let beats_at_exit = lines_in(&scratch, "beat");
     thread::sleep(Duration::from_millis(400));
@@ -6010,10 +6017,12 @@ fn hangup_heartbeat_worker() {
 #[test]
 fn hangup_forwarding_shell() {
     use std::os::unix::process::CommandExt;
+    use std::os::unix::process::ExitStatusExt;
 
     let Some(beat) = std::env::var_os("PTY3_HANGUP_SHELL_BEAT") else {
         return;
     };
+    let worker_status = std::env::var_os("PTY3_HANGUP_WORKER_STATUS").expect("worker status path");
     CAUGHT_HANGUP.store(false, Ordering::SeqCst);
     let handler: extern "C" fn(libc::c_int) = note_hangup;
     // SAFETY: the handler is an `extern "C" fn(c_int)` that only stores to an atomic; the set
@@ -6073,7 +6082,12 @@ fn hangup_forwarding_shell() {
     unsafe {
         libc::kill(-(worker.id() as libc::pid_t), libc::SIGHUP);
     }
-    let _ = worker.wait();
+    let status = worker.wait().expect("wait for heartbeat worker");
+    std::fs::write(
+        &worker_status,
+        format!("signal={:?} code={:?}\n", status.signal(), status.code()),
+    )
+    .expect("write worker wait status");
     // SAFETY: _exit reports the ordinary status a zsh-style HUP path produces and skips the
     // test harness, which has already served its helper role.
     unsafe {

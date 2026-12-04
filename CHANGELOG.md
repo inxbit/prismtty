@@ -9,10 +9,13 @@ All notable changes to PrismTTY are documented here.
 - When PrismTTY was sent SIGTERM, SIGINT or SIGQUIT while it wrapped a shell
   waiting at its prompt, a background job in its own process group could keep
   running after PrismTTY ended. At the two-second escalation point PrismTTY
-  now sends SIGHUP and waits up to 300 milliseconds before killing the shell's
-  process group, so the shell can hang up its other jobs. PrismTTY still ends
-  with 128 plus the signal it received, and the whole end remains bounded by
-  four seconds.
+  now sends SIGHUP to the command's process group and waits up to 300
+  milliseconds before SIGKILL, so the shell can hang up its other jobs. A
+  directly wrapped command that is still running then also receives SIGHUP
+  where it previously received SIGKILL. PrismTTY's own exit status is as
+  before, 128 plus the signal it received (or its end by SIGINT when the
+  command died from SIGINT), also when the shell exits by itself after that
+  hangup, and the end keeps the same four-second limit.
 
 ## 1.6.8 - 2026-12-03
 
