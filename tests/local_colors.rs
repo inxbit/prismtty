@@ -801,6 +801,71 @@ impl Session {
         Ok(format!("{stat:?}"))
     }
 
+    /// Waits for `needle` from a client that `fg` has just resumed. This
+    /// wait timed out once, on a loaded Mac, and the output could not say
+    /// why. On a timeout it now reports where the client and the shell
+    /// stand, sends the client one more SIGCONT, reports again, and fails
+    /// as before. How to read the report:
+    /// - the client in state T: it is stopped and the shell did not see it;
+    /// - not T, and `needle` came after the SIGCONT: the shell's continue
+    ///   was lost by the system (see `Session::wait_stop_repairing`);
+    /// - not T, its group the terminal's, and nothing came: the keys did
+    ///   not reach it, and the wrapper is a suspect.
+    fn wait_for_resumed(&self, needle: &str, client: libc::pid_t, shell: Option<libc::pid_t>) {
+        let deadline = Instant::now() + WAIT_LIMIT;
+        while !self.text().contains(needle) {
+            if Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(20));
+                continue;
+            }
+            // The output first: nothing below can lose it.
+            let output = self.text();
+            let _ = writeln!(
+                std::io::stderr(),
+                "{}: timed out after {WAIT_LIMIT:?} waiting for {needle:?}; output: {output:?}",
+                self.name()
+            );
+            let stand = |pid: libc::pid_t| ps_row(pid, "pid=,ppid=,pgid=,tpgid=,stat=,args=");
+            let before = format!(
+                "client [{}], shell [{}]",
+                stand(client),
+                shell.map(stand).unwrap_or_default()
+            );
+            let _ = writeln!(std::io::stderr(), "{}: {before}", self.name());
+            let sent = self.continue_own_client(client, shell);
+            thread::sleep(Duration::from_secs(2));
+            let came = self.text().contains(needle);
+            panic!(
+                "{}: timed out after {WAIT_LIMIT:?} waiting for {needle:?}; {before}; \
+                 one more SIGCONT: {sent}; {needle:?} came after it: {came}; \
+                 client then [{}]; output: {output:?}",
+                self.name(),
+                stand(client)
+            );
+        }
+    }
+
+    /// Sends `client` one SIGCONT if it still is a child of `shell`, and
+    /// `shell` a child of this test's wrapper. Says what it did.
+    fn continue_own_client(&self, client: libc::pid_t, shell: Option<libc::pid_t>) -> String {
+        let parent = |pid: libc::pid_t| ps_row(pid, "ppid=").parse::<libc::pid_t>().ok();
+        let wrapper = self
+            .child
+            .process_id()
+            .and_then(|pid| libc::pid_t::try_from(pid).ok());
+        let Some(shell) = shell else {
+            return "not sent (the shell's pid is unknown)".to_string();
+        };
+        if wrapper.is_none() || parent(shell) != wrapper || parent(client) != Some(shell) {
+            return format!("not sent (pid {client} is not a child of this test's shell)");
+        }
+        // SAFETY: kill only signals. `client` is, just now, a child of the
+        // shell, whose parent is this test's wrapper (its own child, not
+        // reaped, so that pid names it): a job this test started.
+        unsafe { libc::kill(client, libc::SIGCONT) };
+        "sent".to_string()
+    }
+
     /// In the foreground of the shell's terminal and running: keys typed
     /// now are its keys.
     fn wait_foreground(&self, file: &str) {
@@ -1233,6 +1298,9 @@ fn a_device_client_that_stops_itself_keeps_its_colors() {
         let prompts = session.prompts();
         session.run("alias sw='ssh match'", prompts + 1);
         session.run("sw", prompts + 2);
+        // Taken while the client runs, for `wait_for_resumed`'s report.
+        let client = session.wait_pid("client.pid");
+        let shell_pid = ps_row(client, "ppid=").parse::<libc::pid_t>().ok();
         session.type_keys(b"pause\r");
         session.wait_for("Device client suspended", 1);
         session.wait_for(session.prompt(), prompts + 3);
@@ -1240,7 +1308,7 @@ fn a_device_client_that_stops_itself_keeps_its_colors() {
         // Resumed, the client shows its prompt again and reads the keys.
         session.wait_for(session.prompt(), prompts + 4);
         session.type_keys(b"show version\r");
-        session.wait_for("Hostname: sw1", 1);
+        session.wait_for_resumed("Hostname: sw1", client, shell_pid);
         assert_eq!(
             session.profile_before("Hostname: sw1"),
             "generic, juniper",
