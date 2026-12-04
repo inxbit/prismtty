@@ -803,14 +803,17 @@ impl Session {
 
     /// Waits for `needle` from a client that `fg` has just resumed. This
     /// wait timed out once, on a loaded Mac, and the output could not say
-    /// why. On a timeout it now reports where the client and the shell
-    /// stand, sends the client one more SIGCONT, reports again, and fails
-    /// as before. How to read the report:
-    /// - the client in state T: it is stopped and the shell did not see it;
-    /// - not T, and `needle` came after the SIGCONT: the shell's continue
-    ///   was lost by the system (see `Session::wait_stop_repairing`);
-    /// - not T, its group the terminal's, and nothing came: the keys did
-    ///   not reach it, and the wrapper is a suspect.
+    /// why. On a timeout it now reports the rows of the client and the
+    /// shell, sends the client one more SIGCONT after checking the parent
+    /// chain, reports again two seconds later, and fails as before.
+    ///
+    /// The report gives clues, not a cause. State T says the client was
+    /// stopped when it was sampled; the shell may or may not have seen that
+    /// stop. `needle` present after the SIGCONT fits a continue lost by the
+    /// system (see `Session::wait_stop_repairing`), but it can also have
+    /// come by itself. A client in the terminal's foreground group that
+    /// still has not answered fits keys that did not reach it. Take a trace
+    /// before naming one of them.
     fn wait_for_resumed(&self, needle: &str, client: libc::pid_t, shell: Option<libc::pid_t>) {
         let deadline = Instant::now() + WAIT_LIMIT;
         while !self.text().contains(needle) {
@@ -818,37 +821,41 @@ impl Session {
                 thread::sleep(Duration::from_millis(20));
                 continue;
             }
-            // The output first: nothing below can lose it.
+            // The output first, before any process is looked at.
             let output = self.text();
             let _ = writeln!(
                 std::io::stderr(),
                 "{}: timed out after {WAIT_LIMIT:?} waiting for {needle:?}; output: {output:?}",
                 self.name()
             );
-            let stand = |pid: libc::pid_t| ps_row(pid, "pid=,ppid=,pgid=,tpgid=,stat=,args=");
+            let stand = |pid: libc::pid_t| ps_row_lossy(pid, "pid=,ppid=,pgid=,tpgid=,stat=,args=");
             let before = format!(
                 "client [{}], shell [{}]",
                 stand(client),
                 shell.map(stand).unwrap_or_default()
             );
             let _ = writeln!(std::io::stderr(), "{}: {before}", self.name());
+            // It can have come while the rows were taken.
+            let early = self.text().contains(needle);
             let sent = self.continue_own_client(client, shell);
             thread::sleep(Duration::from_secs(2));
-            let came = self.text().contains(needle);
+            let present = self.text().contains(needle);
             panic!(
                 "{}: timed out after {WAIT_LIMIT:?} waiting for {needle:?}; {before}; \
-                 one more SIGCONT: {sent}; {needle:?} came after it: {came}; \
-                 client then [{}]; output: {output:?}",
+                 {needle:?} present before the signal: {early}; one more SIGCONT: {sent}; \
+                 present two seconds later: {present}; client then [{}]; output: {output:?}",
                 self.name(),
                 stand(client)
             );
         }
     }
 
-    /// Sends `client` one SIGCONT if it still is a child of `shell`, and
-    /// `shell` a child of this test's wrapper. Says what it did.
+    /// Sends `client` one SIGCONT after checking that it is a child of
+    /// `shell`, and `shell` a child of this test's wrapper. Says what the
+    /// checks and the call gave; a call that succeeded is no proof that the
+    /// client resumed.
     fn continue_own_client(&self, client: libc::pid_t, shell: Option<libc::pid_t>) -> String {
-        let parent = |pid: libc::pid_t| ps_row(pid, "ppid=").parse::<libc::pid_t>().ok();
+        let parent = |pid: libc::pid_t| ps_row_lossy(pid, "ppid=").parse::<libc::pid_t>().ok();
         let wrapper = self
             .child
             .process_id()
@@ -859,11 +866,17 @@ impl Session {
         if wrapper.is_none() || parent(shell) != wrapper || parent(client) != Some(shell) {
             return format!("not sent (pid {client} is not a child of this test's shell)");
         }
-        // SAFETY: kill only signals. `client` is, just now, a child of the
-        // shell, whose parent is this test's wrapper (its own child, not
-        // reaped, so that pid names it): a job this test started.
-        unsafe { libc::kill(client, libc::SIGCONT) };
-        "sent".to_string()
+        // SAFETY: kill only signals. In the checks just above, `client` was
+        // a child of the shell, and the shell a child of this test's wrapper
+        // (its own child, not reaped, so that pid names it). The checks are
+        // snapshots, as in `nudge`: a client that ended since, with its pid
+        // taken by another child of that shell, would get the signal.
+        // SIGCONT does nothing to a process that is not stopped.
+        if unsafe { libc::kill(client, libc::SIGCONT) } == 0 {
+            "sent".to_string()
+        } else {
+            format!("kill failed: {}", std::io::Error::last_os_error())
+        }
     }
 
     /// In the foreground of the shell's terminal and running: keys typed
@@ -1065,6 +1078,18 @@ fn ps_row(pid: libc::pid_t, fields: &str) -> String {
         .output()
         .expect("ps");
     String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
+/// As `ps_row`, for a failure's report: a `ps` that cannot run is said in
+/// the row and does not panic.
+fn ps_row_lossy(pid: libc::pid_t, fields: &str) -> String {
+    match std::process::Command::new("ps")
+        .args(["-o", fields, "-p", &pid.to_string()])
+        .output()
+    {
+        Ok(out) => String::from_utf8_lossy(&out.stdout).trim().to_string(),
+        Err(error) => format!("ps failed: {error}"),
+    }
 }
 
 /// Makes the FIFO `name` in `dir` for a fake to wait at.
@@ -1300,7 +1325,7 @@ fn a_device_client_that_stops_itself_keeps_its_colors() {
         session.run("sw", prompts + 2);
         // Taken while the client runs, for `wait_for_resumed`'s report.
         let client = session.wait_pid("client.pid");
-        let shell_pid = ps_row(client, "ppid=").parse::<libc::pid_t>().ok();
+        let shell_pid = ps_row_lossy(client, "ppid=").parse::<libc::pid_t>().ok();
         session.type_keys(b"pause\r");
         session.wait_for("Device client suspended", 1);
         session.wait_for(session.prompt(), prompts + 3);
