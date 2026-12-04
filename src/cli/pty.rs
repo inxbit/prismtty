@@ -1,3 +1,4 @@
+use std::cell::UnsafeCell;
 use std::collections::VecDeque;
 use std::ffi::{OsStr, OsString};
 use std::fs::OpenOptions;
@@ -119,6 +120,27 @@ const TERMINATING_SIGNALS: [libc::c_int; 13] = [
     libc::SIGIO,
 ];
 const JOB_CONTROL_SIGNALS: [libc::c_int; 3] = [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU];
+#[cfg(target_os = "macos")]
+const FATAL_SIGNALS: [libc::c_int; 8] = [
+    libc::SIGBUS,
+    libc::SIGSEGV,
+    libc::SIGABRT,
+    libc::SIGTRAP,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGSYS,
+    libc::SIGEMT,
+];
+#[cfg(not(target_os = "macos"))]
+const FATAL_SIGNALS: [libc::c_int; 7] = [
+    libc::SIGBUS,
+    libc::SIGSEGV,
+    libc::SIGABRT,
+    libc::SIGTRAP,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGSYS,
+];
 #[cfg(target_os = "macos")]
 const CONTINUE_HANDLER_SIGNALS: [libc::c_int; 0] = [];
 #[cfg(not(target_os = "macos"))]
@@ -549,6 +571,12 @@ const RESIZE_WAKE_BYTE: u8 = b'r';
 
 static RAW_MODE_SIGNAL_PIPE: SignalPipeSlot = SignalPipeSlot::new();
 static RESIZE_SIGNAL_PIPE: SignalPipeSlot = SignalPipeSlot::new();
+static FATAL_PATH_OWNED: AtomicBool = AtomicBool::new(false);
+static FATAL_PATH_STUCK: AtomicBool = AtomicBool::new(false);
+static FATAL_SNAPSHOT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+static FATAL_RAW_MODE: FatalRawModeSlot = FatalRawModeSlot::new();
+static PREVIOUS_SIGBUS_ACTION: SavedSignalActionSlot = SavedSignalActionSlot::new();
+static PREVIOUS_SIGSEGV_ACTION: SavedSignalActionSlot = SavedSignalActionSlot::new();
 
 /// How long `SignalPipeSlot::disarm` waits for an in-flight signal handler to
 /// finish its write before giving up and leaking the descriptor instead of
@@ -611,6 +639,155 @@ impl SignalPipeSlot {
         }
         true
     }
+}
+
+/// The saved terminal attributes available to a fatal-signal handler.
+///
+/// The handler announces itself before it reads the snapshot. `disarm` first
+/// withdraws the descriptor and then waits for announced readers, so normal
+/// job-control transitions can replace the snapshot without racing a handler.
+/// Everything the handler touches is an atomic or an async-signal-safe termios
+/// call.
+struct FatalRawModeSlot {
+    stdin_fd: AtomicI32,
+    snapshot_id: AtomicU64,
+    in_flight: AtomicUsize,
+    original: UnsafeCell<mem::MaybeUninit<libc::termios>>,
+}
+
+// SAFETY: `original` is written only while `stdin_fd` is negative and after
+// every handler announced in `in_flight` has left. Handlers read it only after
+// loading a nonnegative descriptor between their in-flight increments.
+unsafe impl Sync for FatalRawModeSlot {}
+
+impl FatalRawModeSlot {
+    const fn new() -> Self {
+        Self {
+            stdin_fd: AtomicI32::new(-1),
+            snapshot_id: AtomicU64::new(0),
+            in_flight: AtomicUsize::new(0),
+            original: UnsafeCell::new(mem::MaybeUninit::uninit()),
+        }
+    }
+
+    fn arm(&self, terminal: &RawModeState) -> bool {
+        if self.stdin_fd.load(Ordering::SeqCst) == terminal.stdin_fd
+            && self.snapshot_id.load(Ordering::SeqCst) == terminal.fatal_snapshot_id
+        {
+            // The one process-wide owner is publishing the same immutable
+            // snapshot again. Leave it continuously available to handlers.
+            return false;
+        }
+        // Replacing an already published snapshot is an explicit operation:
+        // withdraw it and wait for any handler that observed it before the
+        // single fatal-path owner writes and publishes the new one.
+        self.disarm();
+        // SAFETY: the slot is unpublished and no announced handler remains.
+        unsafe {
+            (*self.original.get()).write(terminal.original);
+        }
+        self.snapshot_id
+            .store(terminal.fatal_snapshot_id, Ordering::SeqCst);
+        self.stdin_fd.store(terminal.stdin_fd, Ordering::SeqCst);
+        true
+    }
+
+    fn disarm(&self) {
+        self.stdin_fd.store(-1, Ordering::SeqCst);
+        while self.in_flight.load(Ordering::SeqCst) != 0 {
+            thread::yield_now();
+        }
+        self.snapshot_id.store(0, Ordering::SeqCst);
+    }
+
+    /// Async-signal-safe: called only from the fatal-signal handler.
+    fn restore(&self) {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        let stdin_fd = self.stdin_fd.load(Ordering::SeqCst);
+        if stdin_fd >= 0 && owns_terminal(stdin_fd) != Some(false) {
+            // SAFETY: a published slot has an initialized snapshot, and
+            // `in_flight` prevents normal code from overwriting it here.
+            let original = unsafe { &*(*self.original.get()).as_ptr() };
+            // SAFETY: the descriptor and termios snapshot stay valid for the
+            // process lifetime. tcsetattr is async-signal-safe.
+            unsafe {
+                libc::tcsetattr(stdin_fd, libc::TCSANOW, original);
+            }
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// One immutable signal action read by a fatal handler without a lock.
+/// Withdraw-before-wait makes it safe to replace between in-process sessions.
+struct SavedSignalActionSlot {
+    ready: AtomicBool,
+    in_flight: AtomicUsize,
+    action: UnsafeCell<mem::MaybeUninit<libc::sigaction>>,
+}
+
+// SAFETY: `action` is published only after initialization. `withdraw` makes
+// it unavailable and waits for every announced reader before a later write.
+unsafe impl Sync for SavedSignalActionSlot {}
+
+impl SavedSignalActionSlot {
+    const fn new() -> Self {
+        Self {
+            ready: AtomicBool::new(false),
+            in_flight: AtomicUsize::new(0),
+            action: UnsafeCell::new(mem::MaybeUninit::uninit()),
+        }
+    }
+
+    /// Concurrent outside changes to the SIGBUS or SIGSEGV disposition are
+    /// not supported: a delayed earlier handler entry may then see a later
+    /// predecessor, and a saved outside handler must stay loaded for as long
+    /// as such an entry can still run.
+    fn publish(&self, action: libc::sigaction) {
+        let mut already_published = false;
+        self.with_action(|current| {
+            already_published = signal_actions_equal(current, &action);
+        });
+        if already_published {
+            return;
+        }
+        self.withdraw();
+        // SAFETY: the slot is unavailable and no announced reader remains.
+        unsafe {
+            (*self.action.get()).write(action);
+        }
+        self.ready.store(true, Ordering::SeqCst);
+    }
+
+    fn withdraw(&self) {
+        self.ready.store(false, Ordering::SeqCst);
+        while self.in_flight.load(Ordering::SeqCst) != 0 {
+            thread::yield_now();
+        }
+    }
+
+    /// Async-signal-safe while `call` is async-signal-safe.
+    fn with_action(&self, call: impl FnOnce(&libc::sigaction)) {
+        self.in_flight.fetch_add(1, Ordering::SeqCst);
+        if self.ready.load(Ordering::SeqCst) {
+            // SAFETY: a ready slot is initialized and remains immutable until
+            // this announced reader leaves.
+            call(unsafe { &*(*self.action.get()).as_ptr() });
+        }
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn signal_actions_equal(left: &libc::sigaction, right: &libc::sigaction) -> bool {
+    left.sa_sigaction == right.sa_sigaction
+        && left.sa_flags == right.sa_flags
+        && (1..=64).all(|signal| {
+            // SAFETY: both masks came from initialized sigaction structures.
+            unsafe {
+                libc::sigismember(&left.sa_mask, signal)
+                    == libc::sigismember(&right.sa_mask, signal)
+            }
+        })
 }
 static FORWARD_CHILD_PID: AtomicI32 = AtomicI32::new(0);
 /// Serializes signal forwarding with reaping the wrapped child, and holds
@@ -3316,6 +3493,10 @@ struct RawModeState {
     stdin_fd: RawFd,
     original: libc::termios,
     raw: libc::termios,
+    /// Whether this session owns the process-wide last-chance fatal restore.
+    fatal_restore: bool,
+    /// Identifies the exact immutable snapshot published to the fatal slot.
+    fatal_snapshot_id: u64,
     /// Set when the snapshot was taken while another job owned the terminal:
     /// `original` is then that job's mode and is read again once this process
     /// reaches the foreground.
@@ -3435,10 +3616,162 @@ struct RawModeGuard {
     state: SharedRawModeState,
 }
 
+/// Restores only the saved terminal mode when PrismTTY cannot run its normal
+/// bounded cleanup. SIGBUS and SIGSEGV chain Rust's stack-overflow handler;
+/// every installed action then ends by the signal's default disposition.
+struct FatalSignalGuard {
+    previous: Vec<(libc::c_int, libc::sigaction)>,
+}
+
+/// Exclusive process-wide ownership of the fatal handlers and their two
+/// lock-free slots. A second in-process session still runs, but does not
+/// replace or withdraw the first session's fatal path.
+struct FatalPathOwner;
+
+impl FatalPathOwner {
+    fn try_acquire() -> Option<Self> {
+        FATAL_PATH_OWNED
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok()
+            .map(|_| Self)
+    }
+}
+
+impl Drop for FatalPathOwner {
+    fn drop(&mut self) {
+        // The signal actions are withdrawn before this owner is released by
+        // TerminalSession::stop. These are defensive final withdrawals for
+        // setup errors and failed cooked-mode retries.
+        FATAL_RAW_MODE.disarm();
+        if FATAL_PATH_STUCK.load(Ordering::SeqCst) {
+            // A PrismTTY action may still be installed; keep the ownership
+            // claim so another session cannot replace its saved predecessor.
+            return;
+        }
+        FATAL_PATH_OWNED.store(false, Ordering::SeqCst);
+    }
+}
+
+impl FatalSignalGuard {
+    fn start(interactive: bool) -> io::Result<Self> {
+        let mut previous = Vec::new();
+        for signal in FATAL_SIGNALS {
+            let stack_fault = signal == libc::SIGBUS || signal == libc::SIGSEGV;
+            if !interactive && !stack_fault {
+                continue;
+            }
+            let current = match signal_action(signal) {
+                Ok(current) => current,
+                Err(error) => {
+                    restore_fatal_signal_handlers(&mut previous);
+                    return Err(error);
+                }
+            };
+            if current.sa_sigaction == libc::SIG_IGN
+                || (!stack_fault && current.sa_sigaction != libc::SIG_DFL)
+            {
+                continue;
+            }
+            if stack_fault {
+                remember_previous_stack_fault_action(signal, current);
+            }
+            #[cfg(test)]
+            fatal_query_hook_for_test(signal);
+            match install_fatal_signal_handler(signal) {
+                Ok(action) => {
+                    // The installing sigaction, not the earlier query, is the
+                    // authority on what was replaced. This also makes a
+                    // second installation fail closed instead of chaining
+                    // PrismTTY's handler to itself.
+                    if is_fatal_signal_handler(&action) {
+                        FATAL_PATH_STUCK.store(true, Ordering::SeqCst);
+                        let _ = restore_signal_action(signal, &action);
+                        restore_fatal_signal_handlers(&mut previous);
+                        return Err(io::Error::new(
+                            io::ErrorKind::AlreadyExists,
+                            "fatal signal handler is already installed",
+                        ));
+                    }
+                    if action.sa_sigaction == libc::SIG_IGN
+                        || (!stack_fault && action.sa_sigaction != libc::SIG_DFL)
+                    {
+                        if stack_fault && !signal_actions_equal(&action, &current) {
+                            remember_previous_stack_fault_action(signal, action);
+                        }
+                        if let Err(error) = restore_signal_action(signal, &action) {
+                            FATAL_PATH_STUCK.store(true, Ordering::SeqCst);
+                            restore_fatal_signal_handlers(&mut previous);
+                            return Err(error);
+                        }
+                        continue;
+                    }
+                    if stack_fault && !signal_actions_equal(&action, &current) {
+                        remember_previous_stack_fault_action(signal, action);
+                    }
+                    previous.push((signal, action));
+                }
+                Err(error) => {
+                    restore_fatal_signal_handlers(&mut previous);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(Self { previous })
+    }
+}
+
+fn is_fatal_signal_handler(action: &libc::sigaction) -> bool {
+    action.sa_sigaction == restore_raw_mode_for_fatal_signal as *const () as libc::sighandler_t
+}
+
+fn restore_signal_action(signal: libc::c_int, action: &libc::sigaction) -> io::Result<()> {
+    // SAFETY: `action` was returned by sigaction for this signal and remains
+    // valid for the duration of the call.
+    if unsafe { libc::sigaction(signal, action, std::ptr::null_mut()) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
+#[cfg(test)]
+static FATAL_QUERY_HOOK: Mutex<Option<fn(libc::c_int)>> = Mutex::new(None);
+
+#[cfg(test)]
+fn fatal_query_hook_for_test(signal: libc::c_int) {
+    let hook = *FATAL_QUERY_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some(hook) = hook {
+        hook(signal);
+    }
+}
+
+impl Drop for FatalSignalGuard {
+    fn drop(&mut self) {
+        restore_fatal_signal_handlers(&mut self.previous);
+    }
+}
+
+fn restore_fatal_signal_handlers(handlers: &mut Vec<(libc::c_int, libc::sigaction)>) {
+    let mut failed = Vec::new();
+    for (signal, previous) in handlers.drain(..) {
+        if restore_signal_action(signal, &previous).is_err() {
+            failed.push((signal, previous));
+        }
+    }
+    *handlers = failed;
+    if !handlers.is_empty() {
+        // A handler may still name PrismTTY, so no later session may become a
+        // second owner and replace its saved predecessor.
+        FATAL_PATH_STUCK.store(true, Ordering::SeqCst);
+    }
+}
+
 impl RawModeGuard {
-    fn enable(state: SharedRawModeState) -> Result<Self, CliError> {
+    fn enable(state: SharedRawModeState, fatal_restore: bool) -> Result<Self, CliError> {
         let stdin = io::stdin();
-        let terminal = raw_mode_state_for(stdin.as_fd().as_raw_fd())?;
+        let terminal = raw_mode_state_for(stdin.as_fd().as_raw_fd(), fatal_restore)?;
         let activated = state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -3460,6 +3793,102 @@ impl Drop for RawModeGuard {
             warn(format_args!(
                 "prismtty: could not restore terminal during cleanup: {error}"
             ));
+        }
+    }
+}
+
+extern "C" fn restore_raw_mode_for_fatal_signal(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) {
+    let errno = nix::errno::Errno::last_raw();
+    FATAL_RAW_MODE.restore();
+    nix::errno::Errno::set_raw(errno);
+    if signal == libc::SIGBUS || signal == libc::SIGSEGV {
+        call_previous_stack_fault_handler(signal, info, context);
+    }
+    finish_fatal_signal(signal);
+}
+
+fn previous_stack_fault_action(signal: libc::c_int) -> &'static SavedSignalActionSlot {
+    if signal == libc::SIGBUS {
+        &PREVIOUS_SIGBUS_ACTION
+    } else {
+        debug_assert_eq!(signal, libc::SIGSEGV);
+        &PREVIOUS_SIGSEGV_ACTION
+    }
+}
+
+fn remember_previous_stack_fault_action(signal: libc::c_int, action: libc::sigaction) {
+    previous_stack_fault_action(signal).publish(action);
+}
+
+fn call_previous_stack_fault_handler(
+    signal: libc::c_int,
+    info: *mut libc::siginfo_t,
+    context: *mut libc::c_void,
+) {
+    previous_stack_fault_action(signal).with_action(|action| {
+        let handler = action.sa_sigaction;
+        if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
+            return;
+        }
+        if action.sa_flags & libc::SA_SIGINFO != 0 {
+            // Rust's stack-overflow action uses SA_SIGINFO | SA_ONSTACK, an
+            // empty mask and no SA_RESETHAND, so direct chaining here keeps
+            // its relevant semantics. Arbitrary embedding handlers are not
+            // supported: their sa_mask, SA_RESETHAND and nonlocal control
+            // flow are not reproduced by this direct call.
+            // SAFETY: SA_SIGINFO means the saved address has this
+            // three-argument signal-handler ABI. The kernel supplied `info`
+            // and `context`.
+            let handler: unsafe extern "C" fn(
+                libc::c_int,
+                *mut libc::siginfo_t,
+                *mut libc::c_void,
+            ) = unsafe { mem::transmute(handler) };
+            // SAFETY: the saved handler accepts the kernel-supplied arguments
+            // by the ABI checked above.
+            unsafe {
+                handler(signal, info, context);
+            }
+        } else {
+            // SAFETY: without SA_SIGINFO the saved address has the
+            // one-argument signal-handler ABI.
+            let handler: unsafe extern "C" fn(libc::c_int) = unsafe { mem::transmute(handler) };
+            // SAFETY: the saved handler accepts the signal by the ABI checked
+            // above.
+            unsafe {
+                handler(signal);
+            }
+        }
+    });
+}
+
+fn finish_fatal_signal(signal: libc::c_int) {
+    // Put the default disposition back first, then queue the signal to this
+    // same thread. Because the delivered signal is blocked until sigreturn,
+    // the default action runs before the interrupted instruction can resume.
+    // SAFETY: every operation below is async-signal-safe on macOS and Linux.
+    unsafe {
+        let mut default = mem::zeroed::<libc::sigaction>();
+        default.sa_sigaction = libc::SIG_DFL;
+        libc::sigemptyset(&mut default.sa_mask);
+        if libc::sigaction(signal, &default, std::ptr::null_mut()) != 0
+            && libc::signal(signal, libc::SIG_DFL) == libc::SIG_ERR
+        {
+            // With PrismTTY's disposition still installed, another delivery
+            // can only recurse. No remaining async-signal-safe operation can
+            // preserve a signal wait status, so this is the last-resort stop.
+            libc::_exit(128 + signal);
+        }
+        if libc::pthread_kill(libc::pthread_self(), signal) != 0
+            && libc::kill(libc::getpid(), signal) != 0
+        {
+            // The default disposition is installed, but neither delivery API
+            // could queue it. Avoid returning to application code.
+            libc::_exit(128 + signal);
         }
     }
 }
@@ -3551,9 +3980,16 @@ fn suspend_raw_mode_from_signal_state(state: &Mutex<RawModeLifecycle>) -> io::Re
 /// also guards a termination that arrives before the continue.
 fn restore_cooked_mode_in_foreground(active: &RawModeState) -> io::Result<()> {
     if owns_terminal(active.stdin_fd) == Some(false) {
+        if active.fatal_restore {
+            FATAL_RAW_MODE.disarm();
+        }
         return Ok(());
     }
-    restore_terminal_attrs(active.stdin_fd, &active.original)
+    restore_terminal_attrs(active.stdin_fd, &active.original)?;
+    if active.fatal_restore {
+        FATAL_RAW_MODE.disarm();
+    }
+    Ok(())
 }
 
 fn reapply_raw_mode_from_signal_state(state: &Mutex<RawModeLifecycle>) -> io::Result<()> {
@@ -3570,7 +4006,7 @@ fn reassert_raw_mode_from_signal_state(state: &Mutex<RawModeLifecycle>) -> io::R
         .reassert_with(apply_raw_mode_in_foreground)
 }
 
-fn raw_mode_state_for(stdin_fd: RawFd) -> io::Result<RawModeState> {
+fn raw_mode_state_for(stdin_fd: RawFd, fatal_restore: bool) -> io::Result<RawModeState> {
     let original = terminal_attrs(stdin_fd)?;
     let mut raw = original;
     // SAFETY: `raw` is a valid termios copied from tcgetattr; cfmakeraw only rewrites its
@@ -3582,6 +4018,12 @@ fn raw_mode_state_for(stdin_fd: RawFd) -> io::Result<RawModeState> {
         stdin_fd,
         original,
         raw,
+        fatal_restore,
+        fatal_snapshot_id: if fatal_restore {
+            FATAL_SNAPSHOT_SEQUENCE.fetch_add(1, Ordering::SeqCst)
+        } else {
+            0
+        },
         snapshot_stale: false,
     })
 }
@@ -3590,15 +4032,31 @@ fn raw_mode_state_for(stdin_fd: RawFd) -> io::Result<RawModeState> {
 /// `None` and leaves the terminal to its foreground job. The signal masks in
 /// force here hold SIGTTOU, so the kernel would not refuse the write itself.
 fn apply_raw_mode_in_foreground(terminal: &RawModeState) -> io::Result<Option<RawModeState>> {
+    apply_raw_mode_in_foreground_with(terminal, set_terminal_attrs_retrying_eintr)
+}
+
+fn apply_raw_mode_in_foreground_with(
+    terminal: &RawModeState,
+    set_attrs: impl FnOnce(RawFd, &libc::termios) -> io::Result<()>,
+) -> io::Result<Option<RawModeState>> {
     if owns_terminal(terminal.stdin_fd) == Some(false) {
+        if terminal.fatal_restore {
+            FATAL_RAW_MODE.disarm();
+        }
         return Ok(None);
     }
     let terminal = if terminal.snapshot_stale {
-        raw_mode_state_for(terminal.stdin_fd)?
+        raw_mode_state_for(terminal.stdin_fd, terminal.fatal_restore)?
     } else {
         *terminal
     };
-    set_terminal_attrs_retrying_eintr(terminal.stdin_fd, &terminal.raw)?;
+    let published = terminal.fatal_restore && FATAL_RAW_MODE.arm(&terminal);
+    if let Err(error) = set_attrs(terminal.stdin_fd, &terminal.raw) {
+        if published {
+            FATAL_RAW_MODE.disarm();
+        }
+        return Err(error);
+    }
     Ok(Some(terminal))
 }
 
@@ -4193,17 +4651,33 @@ fn catch_signals_again(handlers: &[(libc::c_int, libc::sigaction)], messages_giv
 struct TerminalSession {
     signal_watcher: Option<SessionSignalWatcher>,
     raw_mode: Option<RawModeGuard>,
+    fatal_signals: Option<FatalSignalGuard>,
+    fatal_owner: Option<FatalPathOwner>,
 }
 
 impl TerminalSession {
     fn start(interactive: bool, sigint_left_default: bool) -> Result<Self, CliError> {
+        // Acquire before any fatal slot is published or fatal action is
+        // installed. The command-line program has one session; an embedding
+        // with overlap leaves the later session without last-chance restore.
+        let fatal_owner = FatalPathOwner::try_acquire();
+        // Install the fatal actions before the watcher thread exists. A
+        // thread that is already inside the earlier SIGBUS or SIGSEGV handler
+        // puts the default action back when it returns; started later, the
+        // watcher cannot do that over PrismTTY's action once raw mode is on.
+        let fatal_signals = if fatal_owner.is_some() {
+            Some(FatalSignalGuard::start(interactive)?)
+        } else {
+            None
+        };
         let raw_mode_state = Arc::new(Mutex::new(RawModeLifecycle::Inactive));
         let mut signal_watcher =
             SessionSignalWatcher::start(Arc::clone(&raw_mode_state), sigint_left_default)?;
         let raw_mode = if interactive {
-            match RawModeGuard::enable(raw_mode_state) {
+            match RawModeGuard::enable(raw_mode_state, fatal_owner.is_some()) {
                 Ok(raw_mode) => Some(raw_mode),
                 Err(error) => {
+                    drop(fatal_signals);
                     if let Some(watcher_error) = signal_watcher.stop() {
                         return Err(watcher_error.into());
                     }
@@ -4216,6 +4690,8 @@ impl TerminalSession {
         Ok(Self {
             signal_watcher: Some(signal_watcher),
             raw_mode,
+            fatal_signals,
+            fatal_owner,
         })
     }
 
@@ -4246,6 +4722,8 @@ impl TerminalSession {
             error = signal_watcher.stop_before_raw_guard();
         }
         drop(self.raw_mode.take());
+        drop(self.fatal_signals.take());
+        drop(self.fatal_owner.take());
         if let Some(failure) = failure {
             // Failure paths with a registered child perform their bounded
             // cleanup before this call. The watcher is joined and the raw
@@ -4963,6 +5441,18 @@ fn signal_is_ignored(signal: libc::c_int) -> bool {
     queried && current.sa_sigaction == libc::SIG_IGN
 }
 
+fn signal_action(signal: libc::c_int) -> io::Result<libc::sigaction> {
+    // SAFETY: sigaction is a plain C struct; the query fills `current` before
+    // it is returned.
+    let mut current = unsafe { mem::zeroed::<libc::sigaction>() };
+    // SAFETY: a null new-action pointer only queries the disposition.
+    if unsafe { libc::sigaction(signal, std::ptr::null(), &mut current) } == 0 {
+        Ok(current)
+    } else {
+        Err(io::Error::last_os_error())
+    }
+}
+
 /// Puts prismtty's handler for the session signals on `signal`, with the
 /// context it needs (SA_SIGINFO, see `block_messages_on_return`), and
 /// returns the action it replaced.
@@ -4982,6 +5472,38 @@ fn install_session_handler_for_setup(signal: libc::c_int) -> io::Result<libc::si
         return Err(io::Error::other("injected signal handler setup failure"));
     }
     install_session_handler(signal)
+}
+
+fn install_fatal_signal_handler(signal: libc::c_int) -> io::Result<libc::sigaction> {
+    // SAFETY: sigaction is a plain C struct; the fields used are initialized
+    // below.
+    let mut action = unsafe { mem::zeroed::<libc::sigaction>() };
+    // SAFETY: sigaction is a plain C struct and fills `previous` before it is
+    // returned.
+    let mut previous = unsafe { mem::zeroed::<libc::sigaction>() };
+    action.sa_sigaction = restore_raw_mode_for_fatal_signal as *const () as libc::sighandler_t;
+    action.sa_flags = libc::SA_SIGINFO | libc::SA_ONSTACK;
+    // Block the whole fatal set while the one immutable snapshot is read and
+    // restored. The handler changes the delivered signal to its default
+    // disposition only after that restoration.
+    // SAFETY: `action.sa_mask` is a valid, exclusively borrowed sigset_t.
+    unsafe {
+        libc::sigemptyset(&mut action.sa_mask);
+        for blocked in FATAL_SIGNALS {
+            libc::sigaddset(&mut action.sa_mask, blocked);
+        }
+        // The foreground-owner check and tcsetattr are separate operations.
+        // If ownership changes between them, block the job-control signal the
+        // terminal write would otherwise raise in this handler.
+        libc::sigaddset(&mut action.sa_mask, libc::SIGTTOU);
+    }
+    // SAFETY: the handler has the SA_SIGINFO ABI and lives for the process;
+    // both action structures are valid for the call.
+    if unsafe { libc::sigaction(signal, &action, &mut previous) } == 0 {
+        Ok(previous)
+    } else {
+        Err(io::Error::last_os_error())
+    }
 }
 
 /// `handler` is the address of an `extern "C"` function that lives for the
@@ -5333,6 +5855,25 @@ mod tests {
     /// process-wide state that tests running in parallel threads would see.
     const PROBE: &str = "PRISMTTY_UNIT_TEST_PROBE";
 
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        fn notify_is_valid_token(token: libc::c_int) -> bool;
+    }
+
+    fn settle_fork_handlers() {
+        #[cfg(target_os = "macos")]
+        {
+            static SETTLED: std::sync::Once = std::sync::Once::new();
+            SETTLED.call_once(|| {
+                // SAFETY: this harmless query initializes libnotify on a
+                // normal thread before a multithreaded test process forks.
+                unsafe {
+                    let _ = notify_is_valid_token(0);
+                }
+            });
+        }
+    }
+
     /// The state a probe was started for, or `None` when it runs as an
     /// ordinary test of the suite, where it does nothing.
     fn probe_state(probe: &str) -> Option<String> {
@@ -5348,7 +5889,54 @@ mod tests {
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, path)| path);
-        let output = std::process::Command::new(std::env::current_exe().expect("test binary"))
+        settle_fork_handlers();
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                &format!("{module}::{probe}"),
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(PROBE, format!("{probe}:{state}"));
+        let output = command.output().expect("run the probe");
+        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert!(
+            output.status.success() && printed.contains("1 passed"),
+            "probe {probe} for {state}: {output:?}"
+        );
+        printed
+    }
+
+    /// Runs a probe with a foreground controlling terminal and returns its
+    /// real wait status, captured terminal output, and complete-mode restore.
+    #[allow(
+        clippy::zombie_processes,
+        reason = "the raw waitpid below reaps the child and preserves its signal status"
+    )]
+    fn run_raw_fatal_probe_for(
+        probe: &str,
+        state: &str,
+    ) -> (std::process::ExitStatus, Vec<u8>, bool, bool) {
+        use std::os::unix::fs::OpenOptionsExt;
+        use std::os::unix::process::CommandExt;
+
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("open probe PTY");
+        let tty_path = pair.master.tty_name().expect("probe PTY name");
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(tty_path)
+            .expect("open probe terminal");
+        let original = nix::sys::termios::tcgetattr(&tty).expect("probe original mode");
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
             .args([
                 "--exact",
                 &format!("{module}::{probe}"),
@@ -5356,14 +5944,600 @@ mod tests {
                 "--test-threads=1",
             ])
             .env(PROBE, format!("{probe}:{state}"))
-            .output()
-            .expect("run the probe");
-        let printed = String::from_utf8_lossy(&output.stdout).into_owned();
+            .stdin(tty.try_clone().expect("probe stdin"))
+            .stdout(tty.try_clone().expect("probe stdout"))
+            .stderr(tty.try_clone().expect("probe stderr"));
+        // SAFETY: this runs after fork and before exec. It calls only
+        // async-signal-safe functions with stack-local initialized values.
+        unsafe {
+            command.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                if libc::setrlimit(libc::RLIMIT_CORE, &limit) != 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::setsid() < 0 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) < 0 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                let mut signals = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut signals);
+                for signal in super::FATAL_SIGNALS {
+                    libc::sigaddset(&mut signals, signal);
+                    libc::signal(signal, libc::SIG_DFL);
+                }
+                libc::sigprocmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        settle_fork_handlers();
+        let child = command.spawn().expect("spawn fatal probe");
+        let child_pid = child.id() as libc::pid_t;
+        drop(pair.slave);
+        let master_fd = pair.master.as_raw_fd().expect("probe master fd");
+        super::set_fd_nonblocking(master_fd).expect("nonblocking probe master");
+        let mut output = Vec::new();
+        let drain_output = |output: &mut Vec<u8>| {
+            let mut buffer = [0_u8; 4096];
+            loop {
+                // SAFETY: `buffer` is valid for writes and the master remains open.
+                let read =
+                    unsafe { libc::read(master_fd, buffer.as_mut_ptr().cast(), buffer.len()) };
+                if read > 0 {
+                    output.extend_from_slice(&buffer[..read as usize]);
+                    continue;
+                }
+                if read == 0 {
+                    break;
+                }
+                let error = std::io::Error::last_os_error();
+                if matches!(error.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EIO)) {
+                    break;
+                }
+                panic!("read fatal probe output: {error}");
+            }
+        };
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut timed_out = false;
+        let raw_status = loop {
+            drain_output(&mut output);
+            let mut status = 0;
+            // SAFETY: `child_pid` is the exact unreaped child this test owns;
+            // `status` is valid for the call.
+            let waited = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+            if waited == child_pid {
+                break status;
+            }
+            assert_eq!(
+                waited,
+                0,
+                "waitpid fatal probe: {}",
+                std::io::Error::last_os_error()
+            );
+            if Instant::now() >= deadline {
+                timed_out = true;
+                // SAFETY: this is the exact child started above and it has not
+                // been reaped, so its pid cannot have been reused.
+                assert_eq!(unsafe { libc::kill(child_pid, libc::SIGKILL) }, 0);
+                let kill_deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    // SAFETY: as above, this exact child remains unreaped.
+                    let waited = unsafe { libc::waitpid(child_pid, &mut status, libc::WNOHANG) };
+                    if waited == child_pid {
+                        break;
+                    }
+                    assert_eq!(waited, 0, "waitpid killed fatal probe");
+                    assert!(
+                        Instant::now() < kill_deadline,
+                        "fatal probe resisted SIGKILL"
+                    );
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                break status;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        use std::os::unix::process::ExitStatusExt;
+        let status = std::process::ExitStatus::from_raw(raw_status);
+        drain_output(&mut output);
+        #[cfg(target_os = "macos")]
+        let final_mode = {
+            // macOS revokes the slave when its session leader dies, but the
+            // master shares and retains the terminal settings.
+            // SAFETY: `master_fd` remains open for this borrowed call.
+            let master = unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) };
+            nix::sys::termios::tcgetattr(master).expect("probe final mode")
+        };
+        #[cfg(not(target_os = "macos"))]
+        let final_mode = nix::sys::termios::tcgetattr(&tty).expect("probe final mode");
+        let restored = final_mode == original;
+        (status, output, restored, timed_out)
+    }
+
+    fn run_raw_fatal_probe(probe: &str) -> (std::process::ExitStatus, Vec<u8>, bool, bool) {
+        run_raw_fatal_probe_for(probe, "run")
+    }
+
+    #[test]
+    fn real_abort_restores_the_terminal() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        let probe = "real_abort_restores_the_terminal";
+        if probe_state(probe).is_some() {
+            let _session = super::TerminalSession::start(true, false).expect("start raw session");
+            println!("READY");
+            std::io::stdout().flush().expect("flush READY");
+            std::process::abort();
+        }
+
+        let (status, output, restored, timed_out) = run_raw_fatal_probe(probe);
+        assert!(!timed_out, "abort probe timed out: {output:?}");
+        assert_eq!(status.signal(), Some(libc::SIGABRT), "{output:?}");
+        assert!(restored, "abort left the terminal raw: {output:?}");
+    }
+
+    #[test]
+    fn rust_stack_overflow_reports_and_restores_the_terminal() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        let probe = "rust_stack_overflow_reports_and_restores_the_terminal";
+        if probe_state(probe).is_some() {
+            #[allow(unconditional_recursion)]
+            #[inline(never)]
+            fn overflow(depth: usize) -> usize {
+                let padding = [0_u8; 1024];
+                std::hint::black_box(&padding);
+                overflow(depth.wrapping_add(1)).wrapping_add(usize::from(padding[depth & 1023]))
+            }
+
+            let _session = super::TerminalSession::start(true, false).expect("start raw session");
+            println!("READY");
+            std::io::stdout().flush().expect("flush READY");
+            let thread = std::thread::Builder::new()
+                .name("overflow-probe".to_owned())
+                .stack_size(64 * 1024)
+                .spawn(|| overflow(0))
+                .expect("spawn overflow thread");
+            let _ = thread.join();
+            panic!("stack-overflow probe survived");
+        }
+
+        let (status, output, restored, timed_out) = run_raw_fatal_probe(probe);
+        assert!(!timed_out, "stack-overflow probe timed out: {output:?}");
+        assert_eq!(status.signal(), Some(libc::SIGABRT), "{output:?}");
         assert!(
-            output.status.success() && printed.contains("1 passed"),
-            "probe {probe} for {state}: {output:?}"
+            output
+                .windows(b"has overflowed its stack".len())
+                .any(|window| window == b"has overflowed its stack"),
+            "Rust stack-overflow report missing: {:?}",
+            String::from_utf8_lossy(&output)
         );
-        printed
+        assert!(restored, "stack overflow left the terminal raw: {output:?}");
+    }
+
+    fn saved_stack_action_is_not_fatal(signal: libc::c_int) -> bool {
+        let mut safe = false;
+        super::previous_stack_fault_action(signal).with_action(|action| {
+            safe = !super::is_fatal_signal_handler(action);
+        });
+        safe
+    }
+
+    #[test]
+    fn overlapping_sessions_restore_fatal_dispositions_in_both_drop_orders() {
+        let probe = "overlapping_sessions_restore_fatal_dispositions_in_both_drop_orders";
+        let Some(order) = probe_state(probe) else {
+            run_probe(probe, "owner-first");
+            run_probe(probe, "nonowner-first");
+            return;
+        };
+
+        let before: Vec<_> = super::FATAL_SIGNALS
+            .into_iter()
+            .map(|signal| {
+                (
+                    signal,
+                    super::signal_action(signal).expect("initial action"),
+                )
+            })
+            .collect();
+        let first = super::TerminalSession::start(false, false).expect("first session");
+        let second = super::TerminalSession::start(false, false).expect("second session");
+        assert!(first.fatal_owner.is_some() && first.fatal_signals.is_some());
+        assert!(second.fatal_owner.is_none() && second.fatal_signals.is_none());
+        for signal in [libc::SIGBUS, libc::SIGSEGV] {
+            let installed = super::signal_action(signal).expect("installed action");
+            assert!(super::is_fatal_signal_handler(&installed));
+            // SAFETY: the installed action has an initialized mask.
+            let blocks_sigttou = unsafe { libc::sigismember(&installed.sa_mask, libc::SIGTTOU) };
+            assert_eq!(blocks_sigttou, 1);
+            assert!(saved_stack_action_is_not_fatal(signal));
+        }
+
+        if order == "owner-first" {
+            drop(first);
+            drop(second);
+        } else {
+            assert_eq!(order, "nonowner-first");
+            drop(second);
+            drop(first);
+        }
+
+        for (signal, expected) in before {
+            let actual = super::signal_action(signal).expect("restored action");
+            assert!(
+                super::signal_actions_equal(&actual, &expected),
+                "signal {signal} disposition changed"
+            );
+        }
+    }
+
+    extern "C" fn raced_stack_fault_handler(_signal: libc::c_int) {}
+
+    fn saved_stack_action_matches(signal: libc::c_int, expected: &libc::sigaction) -> bool {
+        let mut matches = false;
+        super::previous_stack_fault_action(signal).with_action(|action| {
+            matches = super::signal_actions_equal(action, expected);
+        });
+        matches
+    }
+
+    fn replace_bus_action_after_query(signal: libc::c_int) {
+        let queried = super::signal_action(signal).expect("queried signal action");
+        assert!(
+            saved_stack_action_matches(signal, &queried),
+            "queried action was not published before installing signal {signal}"
+        );
+        if signal != libc::SIGBUS {
+            return;
+        }
+        super::install_signal_handler(
+            signal,
+            raced_stack_fault_handler as *const () as libc::sighandler_t,
+            libc::SA_RESTART,
+        )
+        .expect("replace queried action");
+    }
+
+    #[test]
+    fn fatal_install_saves_the_action_returned_by_sigaction() {
+        let probe = "fatal_install_saves_the_action_returned_by_sigaction";
+        let Some(state) = probe_state(probe) else {
+            run_probe(probe, "raced");
+            run_probe(probe, "ignored");
+            return;
+        };
+
+        let original = super::signal_action(libc::SIGBUS).expect("initial SIGBUS action");
+        if state == "ignored" {
+            // SAFETY: sigaction is a plain C struct whose used fields and mask
+            // are initialized below.
+            let mut ignored = unsafe { std::mem::zeroed::<libc::sigaction>() };
+            ignored.sa_sigaction = libc::SIG_IGN;
+            // SAFETY: the mask is valid and exclusively borrowed.
+            unsafe {
+                libc::sigemptyset(&mut ignored.sa_mask);
+            }
+            super::restore_signal_action(libc::SIGBUS, &ignored).expect("ignore SIGBUS");
+            assert!(!super::PREVIOUS_SIGBUS_ACTION.ready.load(Ordering::SeqCst));
+            let guard = super::FatalSignalGuard::start(false).expect("fatal guard");
+            assert!(!super::PREVIOUS_SIGBUS_ACTION.ready.load(Ordering::SeqCst));
+            drop(guard);
+            assert!(!super::PREVIOUS_SIGBUS_ACTION.ready.load(Ordering::SeqCst));
+            super::restore_signal_action(libc::SIGBUS, &original).expect("restore original SIGBUS");
+            return;
+        }
+        assert_eq!(state, "raced");
+
+        *super::FATAL_QUERY_HOOK.lock().unwrap() = Some(replace_bus_action_after_query);
+        let guard = super::FatalSignalGuard::start(false).expect("fatal guard");
+        let mut raced = None;
+        super::PREVIOUS_SIGBUS_ACTION.with_action(|action| raced = Some(*action));
+        let raced = raced.expect("raced SIGBUS action was published");
+        assert_eq!(
+            raced.sa_sigaction,
+            raced_stack_fault_handler as *const () as libc::sighandler_t
+        );
+        assert!(saved_stack_action_matches(libc::SIGBUS, &raced));
+        drop(guard);
+        assert!(saved_stack_action_matches(libc::SIGBUS, &raced));
+
+        let second = super::FatalSignalGuard::start(false).expect("second fatal guard");
+        assert!(saved_stack_action_matches(libc::SIGBUS, &raced));
+        drop(second);
+        assert!(saved_stack_action_matches(libc::SIGBUS, &raced));
+        *super::FATAL_QUERY_HOOK.lock().unwrap() = None;
+
+        let restored = super::signal_action(libc::SIGBUS).expect("restored SIGBUS action");
+        assert!(super::signal_actions_equal(&restored, &raced));
+        super::restore_signal_action(libc::SIGBUS, &original).expect("restore original SIGBUS");
+    }
+
+    static TERM_ACTION_BEFORE_SESSION: Mutex<Option<libc::sigaction>> = Mutex::new(None);
+    static FATAL_INSTALLS_SEEN: AtomicBool = AtomicBool::new(false);
+    static WATCHER_SEEN_AT_FATAL_INSTALL: AtomicBool = AtomicBool::new(false);
+
+    /// The watcher installs its SIGTERM action when it starts, so a changed
+    /// SIGTERM action at a fatal install means the watcher came first.
+    fn note_watcher_at_fatal_install(_signal: libc::c_int) {
+        let before = TERM_ACTION_BEFORE_SESSION
+            .lock()
+            .unwrap()
+            .expect("SIGTERM action recorded");
+        let now = super::signal_action(libc::SIGTERM).expect("SIGTERM action");
+        FATAL_INSTALLS_SEEN.store(true, Ordering::SeqCst);
+        if !super::signal_actions_equal(&now, &before) {
+            WATCHER_SEEN_AT_FATAL_INSTALL.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // A thread already inside the earlier SIGBUS or SIGSEGV handler puts the
+    // default action back when it returns. The watcher thread must therefore
+    // not exist yet when PrismTTY's fatal actions are installed.
+    #[test]
+    fn fatal_actions_are_installed_before_the_signal_watcher_starts() {
+        let probe = "fatal_actions_are_installed_before_the_signal_watcher_starts";
+        if probe_state(probe).is_none() {
+            run_probe(probe, "run");
+            return;
+        }
+
+        let before = super::signal_action(libc::SIGTERM).expect("initial SIGTERM action");
+        *TERM_ACTION_BEFORE_SESSION.lock().unwrap() = Some(before);
+        *super::FATAL_QUERY_HOOK.lock().unwrap() = Some(note_watcher_at_fatal_install);
+        let session = super::TerminalSession::start(false, false).expect("session starts");
+        *super::FATAL_QUERY_HOOK.lock().unwrap() = None;
+
+        assert!(
+            FATAL_INSTALLS_SEEN.load(Ordering::SeqCst),
+            "no fatal action was installed"
+        );
+        let during = super::signal_action(libc::SIGTERM).expect("session SIGTERM action");
+        assert!(
+            !super::signal_actions_equal(&during, &before),
+            "the watcher did not install its SIGTERM action, so this test cannot see it"
+        );
+        assert!(
+            !WATCHER_SEEN_AT_FATAL_INSTALL.load(Ordering::SeqCst),
+            "the signal watcher started before the fatal actions were installed"
+        );
+        drop(session);
+    }
+
+    #[test]
+    fn fatal_slot_replaces_snapshots_and_owner_clears_failed_retries() {
+        let probe = "fatal_slot_replaces_snapshots_and_owner_clears_failed_retries";
+        if probe_state(probe).is_none() {
+            run_probe(probe, "run");
+            return;
+        }
+
+        let owner = super::FatalPathOwner::try_acquire().expect("fatal owner");
+        // SAFETY: termios is a plain C struct and is only inspected here.
+        let mut first_original = unsafe { std::mem::zeroed::<libc::termios>() };
+        first_original.c_lflag = 1;
+        let first = super::RawModeState {
+            stdin_fd: 123,
+            original: first_original,
+            raw: first_original,
+            fatal_restore: true,
+            fatal_snapshot_id: 1,
+            snapshot_stale: false,
+        };
+        assert!(super::FATAL_RAW_MODE.arm(&first));
+        let mut second = first;
+        second.original.c_lflag = 2;
+        second.fatal_snapshot_id = 2;
+        assert!(super::FATAL_RAW_MODE.arm(&second));
+        // SAFETY: the slot is published and this normal thread is its sole
+        // owner, so the initialized immutable snapshot can be inspected.
+        let stored = unsafe { &*(*super::FATAL_RAW_MODE.original.get()).as_ptr() };
+        assert_eq!(stored.c_lflag, 2, "already-armed slot retained stale data");
+
+        let state = Arc::new(Mutex::new(super::RawModeLifecycle::Active(second)));
+        assert!(super::terminate_raw_mode_from_signal_state(&state).is_err());
+        drop(super::RawModeGuard {
+            state: Arc::clone(&state),
+        });
+        assert_eq!(super::FATAL_RAW_MODE.stdin_fd.load(Ordering::SeqCst), 123);
+        drop(owner);
+        assert_eq!(super::FATAL_RAW_MODE.stdin_fd.load(Ordering::SeqCst), -1);
+    }
+
+    #[test]
+    fn failed_active_reassert_keeps_fatal_snapshot_armed() {
+        let probe = "failed_active_reassert_keeps_fatal_snapshot_armed";
+        if probe_state(probe).is_none() {
+            run_probe(probe, "run");
+            return;
+        }
+
+        let owner = super::FatalPathOwner::try_acquire().expect("fatal owner");
+        // SAFETY: termios is a plain C struct. The invalid descriptor makes
+        // tcsetattr fail without applying it.
+        let attrs = unsafe { std::mem::zeroed::<libc::termios>() };
+        let terminal = super::RawModeState {
+            stdin_fd: 123,
+            original: attrs,
+            raw: attrs,
+            fatal_restore: true,
+            fatal_snapshot_id: 3,
+            snapshot_stale: false,
+        };
+        assert!(super::FATAL_RAW_MODE.arm(&terminal));
+        let mut lifecycle = super::RawModeLifecycle::Active(terminal);
+        let error = lifecycle
+            .reassert_with(super::apply_raw_mode_in_foreground)
+            .expect_err("invalid terminal must fail");
+        assert_eq!(error.raw_os_error(), Some(libc::EBADF));
+        assert!(matches!(lifecycle, super::RawModeLifecycle::Active(_)));
+        assert_eq!(super::FATAL_RAW_MODE.stdin_fd.load(Ordering::SeqCst), 123);
+        drop(owner);
+    }
+
+    #[test]
+    fn failed_suspended_resume_withdraws_its_new_fatal_snapshot() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let probe = "failed_suspended_resume_withdraws_its_new_fatal_snapshot";
+        if probe_state(probe).is_none() {
+            run_probe(probe, "run");
+            return;
+        }
+
+        let owner = super::FatalPathOwner::try_acquire().expect("fatal owner");
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("open probe PTY");
+        let tty_path = pair.master.tty_name().expect("probe PTY name");
+        let tty = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(tty_path)
+            .expect("open probe terminal");
+        let mut terminal =
+            super::raw_mode_state_for(tty.as_raw_fd(), true).expect("stale raw state");
+        terminal.snapshot_stale = true;
+        let mut lifecycle = super::RawModeLifecycle::Suspended(terminal);
+
+        let error = lifecycle
+            .resume_with(|terminal| {
+                super::apply_raw_mode_in_foreground_with(terminal, |_, _| {
+                    Err(std::io::Error::other("injected raw write failure"))
+                })
+            })
+            .expect_err("raw write must fail");
+
+        assert_eq!(error.kind(), std::io::ErrorKind::Other);
+        assert!(matches!(lifecycle, super::RawModeLifecycle::Suspended(_)));
+        assert_eq!(super::FATAL_RAW_MODE.stdin_fd.load(Ordering::SeqCst), -1);
+        drop(owner);
+    }
+
+    #[test]
+    fn instruction_faults_restore_the_terminal_without_looping() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        let probe = "instruction_faults_restore_the_terminal_without_looping";
+        if let Some(state) = probe_state(probe) {
+            let _session = super::TerminalSession::start(true, false).expect("start raw session");
+            println!("READY {state}");
+            std::io::stdout().flush().expect("flush READY");
+            let fault = std::thread::Builder::new()
+                .name("fault-probe".to_owned())
+                .spawn(move || {
+                    // SAFETY: each instruction deliberately terminates this
+                    // isolated child under the handler being tested.
+                    unsafe {
+                        match state.as_str() {
+                            "segv" => trigger_segv_instruction(),
+                            "ill" => trigger_illegal_instruction(),
+                            "fpe" => trigger_fpe_instruction_or_send(),
+                            _ => panic!("unknown fault probe {state}"),
+                        }
+                    }
+                })
+                .expect("spawn fault thread");
+            if fault.join().is_ok() {
+                panic!("fault probe survived");
+            }
+        }
+
+        for (state, signal) in [
+            ("segv", libc::SIGSEGV),
+            ("ill", libc::SIGILL),
+            ("fpe", libc::SIGFPE),
+        ] {
+            let (status, output, restored, timed_out) = run_raw_fatal_probe_for(probe, state);
+            assert!(!timed_out, "{state} probe looped or timed out: {output:?}");
+            assert_eq!(status.signal(), Some(signal), "{state}: {output:?}");
+            assert!(restored, "{state} left the terminal raw: {output:?}");
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn trigger_segv_instruction() -> ! {
+        // SAFETY: this isolated child deliberately writes address zero.
+        unsafe {
+            std::arch::asm!(
+                "str xzr, [{address}]",
+                address = in(reg) 0_usize,
+                options(noreturn)
+            );
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn trigger_segv_instruction() -> ! {
+        // SAFETY: this isolated child deliberately writes address zero.
+        unsafe {
+            std::arch::asm!("mov byte ptr [0], 0", options(noreturn));
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe fn trigger_segv_instruction() -> ! {
+        // No inline instruction probe is provided for this test architecture.
+        unsafe {
+            libc::raise(libc::SIGSEGV);
+            libc::_exit(1);
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    unsafe fn trigger_illegal_instruction() -> ! {
+        // SAFETY: UDF is permanently undefined and deliberately faults here.
+        unsafe {
+            std::arch::asm!("udf #0", options(noreturn));
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn trigger_illegal_instruction() -> ! {
+        // SAFETY: UD2 is permanently undefined and deliberately faults here.
+        unsafe {
+            std::arch::asm!("ud2", options(noreturn));
+        }
+    }
+
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe fn trigger_illegal_instruction() -> ! {
+        unsafe {
+            libc::raise(libc::SIGILL);
+            libc::_exit(1);
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    unsafe fn trigger_fpe_instruction_or_send() -> ! {
+        // SAFETY: unsigned division by zero deliberately raises SIGFPE.
+        unsafe {
+            std::arch::asm!(
+                "div rcx",
+                in("rax") 1_usize,
+                in("rdx") 0_usize,
+                in("rcx") 0_usize,
+                options(nostack, noreturn),
+            );
+        }
+    }
+
+    #[cfg(not(target_arch = "x86_64"))]
+    unsafe fn trigger_fpe_instruction_or_send() -> ! {
+        // AArch64 integer division by zero does not trap. This branch tests
+        // the sent/ambiguous same-thread path instead of claiming a real FPE.
+        // SAFETY: this isolated child deliberately sends itself SIGFPE, then
+        // exits if the signal unexpectedly returns.
+        unsafe {
+            libc::raise(libc::SIGFPE);
+            libc::_exit(1);
+        }
     }
 
     /// Some developer machines run security tooling that continues a freshly
@@ -6511,6 +7685,8 @@ mod tests {
                 // SAFETY: termios is a plain C struct; this state is never applied to a terminal
                 // (stdin_fd is -1).
                 raw: unsafe { std::mem::zeroed() },
+                fatal_restore: false,
+                fatal_snapshot_id: 0,
                 snapshot_stale: false,
             };
             activation_ready_tx.send(()).unwrap();
@@ -6547,6 +7723,8 @@ mod tests {
             // SAFETY: termios is a plain C struct; this state is never applied to a terminal
             // (stdin_fd is -1).
             raw: unsafe { std::mem::zeroed() },
+            fatal_restore: false,
+            fatal_snapshot_id: 0,
             snapshot_stale: false,
         };
         let mut lifecycle = super::RawModeLifecycle::Active(terminal);
@@ -6582,6 +7760,8 @@ mod tests {
             // SAFETY: termios is a plain C struct; this state is never applied to a terminal
             // (stdin_fd is -1).
             raw: unsafe { std::mem::zeroed() },
+            fatal_restore: false,
+            fatal_snapshot_id: 0,
             snapshot_stale: false,
         };
         let mut lifecycle = super::RawModeLifecycle::Inactive;
@@ -6623,6 +7803,8 @@ mod tests {
             // SAFETY: termios is a plain C struct; this state is never applied to a terminal
             // (stdin_fd is -1).
             raw: unsafe { std::mem::zeroed() },
+            fatal_restore: false,
+            fatal_snapshot_id: 0,
             snapshot_stale: false,
         };
         let mut lifecycle = super::RawModeLifecycle::Active(terminal);
@@ -7182,6 +8364,8 @@ mod tests {
             original: unsafe { std::mem::zeroed() },
             // SAFETY: as above.
             raw: unsafe { std::mem::zeroed() },
+            fatal_restore: false,
+            fatal_snapshot_id: 0,
             snapshot_stale: false,
         };
         let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Active(terminal)));
@@ -7352,7 +8536,8 @@ mod tests {
                 std::io::Error::last_os_error()
             );
         }
-        let terminal_state = super::raw_mode_state_for(terminal.as_raw_fd()).expect("raw state");
+        let terminal_state =
+            super::raw_mode_state_for(terminal.as_raw_fd(), false).expect("raw state");
         super::set_terminal_attrs_retrying_eintr(terminal.as_raw_fd(), &terminal_state.raw)
             .expect("enter raw mode");
         let raw_mode = Arc::new(Mutex::new(super::RawModeLifecycle::Active(terminal_state)));

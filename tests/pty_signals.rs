@@ -3876,6 +3876,29 @@ const TEST_SIGNALS: [libc::c_int; 11] = [
     libc::SIGXFSZ,
 ];
 
+#[cfg(target_os = "macos")]
+const FATAL_TEST_SIGNALS: [libc::c_int; 8] = [
+    libc::SIGBUS,
+    libc::SIGSEGV,
+    libc::SIGABRT,
+    libc::SIGTRAP,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGSYS,
+    libc::SIGEMT,
+];
+
+#[cfg(not(target_os = "macos"))]
+const FATAL_TEST_SIGNALS: [libc::c_int; 7] = [
+    libc::SIGBUS,
+    libc::SIGSEGV,
+    libc::SIGABRT,
+    libc::SIGTRAP,
+    libc::SIGILL,
+    libc::SIGFPE,
+    libc::SIGSYS,
+];
+
 /// `signals`, each at its default action and unblocked.
 fn at_default(signals: &[libc::c_int]) -> Vec<(libc::c_int, Entry)> {
     signals
@@ -4971,11 +4994,9 @@ impl OnTerminal {
             .stdin(tty.try_clone().expect("stdin tty"))
             .stdout(tty.try_clone().expect("stdout tty"))
             .stderr(tty.try_clone().expect("stderr tty"));
-        start_with_signals(
-            &mut command,
-            Leader::SessionOnTerminal,
-            &at_default(&TEST_SIGNALS),
-        );
+        let mut signals = at_default(&TEST_SIGNALS);
+        signals.extend(at_default(&FATAL_TEST_SIGNALS));
+        start_with_signals(&mut command, Leader::SessionOnTerminal, &signals);
         let wrapper = ProcessGuard::new(command.spawn().expect("spawn ptty"));
         let pid = wrapper.pid();
         // Made after the spawn: its descriptor is not close-on-exec, and a
@@ -5058,6 +5079,33 @@ impl OnTerminal {
     /// Reads the terminal again after `capture.stop_bounded`.
     fn read_again(&mut self) {
         self.capture = CaptureTask::from_master(&**self.master.as_ref().expect("terminal open"));
+    }
+}
+
+/// Fault and abort signals cannot use the deferred session teardown: a real
+/// fault would return to the faulting instruction. Their last-chance handler
+/// restores the complete saved termios and then preserves the signal death.
+#[test]
+fn fatal_signals_restore_the_terminal_and_keep_the_signal_status() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for signal in FATAL_TEST_SIGNALS {
+        let scratch = Scratch::new();
+        let mut session = OnTerminal::start(&scratch, &[], &format!("echo READY; {IDLE}"));
+
+        send(session.pid, signal);
+        let status = session.wait(Duration::from_secs(5));
+
+        assert_eq!(
+            status.signal(),
+            Some(signal),
+            "signal {signal} changed status; output: {:?}",
+            String::from_utf8_lossy(&session.output())
+        );
+        assert!(
+            session.is_restored(),
+            "signal {signal} did not restore the complete terminal mode"
+        );
     }
 }
 
