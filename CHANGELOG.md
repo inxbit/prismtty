@@ -17,6 +17,18 @@ All notable changes to PrismTTY are documented here.
   command died from SIGINT), also when the shell exits by itself after that
   hangup, and the end keeps the same four-second limit.
 
+### Documentation
+
+- SECURITY.md: clarified that PCRE2's match limit applies separately at each
+  attempted start position and does not bound the CPU cost of searching a whole
+  read. PrismTTY sets no per-rule or per-read CPU budget; one measured process
+  used 3.3 seconds of user CPU to handle an 8,181-byte stdin read. The named
+  five-second cumulative wall-clock matching warning does not disable the rule
+  and can recur after a successful reload. A proposed rule-disabling cap was
+  not adopted because one plausible lookahead rule used 62 ms of user CPU above
+  the empty configuration on an 8 KiB line at background priority, against a
+  116 ms per-read budget.
+
 ## 1.6.8 - 2026-12-03
 
 ### Fixed

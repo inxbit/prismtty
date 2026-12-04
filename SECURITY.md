@@ -73,10 +73,18 @@ examples that preserve only the token shape needed to reproduce the issue.
   telemetry, and each rule a match error switches off is named once between
   successful reloads.
   These limits are defense in depth, not proof that every accepted pattern is
-  cheap: expensive patterns (for example unanchored lookaheads such as
-  `(?=.*foo)`) can still consume substantial CPU on long lines. PrismTTY also
-  warns once per session when a rule crosses five seconds of cumulative
-  matching time; use `--benchmark` to identify slow rules in a config.
+  cheap. The match limit applies separately to PCRE2's internal matching work
+  at each attempted start position in an unanchored search; it does not bound
+  the CPU cost of searching a whole read. PrismTTY sets no CPU limit for one
+  rule or one read. Expensive patterns (for example unanchored lookaheads such
+  as `(?=.*foo)`) can still consume substantial CPU on long lines, and an
+  accepted pattern can spend seconds on 8 KiB of output without a match error:
+  one measured process used 3.3 seconds of user CPU while handling an
+  8,181-byte read from redirected stdin, and 3.5 seconds in a wrapped run of
+  the same source file, where the PTY can deliver shorter reads. PrismTTY warns
+  at most once per configuration generation when a rule reaches five seconds of
+  cumulative wall-clock matching time; the warning names the rule and does not
+  switch it off. Use `--benchmark` to identify slow rules in a config.
 - Whether the terminal reads UTF-8 is inferred once, at startup, from the
   text of the locale variables: the first of `LC_ALL`, `LC_CTYPE` and `LANG`
   that is set and not empty must name the UTF-8 codeset (`en_US.UTF-8`,
