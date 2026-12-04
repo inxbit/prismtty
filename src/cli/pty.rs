@@ -11433,11 +11433,13 @@ mod tests {
         let (exit_read, mut exit_write) = test_pipe();
         let reads = Arc::new(AtomicUsize::new(0));
         let mut reader = super::TransientEofReader::new(CountingEof(Arc::clone(&reads)), exit_read);
+        // The clock starts before the reporter, so its sleep cannot end
+        // before the measured interval begins.
+        let started = Instant::now();
         let reporter = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(90));
             exit_write.write_all(&[1]).expect("report child exit");
         });
-        let started = Instant::now();
         assert_eq!(reader.read(&mut [0_u8; 16]).expect("read at exit"), 0);
         let elapsed = started.elapsed();
         reporter.join().expect("exit reporter");

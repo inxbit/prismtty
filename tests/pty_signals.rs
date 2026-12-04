@@ -2551,6 +2551,13 @@ fn output_continues_after_the_child_closes_and_reopens_its_terminal() {
     assert_reopened_output("close");
 }
 
+/// Whether the held word of the tail helper reached the terminal. The wrapper
+/// may color it, so it need not follow "status " byte for byte.
+#[cfg(target_os = "macos")]
+fn held_tail_drawn(output: &[u8]) -> bool {
+    contains_bytes(output, b"status ") && contains_bytes(output, b"fail")
+}
+
 /// A provisional EOF keeps one stream alive, but it must still give a held
 /// partial line the same bounded idle flush as an ordinary quiet terminal.
 #[cfg(target_os = "macos")]
@@ -2588,11 +2595,9 @@ fn output_tail_is_flushed_while_revoked_child_lives() {
 
     let shown = session
         .capture
-        .wait_until(Duration::from_millis(600), |output| {
-            contains_bytes(output, b"status fail")
-        });
+        .wait_until(Duration::from_millis(600), |output| held_tail_drawn(output));
     assert!(
-        contains_bytes(&shown, b"status fail"),
+        held_tail_drawn(&shown),
         "held output was not drawn within 600 ms of revoke: {:?}",
         String::from_utf8_lossy(&shown)
     );

@@ -272,8 +272,9 @@ the lines still start at the left edge if another program turns off the
 terminal's output processing during the session.
 
 On macOS, if a command revokes its PTY and reopens the same terminal, PrismTTY
-keeps one highlighting stream across the transient zero-byte master read. It
-retries the master every 20 milliseconds until the command's exit is reported.
+keeps one highlighting stream across the transient zero-byte master read.
+While the command's exit has not been reported, it waits up to 20 milliseconds
+between such reads.
 After a revoke, a typed Ctrl-C may not signal the command; ending signals sent
 to PrismTTY still use the signal-forwarding behavior described below.
 
