@@ -739,6 +739,10 @@ impl SavedSignalActionSlot {
         }
     }
 
+    /// Concurrent outside changes to the SIGBUS or SIGSEGV disposition are
+    /// not supported: a delayed earlier handler entry may then see a later
+    /// predecessor, and a saved outside handler must stay loaded for as long
+    /// as such an entry can still run.
     fn publish(&self, action: libc::sigaction) {
         let mut already_published = false;
         self.with_action(|current| {
@@ -4657,22 +4661,18 @@ impl TerminalSession {
         // installed. The command-line program has one session; an embedding
         // with overlap leaves the later session without last-chance restore.
         let fatal_owner = FatalPathOwner::try_acquire();
-        let raw_mode_state = Arc::new(Mutex::new(RawModeLifecycle::Inactive));
-        let mut signal_watcher =
-            SessionSignalWatcher::start(Arc::clone(&raw_mode_state), sigint_left_default)?;
+        // Install the fatal actions before the watcher thread exists. A
+        // thread that is already inside the earlier SIGBUS or SIGSEGV handler
+        // puts the default action back when it returns; started later, the
+        // watcher cannot do that over PrismTTY's action once raw mode is on.
         let fatal_signals = if fatal_owner.is_some() {
-            match FatalSignalGuard::start(interactive) {
-                Ok(fatal_signals) => Some(fatal_signals),
-                Err(error) => {
-                    if let Some(watcher_error) = signal_watcher.stop() {
-                        return Err(watcher_error.into());
-                    }
-                    return Err(error.into());
-                }
-            }
+            Some(FatalSignalGuard::start(interactive)?)
         } else {
             None
         };
+        let raw_mode_state = Arc::new(Mutex::new(RawModeLifecycle::Inactive));
+        let mut signal_watcher =
+            SessionSignalWatcher::start(Arc::clone(&raw_mode_state), sigint_left_default)?;
         let raw_mode = if interactive {
             match RawModeGuard::enable(raw_mode_state, fatal_owner.is_some()) {
                 Ok(raw_mode) => Some(raw_mode),
@@ -6254,6 +6254,57 @@ mod tests {
         let restored = super::signal_action(libc::SIGBUS).expect("restored SIGBUS action");
         assert!(super::signal_actions_equal(&restored, &raced));
         super::restore_signal_action(libc::SIGBUS, &original).expect("restore original SIGBUS");
+    }
+
+    static TERM_ACTION_BEFORE_SESSION: Mutex<Option<libc::sigaction>> = Mutex::new(None);
+    static FATAL_INSTALLS_SEEN: AtomicBool = AtomicBool::new(false);
+    static WATCHER_SEEN_AT_FATAL_INSTALL: AtomicBool = AtomicBool::new(false);
+
+    /// The watcher installs its SIGTERM action when it starts, so a changed
+    /// SIGTERM action at a fatal install means the watcher came first.
+    fn note_watcher_at_fatal_install(_signal: libc::c_int) {
+        let before = TERM_ACTION_BEFORE_SESSION
+            .lock()
+            .unwrap()
+            .expect("SIGTERM action recorded");
+        let now = super::signal_action(libc::SIGTERM).expect("SIGTERM action");
+        FATAL_INSTALLS_SEEN.store(true, Ordering::SeqCst);
+        if !super::signal_actions_equal(&now, &before) {
+            WATCHER_SEEN_AT_FATAL_INSTALL.store(true, Ordering::SeqCst);
+        }
+    }
+
+    // A thread already inside the earlier SIGBUS or SIGSEGV handler puts the
+    // default action back when it returns. The watcher thread must therefore
+    // not exist yet when PrismTTY's fatal actions are installed.
+    #[test]
+    fn fatal_actions_are_installed_before_the_signal_watcher_starts() {
+        let probe = "fatal_actions_are_installed_before_the_signal_watcher_starts";
+        if probe_state(probe).is_none() {
+            run_probe(probe, "run");
+            return;
+        }
+
+        let before = super::signal_action(libc::SIGTERM).expect("initial SIGTERM action");
+        *TERM_ACTION_BEFORE_SESSION.lock().unwrap() = Some(before);
+        *super::FATAL_QUERY_HOOK.lock().unwrap() = Some(note_watcher_at_fatal_install);
+        let session = super::TerminalSession::start(false, false).expect("session starts");
+        *super::FATAL_QUERY_HOOK.lock().unwrap() = None;
+
+        assert!(
+            FATAL_INSTALLS_SEEN.load(Ordering::SeqCst),
+            "no fatal action was installed"
+        );
+        let during = super::signal_action(libc::SIGTERM).expect("session SIGTERM action");
+        assert!(
+            !super::signal_actions_equal(&during, &before),
+            "the watcher did not install its SIGTERM action, so this test cannot see it"
+        );
+        assert!(
+            !WATCHER_SEEN_AT_FATAL_INSTALL.load(Ordering::SeqCst),
+            "the signal watcher started before the fatal actions were installed"
+        );
+        drop(session);
     }
 
     #[test]
