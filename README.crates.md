@@ -271,6 +271,12 @@ look the same. This is on purpose: the PTY ends each line with CR LF itself, so
 the lines still start at the left edge if another program turns off the
 terminal's output processing during the session.
 
+On macOS, if a command revokes its PTY and reopens the same terminal, PrismTTY
+keeps one highlighting stream across the transient zero-byte master read. It
+retries the master every 20 milliseconds until the command's exit is reported.
+After a revoke, a typed Ctrl-C may not signal the command; ending signals sent
+to PrismTTY still use the signal-forwarding behavior described below.
+
 A command killed by a signal is reported as 128 plus the signal number, as a
 shell does, with one exception: when SIGINT (Ctrl-C) kills the command,
 PrismTTY ends by SIGINT too, after restoring the terminal, so a loop typed at a
