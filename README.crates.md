@@ -285,27 +285,34 @@ mode, receives it instead.
 
 When PrismTTY itself is sent a signal that ends it, such as SIGTERM, SIGHUP,
 SIGINT or SIGQUIT, and the command is still running, PrismTTY passes the signal
-on to the command's process group and, as before, kills what is left of that
-group as soon as the command exits, or after two seconds. If the command exited
-by itself (its wait status is an ordinary exit, even one that came near or
-after those two seconds), PrismTTY, which gives the terminal back as soon as it
-takes the signal, as before, then draws the output that reached it and exits
-with the command's exit code, so a command that cleans up on SIGTERM and exits
-0 gives 0. If the command was killed by a signal or could not be collected, or
-that normal end does not complete within about four seconds of the signal, the
-end is abrupt, as before: PrismTTY exits with 128 plus the signal it was sent,
-and output not yet drawn can be lost. It ends by SIGINT instead when it was
-sent SIGINT and the command died from it, so a command that dies from SIGINT
-after PrismTTY was sent SIGTERM still gives 143. The four seconds count while
-PrismTTY is not stopped; on macOS a PrismTTY that leads its terminal's session
-also waits, as it exits, while output it wrote to that terminal is still
-unread. The exit code describes the command PrismTTY started, not the rest of
-its process group: 0 does not mean that every process in the group finished
-cleanly. PrismTTY acts on the first such signal recorded before the final
-pending-signal check in its shutdown handoff, including one recorded while the
-session is ending; a later recorded one does not replace it. If none is
-recorded by that check, PrismTTY gives the signals back to their previous
-actions, except for the formerly default macOS stop actions described below.
+on to the command's process group. It kills what is left of that group as soon
+as the command exits. After two seconds, unless the signal already sent was
+SIGHUP, it sends SIGHUP and waits up to 300 milliseconds so a shell can hang up
+its other jobs; it then kills what remains. When the signal sent to PrismTTY
+was SIGHUP, there is no second hangup or extra 300-millisecond wait: it kills
+what remains at two seconds. If PrismTTY sees, before it sends the late SIGHUP,
+that the command exited by itself (its wait status is an ordinary exit, even
+one that came near the end of those two seconds), PrismTTY, which gives the
+terminal back as soon as it takes the signal, as before, then draws the output
+that reached it and exits with the command's exit code, so a command that
+cleans up on SIGTERM and exits 0 gives 0. An exit right at the two seconds
+races the late SIGHUP. If the command's ordinary exit was not seen before that
+SIGHUP was sent, or the command was killed by a signal or could not be
+collected, or that normal end does not complete within about four seconds of
+the signal, the end is abrupt, as before: PrismTTY exits with 128 plus the
+signal it was sent, and output not yet drawn can be lost. It ends by SIGINT
+instead when it was sent SIGINT and the command died from it, so a command that
+dies from SIGINT after PrismTTY was sent SIGTERM still gives 143. The four
+seconds count while PrismTTY is not stopped; on macOS a PrismTTY that leads its
+terminal's session also waits, as it exits, while output it wrote to that
+terminal is still unread. When PrismTTY returns the command's exit code, it
+describes the command PrismTTY started, not the rest of its process group: 0
+does not mean that every process in the group finished cleanly. PrismTTY acts
+on the first such signal recorded before the final pending-signal check in its
+shutdown handoff, including one recorded while the session is ending; a later
+recorded one does not replace it. If none is recorded by that check, PrismTTY
+gives the signals back to their previous actions, except for the formerly
+default macOS stop actions described below.
 Give-back and any reinstallation of PrismTTY's handlers each use one `sigaction`
 per signal, so a signal during either transition can take the given-back
 action or reach PrismTTY's handler. The given-back action is normally the

@@ -303,14 +303,23 @@ fn record_end_at_stop_for_test() {
 /// it does anything, as a slow step can, until released (for ten seconds at
 /// most).
 #[cfg(test)]
-struct EndEntryPause {
+struct TestThreadPause {
     armed: std::sync::atomic::AtomicBool,
     entered: std::sync::atomic::AtomicBool,
     released: std::sync::atomic::AtomicBool,
 }
 
 #[cfg(test)]
-static END_ENTRY_PAUSE: EndEntryPause = EndEntryPause {
+static END_ENTRY_PAUSE: TestThreadPause = TestThreadPause {
+    armed: std::sync::atomic::AtomicBool::new(false),
+    entered: std::sync::atomic::AtomicBool::new(false),
+    released: std::sync::atomic::AtomicBool::new(false),
+};
+
+/// Test only: holds teardown after its original child-exit grace and before
+/// the final waitability check, until released (for ten seconds at most).
+#[cfg(test)]
+static CHILD_EXIT_GRACE_PAUSE: TestThreadPause = TestThreadPause {
     armed: std::sync::atomic::AtomicBool::new(false),
     entered: std::sync::atomic::AtomicBool::new(false),
     released: std::sync::atomic::AtomicBool::new(false),
@@ -514,14 +523,24 @@ static MESSAGE_GATE: MessageGate = MessageGate::new();
 static MESSAGES_CAUGHT: [AtomicBool; 2] = [AtomicBool::new(false), AtomicBool::new(false)];
 
 #[cfg(test)]
-fn pause_at_end_entry_for_test() {
-    if END_ENTRY_PAUSE.armed.swap(false, Ordering::SeqCst) {
-        END_ENTRY_PAUSE.entered.store(true, Ordering::SeqCst);
+fn pause_thread_for_test(pause: &TestThreadPause) {
+    if pause.armed.swap(false, Ordering::SeqCst) {
+        pause.entered.store(true, Ordering::SeqCst);
         let until = Instant::now() + Duration::from_secs(10);
-        while !END_ENTRY_PAUSE.released.load(Ordering::SeqCst) && Instant::now() < until {
+        while !pause.released.load(Ordering::SeqCst) && Instant::now() < until {
             thread::sleep(Duration::from_millis(1));
         }
     }
+}
+
+#[cfg(test)]
+fn pause_at_end_entry_for_test() {
+    pause_thread_for_test(&END_ENTRY_PAUSE);
+}
+
+#[cfg(test)]
+fn pause_after_child_exit_grace_for_test() {
+    pause_thread_for_test(&CHILD_EXIT_GRACE_PAUSE);
 }
 
 const RAW_SIGNAL_STOP_BYTE: u8 = 0;
@@ -654,9 +673,9 @@ impl EndOutcome {
     }
 }
 
-/// The command exited by itself when its reaped status is an ordinary exit,
-/// whenever that happened: prismtty's SIGKILL can only leave WIFSIGNALED. The
-/// normal end is left to the main thread only when it is bounded, that is
+/// When no late hangup was sent, the command exited by itself when its reaped
+/// status is an ordinary exit: prismtty's SIGKILL can only leave WIFSIGNALED.
+/// The normal end is left to the main thread only when it is bounded, that is
 /// when the limit's watchdog runs.
 fn end_owner(leader_status: Option<libc::c_int>, normal_end_bounded: bool) -> EndOwner {
     match leader_status {
@@ -1303,6 +1322,47 @@ fn reap_child(
 /// Grace period between the polite SIGHUP and the SIGKILL escalation when the
 /// wrapped child must be terminated on a failure path.
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long a shell gets to pass a late hangup to jobs outside its process
+/// group before the existing SIGKILL escalation. This time comes out of the
+/// bounded reap window, not the original exit grace.
+const HANGUP_EXIT_GRACE: Duration = Duration::from_millis(300);
+
+struct GroupEnd {
+    leader_status: Option<libc::c_int>,
+    hangup_sent: bool,
+}
+
+/// If the leader is waitable, kills what remains in its group before reaping
+/// it and returns the result. ECHILD is also a completed result; another
+/// error, or a leader that is still running, leaves the caller waiting.
+fn reap_waitable_process_group_leader(
+    pid: libc::pid_t,
+    status: &mut libc::c_int,
+    hangup_sent: bool,
+) -> Option<GroupEnd> {
+    match child_exit_is_waitable(pid) {
+        Ok(true) => {
+            // Keep the leader waitable until the final group signal so its
+            // process-group id cannot be reused while descendants remain.
+            // SAFETY: kill has no memory-safety preconditions; the leader is still unreaped, so
+            // its group id has not been reused.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+            }
+            // SAFETY: `status` is a valid, exclusively borrowed c_int for the call.
+            let reaped = unsafe { libc::waitpid(pid, status, 0) } == pid;
+            Some(GroupEnd {
+                leader_status: reaped.then_some(*status),
+                hangup_sent,
+            })
+        }
+        Err(error) if error.raw_os_error() == Some(libc::ECHILD) => Some(GroupEnd {
+            leader_status: None,
+            hangup_sent,
+        }),
+        Ok(false) | Err(_) => None,
+    }
+}
 
 /// Terminates and reaps the wrapped child on a failure path without risking a
 /// hang. Signals go to the child's process group (it is a PTY session leader,
@@ -1320,14 +1380,16 @@ fn terminate_and_reap_child(child: &mut Box<dyn portable_pty::Child + Send + Syn
     terminate_and_reap_process_group(pid as libc::pid_t, libc::SIGHUP, Instant::now() + END_LIMIT);
 }
 
-/// Returns the leader's raw wait status when this call reaped it. The leader
-/// has `CHILD_EXIT_GRACE` to exit, never past `deadline`; then the group is
-/// killed and the leader reaped until `deadline`.
+/// Returns the leader's raw wait status when this call reaped it, and whether
+/// it sent a late hangup. The leader has `CHILD_EXIT_GRACE` to exit, never
+/// past `deadline`. If it is still running after a signal other than SIGHUP,
+/// its group then gets a short hangup grace so a shell can hang up its other
+/// jobs. What remains is killed and the leader is reaped until `deadline`.
 fn terminate_and_reap_process_group(
     pid: libc::pid_t,
     initial_signal: libc::c_int,
     deadline: Instant,
-) -> Option<libc::c_int> {
+) -> GroupEnd {
     // SAFETY: kill has no memory-safety preconditions; `pid` is the wrapped session leader, so
     // `-pid` is its process group.
     unsafe {
@@ -1336,21 +1398,31 @@ fn terminate_and_reap_process_group(
     let mut status: libc::c_int = 0;
     let grace_end = (Instant::now() + CHILD_EXIT_GRACE).min(deadline);
     while Instant::now() < grace_end {
-        match child_exit_is_waitable(pid) {
-            Ok(true) => {
-                // Keep the leader waitable until the final group signal so its
-                // process-group id cannot be reused while descendants remain.
-                // SAFETY: kill has no memory-safety preconditions; the leader is still unreaped, so
-                // its group id has not been reused.
-                unsafe {
-                    libc::kill(-pid, libc::SIGKILL);
-                }
-                // SAFETY: `status` is a valid, exclusively borrowed c_int for the call.
-                let reaped = unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
-                return reaped.then_some(status);
+        if let Some(group_end) = reap_waitable_process_group_leader(pid, &mut status, false) {
+            return group_end;
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+
+    #[cfg(test)]
+    pause_after_child_exit_grace_for_test();
+    if let Some(group_end) = reap_waitable_process_group_leader(pid, &mut status, false) {
+        return group_end;
+    }
+
+    let hangup_sent = initial_signal != libc::SIGHUP
+        // SAFETY: kill has no memory-safety preconditions; the leader is still unreaped, so
+        // its group id has not been reused.
+        && unsafe { libc::kill(-pid, libc::SIGHUP) } == 0;
+    if hangup_sent {
+        let hangup_end = (Instant::now() + HANGUP_EXIT_GRACE).min(deadline);
+        while Instant::now() < hangup_end {
+            if let Some(group_end) =
+                reap_waitable_process_group_leader(pid, &mut status, hangup_sent)
+            {
+                return group_end;
             }
-            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return None,
-            Ok(false) | Err(_) => thread::sleep(Duration::from_millis(20)),
+            thread::sleep(Duration::from_millis(20));
         }
     }
 
@@ -1364,12 +1436,20 @@ fn terminate_and_reap_process_group(
         // SAFETY: `status` is a valid, exclusively borrowed c_int for the call.
         match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
             0 => thread::sleep(Duration::from_millis(20)),
-            reaped if reaped == pid => return Some(status),
+            reaped if reaped == pid => {
+                return GroupEnd {
+                    leader_status: Some(status),
+                    hangup_sent,
+                };
+            }
             _ if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) => break,
             _ => thread::sleep(Duration::from_millis(20)),
         }
     }
-    None
+    GroupEnd {
+        leader_status: None,
+        hangup_sent,
+    }
 }
 
 /// Claims failure-path cleanup under the same lock used by signal forwarding.
@@ -1452,19 +1532,30 @@ fn end_registered_child(
 ) -> EndOutcome {
     let mut reap_state = forward_child_lock();
     let pid = FORWARD_CHILD_PID.load(Ordering::SeqCst);
-    let leader_status = if pid > 0 {
+    let group_end = if pid > 0 {
         FORWARD_CHILD_PID.store(0, Ordering::SeqCst);
         terminate_and_reap_process_group(pid, signal, deadline)
     } else if let ReapState::Reaped(status) = *reap_state {
-        Some(status)
+        GroupEnd {
+            leader_status: Some(status),
+            hangup_sent: false,
+        }
     } else {
-        None
+        GroupEnd {
+            leader_status: None,
+            hangup_sent: false,
+        }
+    };
+    let owner = if group_end.hangup_sent {
+        EndOwner::Watcher
+    } else {
+        end_owner(group_end.leader_status, normal_end_bounded)
     };
     let outcome = EndOutcome {
         signal,
-        leader_status,
+        leader_status: group_end.leader_status,
         deadline,
-        owner: end_owner(leader_status, normal_end_bounded),
+        owner,
     };
     publish_end_outcome(&mut reap_state, outcome);
     outcome
@@ -8075,9 +8166,9 @@ mod tests {
         }
     }
 
-    // The raw wait status decides: an ordinary exit, whenever it happened and
-    // whatever its code, leaves the end to the main thread, as long as the
-    // watchdog bounds it. A signal death, or no status at all, does not.
+    // When no late hangup was sent, the raw wait status decides: an ordinary
+    // exit, whatever its code, leaves the end to the main thread as long as
+    // the watchdog bounds it. A signal death, or no status at all, does not.
     #[test]
     fn the_command_exited_by_itself_only_with_an_ordinary_exit_status() {
         use super::EndOwner::{NormalEnd, Watcher};
@@ -8122,6 +8213,100 @@ mod tests {
         let child =
             super::spawn_with_pty_slave(&builder, &*pair.master, false, &[]).expect("spawn");
         (child, pair)
+    }
+
+    /// Holds teardown just after its original grace, then makes the leader
+    /// exit 7 and releases teardown only once that exit is waitable. A live
+    /// same-group peer keeps a late group HUP successful; if the peer ended
+    /// by itself first, it left a marker and the result does not count.
+    #[test]
+    fn ordinary_exit_after_grace_poll_probe() {
+        if probe_state("ordinary_exit_after_grace_poll_probe").is_none() {
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("probe scratch directory");
+        let ready = scratch.path().join("ready");
+        let expired = scratch.path().join("expired");
+        let script = "trap '' TERM HUP; trap 'exit 7' USR1; \
+                      (trap '' TERM HUP USR1; sleep 6; printf expired > \"$2\") & \
+                      printf ready > \"$1\"; while :; do sleep 0.1; done";
+        let (child, _pty) = spawn_command(
+            "sh",
+            &[
+                "-c",
+                script,
+                "sh",
+                ready.to_str().expect("UTF-8 probe path"),
+                expired.to_str().expect("UTF-8 probe path"),
+            ],
+        );
+        let pid = child.process_id().expect("probe child pid") as libc::pid_t;
+        assert!(
+            holds_within(Duration::from_secs(2), || ready.is_file()),
+            "probe child did not become ready"
+        );
+
+        super::CHILD_EXIT_GRACE_PAUSE
+            .entered
+            .store(false, Ordering::SeqCst);
+        super::CHILD_EXIT_GRACE_PAUSE
+            .released
+            .store(false, Ordering::SeqCst);
+        super::CHILD_EXIT_GRACE_PAUSE
+            .armed
+            .store(true, Ordering::SeqCst);
+        let teardown = std::thread::spawn(move || {
+            super::terminate_and_reap_process_group(
+                pid,
+                libc::SIGTERM,
+                Instant::now() + super::END_LIMIT,
+            )
+        });
+        let entered = holds_within(Duration::from_secs(3), || {
+            super::CHILD_EXIT_GRACE_PAUSE.entered.load(Ordering::SeqCst)
+        });
+        if entered {
+            // SAFETY: kill has no memory-safety preconditions; this is the live leader the probe
+            // spawned and has not reaped.
+            unsafe {
+                libc::kill(pid, libc::SIGUSR1);
+            }
+        }
+        let waitable = entered
+            && holds_within(Duration::from_secs(2), || {
+                super::child_exit_is_waitable(pid).unwrap_or(false)
+            });
+        super::CHILD_EXIT_GRACE_PAUSE
+            .released
+            .store(true, Ordering::SeqCst);
+        let group_end = teardown.join().expect("teardown thread");
+        let ordinary_7 = group_end
+            .leader_status
+            .is_some_and(|status| libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 7);
+        let peer_outlived_teardown = !expired.exists();
+        println!(
+            "entered={entered} waitable={waitable} peer_outlived_teardown={peer_outlived_teardown} \
+             ordinary_7={ordinary_7} hangup_sent={}",
+            group_end.hangup_sent
+        );
+    }
+
+    // The leader cannot exit until the test-only post-grace pause is entered,
+    // and teardown is released only after WNOWAIT observes its exit 7. The
+    // final check must therefore preserve that ordinary exit without a late
+    // HUP; no wall-clock boundary decides this result. The peer must still
+    // be there at the end: without it a late group HUP would fail and the
+    // result would be the same with the final check missing.
+    #[test]
+    fn an_ordinary_exit_after_the_last_grace_poll_keeps_its_code() {
+        let printed = run_probe("ordinary_exit_after_grace_poll_probe", "exit 7");
+        assert!(
+            printed.contains(
+                "entered=true waitable=true peer_outlived_teardown=true ordinary_7=true \
+                 hangup_sent=false"
+            ),
+            "{printed}"
+        );
     }
 
     /// Publishes the watcher's end while a live decoy is registered, then runs
