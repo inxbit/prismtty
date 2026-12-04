@@ -2,7 +2,7 @@
 
 All notable changes to PrismTTY are documented here.
 
-## Unreleased
+## 1.6.8 - 2026-12-03
 
 ### Fixed
 
@@ -72,7 +72,6 @@ All notable changes to PrismTTY are documented here.
 - A `logout` that is only the end of a longer line begun in the read of an
   exit (`Connection to ` followed by `logout`) ends nothing, as when the
   whole line arrives in one read. 1.6.6 and 1.6.7 ended a connection there.
-
 - macOS: an access control list (ACL) could undo two things PrismTTY keeps
   private. A `--trace-io` file created in a folder whose ACL new files
   inherit, such as a folder shared with other accounts, showed mode 0600 but
