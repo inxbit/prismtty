@@ -2,7 +2,7 @@
 
 All notable changes to PrismTTY are documented here.
 
-## Unreleased
+## 1.6.9 - 2026-12-04
 
 ### Fixed
 
