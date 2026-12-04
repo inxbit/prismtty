@@ -1677,6 +1677,7 @@ mod tests {
         .expect("session builds");
         let prepared = super::PreparedSession { session };
         let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut output = Vec::new();
         let reader = InterruptedReader {
             calls: 0,
             interrupt_call,
@@ -1684,12 +1685,13 @@ mod tests {
         };
 
         let result =
-            super::highlight_stream(reader, &mut Vec::new(), prepared, input, None, trace, None);
+            super::highlight_stream(reader, &mut output, prepared, input, None, trace, None);
 
         assert!(
             result.is_ok(),
             "stream failed on read {interrupt_call}: {result:?}"
         );
+        assert_eq!(output, b"first\nsecond\n");
     }
 
     #[test]

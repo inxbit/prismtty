@@ -8,12 +8,13 @@ All notable changes to PrismTTY are documented here.
 
 - SIGABRT, SIGTRAP, SIGILL, SIGFPE, SIGSYS, SIGBUS, SIGSEGV and, on macOS,
   SIGEMT could end PrismTTY while its terminal was still in raw mode. PrismTTY
-  now restores the complete saved terminal mode in a last-chance signal path,
-  while externally delivered and ordinary hardware fatal signals keep their
-  signal status. Rust stack overflows still print their runtime report and end
-  in SIGABRT, as Rust does after handling SIGBUS or SIGSEGV. A plain stream
-  read interrupted by a returning signal handler is now retried instead of
-  becoming an I/O error.
+  now makes a best-effort attempt to restore the complete saved terminal mode
+  and sends the signal again to the handling thread. The normal path keeps
+  fatal-signal status; if the default action cannot be installed or neither
+  send succeeds, PrismTTY exits with 128 plus the signal number instead. Rust
+  stack overflows still print their runtime report and end in SIGABRT, as Rust
+  does after handling SIGBUS or SIGSEGV. A plain stream read interrupted by a
+  returning signal handler is now retried instead of becoming an I/O error.
 - When PrismTTY was sent SIGTERM, SIGINT or SIGQUIT while it wrapped a shell
   waiting at its prompt, a background job in its own process group could keep
   running after PrismTTY ended. At the two-second escalation point PrismTTY
