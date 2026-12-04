@@ -1303,6 +1303,15 @@ fn reap_child(
 /// Grace period between the polite SIGHUP and the SIGKILL escalation when the
 /// wrapped child must be terminated on a failure path.
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
+/// How long a shell gets to pass a late hangup to jobs outside its process
+/// group before the existing SIGKILL escalation. This time comes out of the
+/// bounded reap window, not the original exit grace.
+const HANGUP_EXIT_GRACE: Duration = Duration::from_millis(300);
+
+struct GroupEnd {
+    leader_status: Option<libc::c_int>,
+    hangup_sent: bool,
+}
 
 /// Terminates and reaps the wrapped child on a failure path without risking a
 /// hang. Signals go to the child's process group (it is a PTY session leader,
@@ -1320,14 +1329,16 @@ fn terminate_and_reap_child(child: &mut Box<dyn portable_pty::Child + Send + Syn
     terminate_and_reap_process_group(pid as libc::pid_t, libc::SIGHUP, Instant::now() + END_LIMIT);
 }
 
-/// Returns the leader's raw wait status when this call reaped it. The leader
-/// has `CHILD_EXIT_GRACE` to exit, never past `deadline`; then the group is
-/// killed and the leader reaped until `deadline`.
+/// Returns the leader's raw wait status when this call reaped it, and whether
+/// it sent a late hangup. The leader has `CHILD_EXIT_GRACE` to exit, never
+/// past `deadline`. If it is still running after a signal other than SIGHUP,
+/// its group then gets a short hangup grace so a shell can hang up its other
+/// jobs. What remains is killed and the leader is reaped until `deadline`.
 fn terminate_and_reap_process_group(
     pid: libc::pid_t,
     initial_signal: libc::c_int,
     deadline: Instant,
-) -> Option<libc::c_int> {
+) -> GroupEnd {
     // SAFETY: kill has no memory-safety preconditions; `pid` is the wrapped session leader, so
     // `-pid` is its process group.
     unsafe {
@@ -1347,10 +1358,52 @@ fn terminate_and_reap_process_group(
                 }
                 // SAFETY: `status` is a valid, exclusively borrowed c_int for the call.
                 let reaped = unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
-                return reaped.then_some(status);
+                return GroupEnd {
+                    leader_status: reaped.then_some(status),
+                    hangup_sent: false,
+                };
             }
-            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => return None,
+            Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                return GroupEnd {
+                    leader_status: None,
+                    hangup_sent: false,
+                };
+            }
             Ok(false) | Err(_) => thread::sleep(Duration::from_millis(20)),
+        }
+    }
+
+    let hangup_sent = initial_signal != libc::SIGHUP
+        // SAFETY: kill has no memory-safety preconditions; the leader is still unreaped, so
+        // its group id has not been reused.
+        && unsafe { libc::kill(-pid, libc::SIGHUP) } == 0;
+    if hangup_sent {
+        let hangup_end = (Instant::now() + HANGUP_EXIT_GRACE).min(deadline);
+        while Instant::now() < hangup_end {
+            match child_exit_is_waitable(pid) {
+                Ok(true) => {
+                    // Keep the leader waitable until the final group signal so its
+                    // process-group id cannot be reused while descendants remain.
+                    // SAFETY: kill has no memory-safety preconditions; the leader is still
+                    // unreaped, so its group id has not been reused.
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    // SAFETY: `status` is a valid, exclusively borrowed c_int for the call.
+                    let reaped = unsafe { libc::waitpid(pid, &mut status, 0) } == pid;
+                    return GroupEnd {
+                        leader_status: reaped.then_some(status),
+                        hangup_sent,
+                    };
+                }
+                Err(error) if error.raw_os_error() == Some(libc::ECHILD) => {
+                    return GroupEnd {
+                        leader_status: None,
+                        hangup_sent,
+                    };
+                }
+                Ok(false) | Err(_) => thread::sleep(Duration::from_millis(20)),
+            }
         }
     }
 
@@ -1364,12 +1417,20 @@ fn terminate_and_reap_process_group(
         // SAFETY: `status` is a valid, exclusively borrowed c_int for the call.
         match unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) } {
             0 => thread::sleep(Duration::from_millis(20)),
-            reaped if reaped == pid => return Some(status),
+            reaped if reaped == pid => {
+                return GroupEnd {
+                    leader_status: Some(status),
+                    hangup_sent,
+                };
+            }
             _ if io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD) => break,
             _ => thread::sleep(Duration::from_millis(20)),
         }
     }
-    None
+    GroupEnd {
+        leader_status: None,
+        hangup_sent,
+    }
 }
 
 /// Claims failure-path cleanup under the same lock used by signal forwarding.
@@ -1452,19 +1513,30 @@ fn end_registered_child(
 ) -> EndOutcome {
     let mut reap_state = forward_child_lock();
     let pid = FORWARD_CHILD_PID.load(Ordering::SeqCst);
-    let leader_status = if pid > 0 {
+    let group_end = if pid > 0 {
         FORWARD_CHILD_PID.store(0, Ordering::SeqCst);
         terminate_and_reap_process_group(pid, signal, deadline)
     } else if let ReapState::Reaped(status) = *reap_state {
-        Some(status)
+        GroupEnd {
+            leader_status: Some(status),
+            hangup_sent: false,
+        }
     } else {
-        None
+        GroupEnd {
+            leader_status: None,
+            hangup_sent: false,
+        }
+    };
+    let owner = if group_end.hangup_sent {
+        EndOwner::Watcher
+    } else {
+        end_owner(group_end.leader_status, normal_end_bounded)
     };
     let outcome = EndOutcome {
         signal,
-        leader_status,
+        leader_status: group_end.leader_status,
         deadline,
-        owner: end_owner(leader_status, normal_end_bounded),
+        owner,
     };
     publish_end_outcome(&mut reap_state, outcome);
     outcome

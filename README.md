@@ -336,8 +336,10 @@ mode, receives it instead.
 
 When PrismTTY itself is sent a signal that ends it, such as SIGTERM, SIGHUP,
 SIGINT or SIGQUIT, and the command is still running, PrismTTY passes the signal
-on to the command's process group and, as before, kills what is left of that
-group as soon as the command exits, or after two seconds. If the command exited
+on to the command's process group. It kills what is left of that group as soon
+as the command exits. After two seconds, it first sends SIGHUP, unless that was
+the signal already sent, and waits up to 300 milliseconds so a shell can hang
+up its other jobs; it then kills what remains. If the command exited
 by itself (its wait status is an ordinary exit, even one that came near or
 after those two seconds), PrismTTY, which gives the terminal back as soon as it
 takes the signal, as before, then draws the output that reached it and exits

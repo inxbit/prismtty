@@ -2,6 +2,18 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- When PrismTTY was sent SIGTERM, SIGINT or SIGQUIT while it wrapped a shell
+  waiting at its prompt, a background job in its own process group could keep
+  running after PrismTTY ended. At the two-second escalation point PrismTTY
+  now sends SIGHUP and waits up to 300 milliseconds before killing the shell's
+  process group, so the shell can hang up its other jobs. PrismTTY still ends
+  with 128 plus the signal it received, and the whole end remains bounded by
+  four seconds.
+
 ## 1.6.8 - 2026-12-03
 
 ### Fixed

@@ -5784,6 +5784,58 @@ fn a_term_handler_that_exits_7_gives_7_after_its_last_line_is_written() {
     );
 }
 
+/// At the escalation boundary PrismTTY gives a shell one short chance to
+/// hang up jobs in other process groups. The helper models a shell that
+/// ignores TERM, forwards HUP to its job, and exits 1 after that HUP. The job
+/// must stop, but the wrapper must still report the TERM sent to it.
+#[test]
+fn a_late_hangup_ends_a_shells_other_process_groups_and_keeps_143() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let scratch = Scratch::new();
+    let output = scratch.path("output");
+    let beat = scratch.path("beat");
+    let mut command = scratch.wrapper(
+        &[],
+        "exec \"$PTY3_HANGUP_SHELL_BIN\" --exact hangup_forwarding_shell --nocapture --test-threads=1",
+    );
+    command
+        .env("PTY3_HANGUP_SHELL_BEAT", &beat)
+        .env(
+            "PTY3_HANGUP_SHELL_BIN",
+            std::env::current_exe().expect("test binary"),
+        )
+        .stdout(File::create(&output).expect("output file"));
+    let mut run = Redirected::spawn(&scratch, command, output);
+    run.wait_for_ready();
+    assert!(
+        wait_for_condition(Duration::from_secs(2), || lines_in(&scratch, "beat") > 0),
+        "the shell's job never started"
+    );
+
+    let sent = Instant::now();
+    send(run.pid, libc::SIGTERM);
+    let status = run.wait(Duration::from_secs(6));
+    let took = sent.elapsed();
+    assert_eq!(
+        (status.signal(), status.code()),
+        (None, Some(128 + libc::SIGTERM)),
+        "{:?}",
+        run.output()
+    );
+    assert!(
+        took >= Duration::from_millis(1500) && took < Duration::from_secs(5),
+        "the bounded teardown took {took:?}"
+    );
+    let beats_at_exit = lines_in(&scratch, "beat");
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        lines_in(&scratch, "beat"),
+        beats_at_exit,
+        "the shell's separate-process-group job survived the wrapper"
+    );
+}
+
 /// SIGINT and SIGQUIT sent to the wrapper keep the 1.4.0 teardown: a command
 /// that ignores them is killed after about two seconds and the wrapper exits
 /// with 128 plus the signal.
@@ -5922,9 +5974,111 @@ fn a_message_that_kills_the_command_ends_the_session_while_its_worker_holds_the_
 }
 
 static CAUGHT_USR1: AtomicBool = AtomicBool::new(false);
+static CAUGHT_HANGUP: AtomicBool = AtomicBool::new(false);
 
 extern "C" fn note_usr1(_: libc::c_int) {
     CAUGHT_USR1.store(true, Ordering::SeqCst);
+}
+
+extern "C" fn note_hangup(_: libc::c_int) {
+    CAUGHT_HANGUP.store(true, Ordering::SeqCst);
+}
+
+/// The separate-process-group job of `hangup_forwarding_shell`. It leaves a
+/// frequent marker and ends by itself after six seconds if no hangup reaches
+/// it, so a failing test leaves no lasting process.
+#[test]
+fn hangup_heartbeat_worker() {
+    let Some(beat) = std::env::var_os("PTY3_HANGUP_WORKER_BEAT") else {
+        return;
+    };
+    let until = Instant::now() + Duration::from_secs(6);
+    while Instant::now() < until {
+        let mut file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&beat)
+            .expect("heartbeat file");
+        writeln!(file, "beat").expect("write heartbeat");
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// The command of the late-hangup test. It models the part of an interactive
+/// shell relevant to teardown: TERM is ignored, its job has another process
+/// group, and a received HUP is passed to that job before the shell exits 1.
+#[test]
+fn hangup_forwarding_shell() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(beat) = std::env::var_os("PTY3_HANGUP_SHELL_BEAT") else {
+        return;
+    };
+    CAUGHT_HANGUP.store(false, Ordering::SeqCst);
+    let handler: extern "C" fn(libc::c_int) = note_hangup;
+    // SAFETY: the handler is an `extern "C" fn(c_int)` that only stores to an atomic; the set
+    // is a stack-local sigset_t initialized before use.
+    unsafe {
+        libc::signal(libc::SIGHUP, handler as libc::sighandler_t);
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+        let mut signals = std::mem::zeroed::<libc::sigset_t>();
+        libc::sigemptyset(&mut signals);
+        libc::sigaddset(&mut signals, libc::SIGHUP);
+        libc::sigaddset(&mut signals, libc::SIGTERM);
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &signals, std::ptr::null_mut());
+    }
+
+    settle_fork_handlers();
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    command
+        .args([
+            "--exact",
+            "hangup_heartbeat_worker",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("PTY3_HANGUP_WORKER_BEAT", &beat)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    // SAFETY: the closure runs in the forked child before exec and only calls async-signal-safe
+    // functions on a stack-local signal set.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            libc::signal(libc::SIGHUP, libc::SIG_DFL);
+            let mut hangup = std::mem::zeroed::<libc::sigset_t>();
+            libc::sigemptyset(&mut hangup);
+            libc::sigaddset(&mut hangup, libc::SIGHUP);
+            libc::sigprocmask(libc::SIG_UNBLOCK, &hangup, std::ptr::null_mut());
+            Ok(())
+        });
+    }
+    let mut worker = command.spawn().expect("spawn heartbeat worker");
+    assert!(
+        wait_for_condition(Duration::from_secs(2), || {
+            std::fs::metadata(&beat).is_ok_and(|metadata| metadata.len() > 0)
+        }),
+        "heartbeat worker did not start"
+    );
+    println!("READY");
+    std::io::stdout().flush().expect("flush READY");
+
+    while !CAUGHT_HANGUP.load(Ordering::SeqCst) {
+        thread::sleep(Duration::from_millis(10));
+    }
+    // SAFETY: kill has no memory-safety preconditions; the process group is the worker this
+    // helper started and has not reaped.
+    unsafe {
+        libc::kill(-(worker.id() as libc::pid_t), libc::SIGHUP);
+    }
+    let _ = worker.wait();
+    // SAFETY: _exit reports the ordinary status a zsh-style HUP path produces and skips the
+    // test harness, which has already served its helper role.
+    unsafe {
+        libc::_exit(1);
+    }
 }
 
 /// The command of the test below, when PTY3_USR1_CATCHER names a marker file;
