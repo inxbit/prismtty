@@ -6520,8 +6520,8 @@ mod tests {
         unsafe {
             std::arch::asm!(
                 "div rcx",
-                inout("rax") 1_usize => _,
-                out("rdx") _,
+                in("rax") 1_usize,
+                in("rdx") 0_usize,
                 in("rcx") 0_usize,
                 options(nostack, noreturn),
             );
