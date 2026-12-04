@@ -313,6 +313,15 @@ shutdown handoff, including one recorded while the session is ending; a later
 recorded one does not replace it. If none is recorded by that check, PrismTTY
 gives the signals back to their previous actions, except for the formerly
 default macOS stop actions described below.
+
+SIGABRT, SIGTRAP, SIGILL, SIGFPE, SIGSYS, SIGBUS, SIGSEGV and, on macOS,
+SIGEMT cannot run that deferred cleanup safely: a real fault must not return to
+the faulting instruction. When PrismTTY has put a terminal in raw mode, a
+last-chance handler restores the complete saved terminal mode and then lets the
+original signal end PrismTTY. It does not draw buffered output or tear down the
+command. Closing the PTY master sends the command a hangup; a command that
+ignores that hangup can keep running without PrismTTY.
+
 Give-back and any reinstallation of PrismTTY's handlers each use one `sigaction`
 per signal, so a signal during either transition can take the given-back
 action or reach PrismTTY's handler. The given-back action is normally the

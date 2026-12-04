@@ -530,7 +530,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     let mut input_bytes = 0usize;
     let mut buffer = [0_u8; 8192];
     let mut chunk_filter = ChunkFilterState::default();
-    let read = reader.read(&mut buffer)?;
+    let read = read_retrying_eintr(&mut reader, &mut buffer)?;
     if read == 0 {
         // An input that ends before its first byte is still a run: the
         // reports that were asked for are written.
@@ -639,7 +639,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
                 flush_before_wait(&mut session, writer, &trace, &input)?;
             }
         }
-        let read = reader.read(&mut buffer)?;
+        let read = read_retrying_eintr(&mut reader, &mut buffer)?;
         if read == 0 {
             break;
         }
@@ -778,6 +778,18 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     }
 
     Ok(())
+}
+
+/// A signal handler that returns may interrupt a plain `Read::read`. The
+/// stream has transferred no bytes then, so retry without turning a transient
+/// signal delivery into an I/O failure.
+fn read_retrying_eintr(reader: &mut impl Read, buffer: &mut [u8]) -> io::Result<usize> {
+    loop {
+        match reader.read(buffer) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            result => return result,
+        }
+    }
 }
 
 /// Gives every pending rule message after output that caused it is visible.
@@ -1620,12 +1632,40 @@ fn wait_idle(fd: Option<RawFd>, timeout: Duration) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::io::{Cursor, Read};
     use std::sync::Mutex;
 
     fn sample_highlighter() -> crate::highlight::Highlighter {
         let config =
             crate::config::PrismConfig::from_chromaterm_yaml("rules: []\n").expect("config loads");
         crate::highlight::Highlighter::from_config(config).expect("highlighter compiles")
+    }
+
+    #[test]
+    fn stream_read_retries_an_interrupted_call() {
+        struct InterruptedOnce {
+            interrupted: bool,
+            bytes: Cursor<&'static [u8]>,
+        }
+
+        impl Read for InterruptedOnce {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                if !self.interrupted {
+                    self.interrupted = true;
+                    return Err(std::io::Error::from(std::io::ErrorKind::Interrupted));
+                }
+                self.bytes.read(buffer)
+            }
+        }
+
+        let mut reader = InterruptedOnce {
+            interrupted: false,
+            bytes: Cursor::new(b"continued"),
+        };
+        let mut buffer = [0_u8; 16];
+        let read = super::read_retrying_eintr(&mut reader, &mut buffer).expect("read retries");
+
+        assert_eq!(&buffer[..read], b"continued");
     }
 
     // Switching back to a previously-seen profile set must reuse the cached
