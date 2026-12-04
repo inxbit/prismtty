@@ -366,12 +366,22 @@ gives the signals back to their previous actions, except for the formerly
 default macOS stop actions described below.
 
 SIGABRT, SIGTRAP, SIGILL, SIGFPE, SIGSYS, SIGBUS, SIGSEGV and, on macOS,
-SIGEMT cannot run that deferred cleanup safely: a real fault must not return to
-the faulting instruction. When PrismTTY has put a terminal in raw mode, a
-last-chance handler restores the complete saved terminal mode and then lets the
-original signal end PrismTTY. It does not draw buffered output or tear down the
-command. Closing the PTY master sends the command a hangup; a command that
-ignores that hangup can keep running without PrismTTY.
+SIGEMT cannot run that deferred cleanup safely. When PrismTTY has put a terminal
+in raw mode, a last-chance handler restores the complete saved terminal mode
+and puts back the default action. On Linux, a known repeatable instruction
+fault returns and faults again with its original context. Sent or ambiguous
+signals, and all of these signals on macOS, are sent to the thread that handled
+them. This keeps the signal status, but a core for that synthetic delivery does
+not retain the original fault address and context. A Rust stack overflow still
+prints Rust's report and ends in SIGABRT. This path does not draw buffered
+output or tear down the command. Closing the PTY master sends the command a
+hangup; a command that ignores that hangup can keep running without PrismTTY.
+
+That last-chance restore is best effort. PrismTTY restores only when it owns the
+terminal foreground at the check; ownership can change between that check and
+the terminal write. A failed terminal write can still leave raw mode behind.
+A signal disposition that PrismTTY leaves alone because it was ignored or
+already handled when the session began has no promised last-chance restore.
 
 Give-back and any reinstallation of PrismTTY's handlers each use one `sigaction`
 per signal, so a signal during either transition can take the given-back

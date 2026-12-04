@@ -1635,6 +1635,73 @@ mod tests {
     use std::io::{Cursor, Read};
     use std::sync::Mutex;
 
+    fn run_interrupted_stream_call_site(interrupt_call: usize) {
+        struct InterruptedReader {
+            calls: usize,
+            interrupt_call: usize,
+            delivered: usize,
+        }
+
+        impl Read for InterruptedReader {
+            fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+                self.calls += 1;
+                if self.calls == self.interrupt_call {
+                    return Err(std::io::ErrorKind::Interrupted.into());
+                }
+                let chunk: &[u8] = match self.delivered {
+                    0 => b"first\n",
+                    1 => b"second\n",
+                    _ => return Ok(0),
+                };
+                buffer[..chunk.len()].copy_from_slice(chunk);
+                self.delivered += 1;
+                Ok(chunk.len())
+            }
+        }
+
+        let options = crate::cli::args::Options::default();
+        let input = super::InputSource {
+            interactive: false,
+            pty_fd: None,
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            holdback: None,
+        };
+        let session = super::HighlightSession::new(
+            &options,
+            crate::profiles::ProfileStore::builtin(),
+            false,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds");
+        let prepared = super::PreparedSession { session };
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let reader = InterruptedReader {
+            calls: 0,
+            interrupt_call,
+            delivered: 0,
+        };
+
+        let result =
+            super::highlight_stream(reader, &mut Vec::new(), prepared, input, None, trace, None);
+
+        assert!(
+            result.is_ok(),
+            "stream failed on read {interrupt_call}: {result:?}"
+        );
+    }
+
+    #[test]
+    fn initial_stream_read_retries_eintr() {
+        run_interrupted_stream_call_site(1);
+    }
+
+    #[test]
+    fn later_stream_read_retries_eintr() {
+        run_interrupted_stream_call_site(2);
+    }
+
     fn sample_highlighter() -> crate::highlight::Highlighter {
         let config =
             crate::config::PrismConfig::from_chromaterm_yaml("rules: []\n").expect("config loads");
