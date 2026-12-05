@@ -18,6 +18,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::sys::termios::Termios;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 #[cfg(target_os = "macos")]
@@ -1639,7 +1640,8 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
         }
         if !observed_cooked_terminal
             && tcgetattr(&tty).is_ok_and(|attrs| {
-                attrs.local_flags.contains(LocalFlags::ICANON) && attrs == original
+                attrs.local_flags.contains(LocalFlags::ICANON)
+                    && same_terminal_mode(&attrs, &original)
             })
         {
             observed_cooked_terminal = true;
@@ -4350,6 +4352,48 @@ fn outer_terminal_settings(
     }
 }
 
+/// The macOS kernel sets transient PENDIN when canonical mode is restored and clears it on input.
+fn same_terminal_mode(left: &Termios, right: &Termios) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let configured_local_flags =
+            |mode: &Termios| mode.local_flags - nix::sys::termios::LocalFlags::PENDIN;
+        left.input_flags == right.input_flags
+            && left.output_flags == right.output_flags
+            && left.control_flags == right.control_flags
+            && configured_local_flags(left) == configured_local_flags(right)
+            && left.control_chars == right.control_chars
+            && nix::sys::termios::cfgetispeed(left) == nix::sys::termios::cfgetispeed(right)
+            && nix::sys::termios::cfgetospeed(left) == nix::sys::termios::cfgetospeed(right)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        left == right
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn restored_terminal_mode_ignores_kernel_pendin() {
+    use nix::sys::termios::{LocalFlags, SetArg, cfmakeraw, tcgetattr, tcsetattr};
+
+    let pair = nix::pty::openpty(None, None).expect("open PTY");
+    let original = tcgetattr(&pair.slave).expect("read original terminal mode");
+    let mut raw = original.clone();
+    cfmakeraw(&mut raw);
+    tcsetattr(&pair.slave, SetArg::TCSANOW, &raw).expect("set raw terminal mode");
+    tcsetattr(&pair.slave, SetArg::TCSANOW, &original).expect("restore terminal mode");
+    let restored = tcgetattr(&pair.slave).expect("read restored terminal mode");
+
+    assert!(same_terminal_mode(&restored, &original));
+    if restored != original {
+        assert_eq!(
+            restored.local_flags ^ original.local_flags,
+            LocalFlags::PENDIN
+        );
+    }
+}
+
 /// Whether `output` shows `HELD_TAIL` in a foreground colour that is closed
 /// right after it, by a full reset or a foreground reset.
 fn held_tail_coloured_and_closed(output: &[u8]) -> bool {
@@ -4539,7 +4583,7 @@ fn wrapper_on_a_terminal_dies_from_sigint_after_restoring_it_when_its_command_di
         "the session's pid file was not removed"
     );
     assert!(
-        outer_terminal_settings(&tty, &*pair.master) == cooked,
+        same_terminal_mode(&outer_terminal_settings(&tty, &*pair.master), &cooked),
         "the terminal was not given back in its own settings"
     );
     assert_eq!(
@@ -5180,7 +5224,7 @@ impl OnTerminal {
     }
 
     fn is_restored(&self) -> bool {
-        self.settings() == self.cooked
+        same_terminal_mode(&self.settings(), &self.cooked)
     }
 
     fn alive(&mut self) -> bool {
