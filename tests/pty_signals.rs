@@ -4352,19 +4352,41 @@ fn outer_terminal_settings(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn same_raw_terminal_mode(left: libc::termios, right: libc::termios) -> bool {
+    let libc::termios {
+        c_iflag: left_iflag,
+        c_oflag: left_oflag,
+        c_cflag: left_cflag,
+        c_lflag: left_lflag,
+        c_cc: left_cc,
+        c_ispeed: left_ispeed,
+        c_ospeed: left_ospeed,
+    } = left;
+    let libc::termios {
+        c_iflag: right_iflag,
+        c_oflag: right_oflag,
+        c_cflag: right_cflag,
+        c_lflag: right_lflag,
+        c_cc: right_cc,
+        c_ispeed: right_ispeed,
+        c_ospeed: right_ospeed,
+    } = right;
+
+    left_iflag == right_iflag
+        && left_oflag == right_oflag
+        && left_cflag == right_cflag
+        && left_lflag & !libc::PENDIN == right_lflag & !libc::PENDIN
+        && left_cc == right_cc
+        && left_ispeed == right_ispeed
+        && left_ospeed == right_ospeed
+}
+
 /// The macOS kernel sets transient PENDIN when canonical mode is restored and clears it on input.
 fn same_terminal_mode(left: &Termios, right: &Termios) -> bool {
     #[cfg(target_os = "macos")]
     {
-        let configured_local_flags =
-            |mode: &Termios| mode.local_flags - nix::sys::termios::LocalFlags::PENDIN;
-        left.input_flags == right.input_flags
-            && left.output_flags == right.output_flags
-            && left.control_flags == right.control_flags
-            && configured_local_flags(left) == configured_local_flags(right)
-            && left.control_chars == right.control_chars
-            && nix::sys::termios::cfgetispeed(left) == nix::sys::termios::cfgetispeed(right)
-            && nix::sys::termios::cfgetospeed(left) == nix::sys::termios::cfgetospeed(right)
+        same_raw_terminal_mode(left.clone().into(), right.clone().into())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -4374,8 +4396,45 @@ fn same_terminal_mode(left: &Termios, right: &Termios) -> bool {
 
 #[cfg(target_os = "macos")]
 #[test]
+fn raw_terminal_mode_comparison_ignores_only_pendin() {
+    // Darwin calls this raw control bit CDTR_IFLOW, but the Rust libc crate does not export it.
+    const RAW_ONLY_CFLAG: libc::tcflag_t = 0x0004_0000;
+
+    let original = libc::termios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_cc: [0; libc::NCCS],
+        c_ispeed: 0,
+        c_ospeed: 0,
+    };
+    let mut pendin = original;
+    pendin.c_lflag ^= libc::PENDIN;
+    assert!(same_terminal_mode(
+        &Termios::from(original),
+        &Termios::from(pendin)
+    ));
+
+    let mut pendin_and_cdtr_iflow = pendin;
+    pendin_and_cdtr_iflow.c_cflag ^= RAW_ONLY_CFLAG;
+    assert!(!same_terminal_mode(
+        &Termios::from(original),
+        &Termios::from(pendin_and_cdtr_iflow)
+    ));
+
+    let mut echo = original;
+    echo.c_lflag ^= libc::ECHO;
+    assert!(!same_terminal_mode(
+        &Termios::from(original),
+        &Termios::from(echo)
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
 fn restored_terminal_mode_ignores_kernel_pendin() {
-    use nix::sys::termios::{LocalFlags, SetArg, cfmakeraw, tcgetattr, tcsetattr};
+    use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
 
     let pair = nix::pty::openpty(None, None).expect("open PTY");
     let original = tcgetattr(&pair.slave).expect("read original terminal mode");
@@ -4385,12 +4444,11 @@ fn restored_terminal_mode_ignores_kernel_pendin() {
     tcsetattr(&pair.slave, SetArg::TCSANOW, &original).expect("restore terminal mode");
     let restored = tcgetattr(&pair.slave).expect("read restored terminal mode");
 
+    let restored_raw = libc::termios::from(restored.clone());
+    let original_raw = libc::termios::from(original.clone());
     assert!(same_terminal_mode(&restored, &original));
-    if restored != original {
-        assert_eq!(
-            restored.local_flags ^ original.local_flags,
-            LocalFlags::PENDIN
-        );
+    if restored_raw != original_raw {
+        assert_eq!(restored_raw.c_lflag ^ original_raw.c_lflag, libc::PENDIN);
     }
 }
 

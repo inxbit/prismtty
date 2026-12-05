@@ -5775,18 +5775,41 @@ mod tests {
     use nix::libc;
     use nix::sys::termios::{InputFlags, LocalFlags, OutputFlags, Termios};
 
+    #[cfg(target_os = "macos")]
+    fn same_raw_terminal_mode(left: libc::termios, right: libc::termios) -> bool {
+        let libc::termios {
+            c_iflag: left_iflag,
+            c_oflag: left_oflag,
+            c_cflag: left_cflag,
+            c_lflag: left_lflag,
+            c_cc: left_cc,
+            c_ispeed: left_ispeed,
+            c_ospeed: left_ospeed,
+        } = left;
+        let libc::termios {
+            c_iflag: right_iflag,
+            c_oflag: right_oflag,
+            c_cflag: right_cflag,
+            c_lflag: right_lflag,
+            c_cc: right_cc,
+            c_ispeed: right_ispeed,
+            c_ospeed: right_ospeed,
+        } = right;
+
+        left_iflag == right_iflag
+            && left_oflag == right_oflag
+            && left_cflag == right_cflag
+            && left_lflag & !libc::PENDIN == right_lflag & !libc::PENDIN
+            && left_cc == right_cc
+            && left_ispeed == right_ispeed
+            && left_ospeed == right_ospeed
+    }
+
     /// The macOS kernel sets transient PENDIN when canonical mode is restored and clears it on input.
     fn same_terminal_mode(left: &Termios, right: &Termios) -> bool {
         #[cfg(target_os = "macos")]
         {
-            let configured_local_flags = |mode: &Termios| mode.local_flags - LocalFlags::PENDIN;
-            left.input_flags == right.input_flags
-                && left.output_flags == right.output_flags
-                && left.control_flags == right.control_flags
-                && configured_local_flags(left) == configured_local_flags(right)
-                && left.control_chars == right.control_chars
-                && nix::sys::termios::cfgetispeed(left) == nix::sys::termios::cfgetispeed(right)
-                && nix::sys::termios::cfgetospeed(left) == nix::sys::termios::cfgetospeed(right)
+            same_raw_terminal_mode(left.clone().into(), right.clone().into())
         }
         #[cfg(not(target_os = "macos"))]
         {
