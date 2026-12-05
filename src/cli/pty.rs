@@ -5773,7 +5773,49 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use nix::libc;
-    use nix::sys::termios::{InputFlags, LocalFlags, OutputFlags};
+    use nix::sys::termios::{InputFlags, LocalFlags, OutputFlags, Termios};
+
+    #[cfg(target_os = "macos")]
+    fn same_raw_terminal_mode(left: libc::termios, right: libc::termios) -> bool {
+        let libc::termios {
+            c_iflag: left_iflag,
+            c_oflag: left_oflag,
+            c_cflag: left_cflag,
+            c_lflag: left_lflag,
+            c_cc: left_cc,
+            c_ispeed: left_ispeed,
+            c_ospeed: left_ospeed,
+        } = left;
+        let libc::termios {
+            c_iflag: right_iflag,
+            c_oflag: right_oflag,
+            c_cflag: right_cflag,
+            c_lflag: right_lflag,
+            c_cc: right_cc,
+            c_ispeed: right_ispeed,
+            c_ospeed: right_ospeed,
+        } = right;
+
+        left_iflag == right_iflag
+            && left_oflag == right_oflag
+            && left_cflag == right_cflag
+            && left_lflag & !libc::PENDIN == right_lflag & !libc::PENDIN
+            && left_cc == right_cc
+            && left_ispeed == right_ispeed
+            && left_ospeed == right_ospeed
+    }
+
+    /// The macOS kernel sets transient PENDIN when canonical mode is restored and clears it on input.
+    fn same_terminal_mode(left: &Termios, right: &Termios) -> bool {
+        #[cfg(target_os = "macos")]
+        {
+            same_raw_terminal_mode(left.clone().into(), right.clone().into())
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            left == right
+        }
+    }
 
     struct InjectedSignalSource {
         batches: VecDeque<super::SessionSignalBatch>,
@@ -6166,7 +6208,7 @@ mod tests {
         };
         #[cfg(not(target_os = "macos"))]
         let final_mode = nix::sys::termios::tcgetattr(&tty).expect("probe final mode");
-        let restored = final_mode == original;
+        let restored = same_terminal_mode(&final_mode, &original);
         (status, output, restored, timed_out)
     }
 
@@ -8815,24 +8857,6 @@ mod tests {
     // A failed product cleanup must be observable before the command ends itself.
     const _: () = assert!(THREAD_FAILURE_COMMAND_SECONDS > super::END_LIMIT.as_secs());
 
-    fn terminal_state_restored(
-        original: &nix::sys::termios::Termios,
-        restored: &nix::sys::termios::Termios,
-    ) -> bool {
-        let configured_local_flags = |terminal: &nix::sys::termios::Termios| {
-            // macOS sets PENDIN itself when canonical input is restored. It is transient input
-            // processing state, not a terminal setting PrismTTY installed or can preserve.
-            terminal.local_flags - nix::sys::termios::LocalFlags::PENDIN
-        };
-        original.input_flags == restored.input_flags
-            && original.output_flags == restored.output_flags
-            && original.control_flags == restored.control_flags
-            && configured_local_flags(original) == configured_local_flags(restored)
-            && original.control_chars == restored.control_chars
-            && nix::sys::termios::cfgetispeed(original) == nix::sys::termios::cfgetispeed(restored)
-            && nix::sys::termios::cfgetospeed(original) == nix::sys::termios::cfgetospeed(restored)
-    }
-
     fn thread_start_error(
         result: Result<super::SessionEnd, crate::cli::CliError>,
     ) -> std::io::Error {
@@ -9003,7 +9027,7 @@ mod tests {
             true,
         ));
         let restored = nix::sys::termios::tcgetattr(&terminal).expect("restored terminal attrs");
-        let terminal_restored = terminal_state_restored(&original, &restored);
+        let terminal_restored = same_terminal_mode(&original, &restored);
         let (pid, group_gone, reaped) = failed_thread_child_is_gone_and_reaped();
         eprintln!(
             "pid={pid} would_block={} group_gone={group_gone} reaped={reaped} terminal_restored={terminal_restored}",
@@ -9056,7 +9080,7 @@ mod tests {
             true,
         ));
         let restored = nix::sys::termios::tcgetattr(&terminal).expect("restored terminal attrs");
-        let terminal_restored = terminal_state_restored(&original, &restored);
+        let terminal_restored = same_terminal_mode(&original, &restored);
         let (_pid, group_gone, reaped) = failed_thread_child_is_gone_and_reaped();
         eprintln!(
             "would_block={} group_gone={group_gone} reaped={reaped} terminal_restored={terminal_restored} sigwinch_restored={} unarmed={} descriptors_closed={}",

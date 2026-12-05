@@ -18,6 +18,7 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+use nix::sys::termios::Termios;
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 
 #[cfg(target_os = "macos")]
@@ -1639,7 +1640,8 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
         }
         if !observed_cooked_terminal
             && tcgetattr(&tty).is_ok_and(|attrs| {
-                attrs.local_flags.contains(LocalFlags::ICANON) && attrs == original
+                attrs.local_flags.contains(LocalFlags::ICANON)
+                    && same_terminal_mode(&attrs, &original)
             })
         {
             observed_cooked_terminal = true;
@@ -4350,6 +4352,106 @@ fn outer_terminal_settings(
     }
 }
 
+#[cfg(target_os = "macos")]
+fn same_raw_terminal_mode(left: libc::termios, right: libc::termios) -> bool {
+    let libc::termios {
+        c_iflag: left_iflag,
+        c_oflag: left_oflag,
+        c_cflag: left_cflag,
+        c_lflag: left_lflag,
+        c_cc: left_cc,
+        c_ispeed: left_ispeed,
+        c_ospeed: left_ospeed,
+    } = left;
+    let libc::termios {
+        c_iflag: right_iflag,
+        c_oflag: right_oflag,
+        c_cflag: right_cflag,
+        c_lflag: right_lflag,
+        c_cc: right_cc,
+        c_ispeed: right_ispeed,
+        c_ospeed: right_ospeed,
+    } = right;
+
+    left_iflag == right_iflag
+        && left_oflag == right_oflag
+        && left_cflag == right_cflag
+        && left_lflag & !libc::PENDIN == right_lflag & !libc::PENDIN
+        && left_cc == right_cc
+        && left_ispeed == right_ispeed
+        && left_ospeed == right_ospeed
+}
+
+/// The macOS kernel sets transient PENDIN when canonical mode is restored and clears it on input.
+fn same_terminal_mode(left: &Termios, right: &Termios) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        same_raw_terminal_mode(left.clone().into(), right.clone().into())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        left == right
+    }
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn raw_terminal_mode_comparison_ignores_only_pendin() {
+    // Darwin calls this raw control bit CDTR_IFLOW, but the Rust libc crate does not export it.
+    const RAW_ONLY_CFLAG: libc::tcflag_t = 0x0004_0000;
+
+    let original = libc::termios {
+        c_iflag: 0,
+        c_oflag: 0,
+        c_cflag: 0,
+        c_lflag: 0,
+        c_cc: [0; libc::NCCS],
+        c_ispeed: 0,
+        c_ospeed: 0,
+    };
+    let mut pendin = original;
+    pendin.c_lflag ^= libc::PENDIN;
+    assert!(same_terminal_mode(
+        &Termios::from(original),
+        &Termios::from(pendin)
+    ));
+
+    let mut pendin_and_cdtr_iflow = pendin;
+    pendin_and_cdtr_iflow.c_cflag ^= RAW_ONLY_CFLAG;
+    assert!(!same_terminal_mode(
+        &Termios::from(original),
+        &Termios::from(pendin_and_cdtr_iflow)
+    ));
+
+    let mut echo = original;
+    echo.c_lflag ^= libc::ECHO;
+    assert!(!same_terminal_mode(
+        &Termios::from(original),
+        &Termios::from(echo)
+    ));
+}
+
+#[cfg(target_os = "macos")]
+#[test]
+fn restored_terminal_mode_ignores_kernel_pendin() {
+    use nix::sys::termios::{SetArg, cfmakeraw, tcgetattr, tcsetattr};
+
+    let pair = nix::pty::openpty(None, None).expect("open PTY");
+    let original = tcgetattr(&pair.slave).expect("read original terminal mode");
+    let mut raw = original.clone();
+    cfmakeraw(&mut raw);
+    tcsetattr(&pair.slave, SetArg::TCSANOW, &raw).expect("set raw terminal mode");
+    tcsetattr(&pair.slave, SetArg::TCSANOW, &original).expect("restore terminal mode");
+    let restored = tcgetattr(&pair.slave).expect("read restored terminal mode");
+
+    let restored_raw = libc::termios::from(restored.clone());
+    let original_raw = libc::termios::from(original.clone());
+    assert!(same_terminal_mode(&restored, &original));
+    if restored_raw != original_raw {
+        assert_eq!(restored_raw.c_lflag ^ original_raw.c_lflag, libc::PENDIN);
+    }
+}
+
 /// Whether `output` shows `HELD_TAIL` in a foreground colour that is closed
 /// right after it, by a full reset or a foreground reset.
 fn held_tail_coloured_and_closed(output: &[u8]) -> bool {
@@ -4539,7 +4641,7 @@ fn wrapper_on_a_terminal_dies_from_sigint_after_restoring_it_when_its_command_di
         "the session's pid file was not removed"
     );
     assert!(
-        outer_terminal_settings(&tty, &*pair.master) == cooked,
+        same_terminal_mode(&outer_terminal_settings(&tty, &*pair.master), &cooked),
         "the terminal was not given back in its own settings"
     );
     assert_eq!(
@@ -5180,7 +5282,7 @@ impl OnTerminal {
     }
 
     fn is_restored(&self) -> bool {
-        self.settings() == self.cooked
+        same_terminal_mode(&self.settings(), &self.cooked)
     }
 
     fn alive(&mut self) -> bool {
