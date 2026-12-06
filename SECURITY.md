@@ -180,11 +180,12 @@ examples that preserve only the token shape needed to reproduce the issue.
   fixture at once, drops it.
 - The filters work on the bytes of one PrismTTY process and promise nothing
   about what another process writes to the same terminal before or after it.
-  On a terminal, `--sanitize` does not neutralize every incomplete control
-  at the end of input: an unfinished ESC can reach the terminal as it came,
-  as after `user@host $ 9D X` in a UTF-8 locale, and whatever writes to the
-  terminal next, such as the shell's next prompt, can finish it, as an OSC 52
-  among others.
+  Up to 1.6.9, on a terminal, an unfinished control at the end of input that
+  followed prompt-like text reached the terminal as it came, with or without
+  `--sanitize`, as the ESC after `user@host $ 9D X` in a UTF-8 locale, and
+  whatever wrote to the terminal next, such as the shell's next prompt, could
+  finish it, as an OSC 52 among others. Such a control is now dropped or
+  written with `^`, as at the end of any other output.
 - Live reload uses `prismtty-<uid>` in the system temporary directory, a name
   other local users can predict. When that directory is one others can write
   to, such as `/tmp` on Linux without `TMPDIR` or a shared directory named by
