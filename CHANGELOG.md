@@ -55,8 +55,10 @@ All notable changes to PrismTTY are documented here.
   `  717  logout` in a shell history shown on a device, could be taken for a
   `logout` line when the output before the cut looked like another system's,
   and the connection's colors ended while you were still on it. Up to 1.6.9
-  this happened when a short read followed the cut (read from the code); the
-  line is now read whole.
+  this happened when a short read followed the cut (measured on the current
+  code, 1.6.9 read from its code); the line is now read whole. A close line
+  written onto the end of such a cut line, such as a pager prompt, is read
+  with it and does not count.
 - On a terminal, output that ends inside an escape sequence after prompt-like
   text is now made inert like other output: an unfinished OSC, DCS, SOS, PM or
   APC string is dropped, and any other unfinished control is written with `^`

@@ -4914,6 +4914,57 @@ mod tests {
         assert_eq!(states, ["1:juniper", "1:juniper"]);
     }
 
+    // Only the end of the cut line is ordinary; the next line is read as usual.
+    #[test]
+    fn a_logout_after_the_end_of_a_cut_line_ends_its_connection() {
+        let store = ProfileStore::builtin();
+        let mut runtime = one_juniper_frame(&store, "ssh jump");
+        let history = history_cut_before_logout();
+        let reads: [&[u8]; 3] = [
+            history.as_bytes(),
+            b" vi notes.txt\r\n",
+            b"logout\r\nuser@laptop:~$ ",
+        ];
+        let states = later_read_states(&mut runtime, &store, &reads);
+        assert_eq!(states, ["1:juniper", "1:juniper", "0:linux-unix"]);
+    }
+
+    // Reads without a line end leave the line cut: `  717  logout` again.
+    #[test]
+    fn a_line_cut_before_its_last_word_is_no_logout_across_reads() {
+        let store = ProfileStore::builtin();
+        let mut runtime = one_juniper_frame(&store, "ssh jump");
+        let history = history_cut_before_logout();
+        let reads: [&[u8]; 3] = [history.as_bytes(), b" lo", b"gout\r\nuser@jump:~$ "];
+        let states = later_read_states(&mut runtime, &store, &reads);
+        assert_eq!(states, ["1:juniper", "1:juniper", "1:juniper"]);
+    }
+
+    // Blanks before a `logout` are an indented `logout`.
+    #[test]
+    fn a_logout_after_a_cut_line_of_blanks_ends_its_connection() {
+        let store = ProfileStore::builtin();
+        let mut runtime = one_juniper_frame(&store, "ssh jump");
+        let history = history_cut_before_logout().replace("  717 ", "    ");
+        let reads: [&[u8]; 2] = [history.as_bytes(), b"logout\r\nuser@laptop:~$ "];
+        let states = later_read_states(&mut runtime, &store, &reads);
+        assert_eq!(states, ["1:juniper", "0:linux-unix"]);
+    }
+
+    // A prompt is a whole line before what is written after it.
+    #[test]
+    fn a_close_line_after_a_prompt_that_a_long_read_left_ends_its_connection() {
+        let store = ProfileStore::builtin();
+        let mut runtime = one_juniper_frame(&store, "ssh jump");
+        let history = history_cut_before_logout().replace("  717 ", "lab@jump> ");
+        let reads: [&[u8]; 2] = [
+            history.as_bytes(),
+            b"Connection to jump closed.\r\nuser@laptop:~$ ",
+        ];
+        let states = later_read_states(&mut runtime, &store, &reads);
+        assert_eq!(states, ["1:juniper", "0:linux-unix"]);
+    }
+
     /// `outer` typed at the local shell and `inner` typed on the device it
     /// opened, each answered by a Junos banner: two nested connections.
     fn juniper_in_juniper(store: &ProfileStore, outer: &str, inner: &str) -> ProfileRuntime {
