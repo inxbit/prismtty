@@ -336,6 +336,8 @@ struct ProfileTransitionState {
     baseline_locked: bool,
     pending_prompt_profiles: Option<Vec<String>>,
     pending_prompt_hits: usize,
+    /// Not restored: it tells whether a frame was pushed or popped since.
+    stack_generation: u64,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -1906,8 +1908,12 @@ impl ProfileRuntime {
         self.baseline_locked = rollback.baseline_locked;
         self.pending_prompt_profiles = rollback.pending_prompt_profiles;
         self.pending_prompt_hits = rollback.pending_prompt_hits;
-        // A connection a `logout` ended may be back: its close line ends it.
-        self.clear_logout_close_tracking();
+        // A connection a `logout` ended in the rejected step is back: its
+        // close line ends it. When the step pushed and popped no frame, a
+        // close line owed from before it is still owed.
+        if self.stack_generation != rollback.stack_generation {
+            self.clear_logout_close_tracking();
+        }
         if let Some(rejected_remote) = rejected_remote {
             // A transition banner confirms this nested connection exists even
             // though its highlighter could not be built. Keep a no-op frame
@@ -1955,6 +1961,7 @@ impl ProfileRuntime {
             baseline_locked: self.baseline_locked,
             pending_prompt_profiles: self.pending_prompt_profiles.clone(),
             pending_prompt_hits: self.pending_prompt_hits,
+            stack_generation: self.stack_generation,
         }
     }
 
@@ -7687,6 +7694,159 @@ mod tests {
             Some(names(&["generic", "juniper"]))
         );
         assert_eq!(runtime.stack_len(), 1);
+    }
+
+    // A switch rejected in a later read than the `logout` (its profile set's
+    // rules cannot be built) pushed and popped nothing: the connection the
+    // `logout` ended is not back. Its close line still ends nothing more, as
+    // when the switch is accepted.
+    #[test]
+    fn a_rejected_switch_after_a_logout_keeps_the_owed_close_line() {
+        let store = ProfileStore::builtin();
+        let leave = |reject: bool| {
+            let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+            runtime.observe_input(b"exit\r");
+            assert_eq!(runtime.observe_output(b"logout\r\n", &store), None);
+            assert_eq!(
+                runtime.observe_output(b"Cisco IOS Software\r\n", &store),
+                Some(names(&["generic", "cisco"]))
+            );
+            if reject {
+                runtime.reject_transition();
+                assert_eq!(runtime.active_profiles(), names(&["generic", "juniper"]));
+            } else {
+                runtime.accept_transition();
+            }
+            runtime.observe_output(b"Connection to sw1 closed.\r\n", &store);
+            (runtime.stack_len(), runtime.active_profiles())
+        };
+
+        assert_eq!(leave(false), (1, names(&["generic", "cisco"])));
+        assert_eq!(leave(true), (1, names(&["generic", "juniper"])));
+    }
+
+    // The other shapes whose close line also names the outer connection, with
+    // no key typed: an alias of the outer host, telnet in telnet, and the
+    // second of two `logout` lines in one read. Each count is the one the
+    // same reads give with the switch accepted.
+    #[test]
+    fn a_rejected_switch_keeps_the_owed_close_line_of_each_nested_shape() {
+        let store = ProfileStore::builtin();
+        let mut three_deep = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        three_deep.observe_input(b"ssh sw1\r");
+        three_deep.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store);
+        assert_eq!(three_deep.stack_len(), 3);
+        for (initial, exit, close) in [
+            (
+                juniper_in_juniper(&store, "ssh router-a", "ssh alias-a"),
+                "logout\r\n",
+                "Connection to router-a closed.\r\n",
+            ),
+            (
+                juniper_in_juniper(&store, "telnet sw1", "telnet sw2"),
+                "logout\r\n",
+                "Connection closed by foreign host.\r\n",
+            ),
+            (
+                three_deep,
+                "logout\r\nlogout\r\n",
+                "Connection to sw1 closed.\r\n",
+            ),
+        ] {
+            let leave = |reject: bool| {
+                let mut runtime = initial.clone();
+                assert_eq!(runtime.observe_output(exit.as_bytes(), &store), None);
+                assert_eq!(
+                    runtime.observe_output(b"Cisco IOS Software\r\n", &store),
+                    Some(names(&["generic", "cisco"]))
+                );
+                if reject {
+                    runtime.reject_transition();
+                } else {
+                    runtime.accept_transition();
+                }
+                runtime.observe_output(close.as_bytes(), &store);
+                (runtime.stack_len(), runtime.active_profiles())
+            };
+            assert_eq!(leave(false), (1, names(&["generic", "cisco"])), "{close}");
+            assert_eq!(leave(true), (1, names(&["generic", "juniper"])), "{close}");
+        }
+    }
+
+    // The wait still ends when the rejected step popped the connection the
+    // `logout` ended, when the close line already came in that step, and
+    // when a key was typed before it. The next close line then ends the
+    // connection it names.
+    #[test]
+    fn a_rejected_switch_drops_a_close_line_wait_it_does_not_leave_owed() {
+        let store = ProfileStore::builtin();
+        let reject = |runtime: &mut ProfileRuntime, read: &[u8], proposed: &[&str]| {
+            assert_eq!(runtime.observe_output(read, &store), Some(names(proposed)));
+            runtime.reject_transition();
+        };
+        let cisco_in = |mut runtime: ProfileRuntime| {
+            runtime.observe_input(b"ssh c3\r");
+            assert_eq!(
+                runtime.observe_output(b"Cisco IOS Software\n", &store),
+                Some(names(&["generic", "cisco"]))
+            );
+            runtime.accept_transition();
+            runtime
+        };
+
+        // The `logout` read itself is rejected: c3 is back.
+        let mut runtime = cisco_in(one_juniper_frame(&store, "ssh r1"));
+        reject(&mut runtime, b"logout\r\n", &["generic", "juniper"]);
+        assert_eq!(runtime.stack_len(), 2);
+        runtime.observe_output(b"Connection to c3 closed.\r\n", &store);
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            (1, names(&["generic", "juniper"]))
+        );
+
+        // Two `logout` lines in the rejected read: c3 and r2 are back.
+        let mut runtime = cisco_in(juniper_in_juniper(&store, "ssh r1", "ssh r2"));
+        reject(
+            &mut runtime,
+            b"logout\r\nlogout\r\n",
+            &["generic", "juniper"],
+        );
+        assert_eq!(runtime.stack_len(), 3);
+        runtime.observe_output(b"Connection to c3 closed.\r\n", &store);
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            (2, names(&["generic", "juniper"]))
+        );
+
+        // The owed close line came in the rejected read: a second close line
+        // is the outer sw1's own.
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"logout\r\n", &store);
+        reject(
+            &mut runtime,
+            b"Connection to sw1 closed.\r\nCisco IOS Software\r\n",
+            &["generic", "cisco"],
+        );
+        runtime.observe_output(b"Connection to sw1 closed.\r\n", &store);
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            (0, names(&["generic", "linux-unix"]))
+        );
+
+        // A key typed after the `logout` ended the wait before the switch.
+        let mut runtime = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        runtime.observe_output(b"logout\r\n", &store);
+        runtime.observe_input(b"\r");
+        reject(
+            &mut runtime,
+            b"Cisco IOS Software\r\n",
+            &["generic", "cisco"],
+        );
+        runtime.observe_output(b"Connection to sw1 closed.\r\n", &store);
+        assert_eq!(
+            (runtime.stack_len(), runtime.active_profiles()),
+            (0, names(&["generic", "linux-unix"]))
+        );
     }
 
     // A reload keeps the physical line but discards its old wait and detection

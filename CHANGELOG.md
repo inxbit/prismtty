@@ -4,6 +4,26 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- After a `logout` ended a nested ssh or telnet connection, a profile switch
+  that PrismTTY could not apply because that profile's rules failed to build
+  (`automatic profile switch ignored`) made it forget the close line the
+  client still owed, when the switch came in a later read than the `logout`
+  and before that line. If the close line also matched the outer connection
+  (the same host typed for both, an alias that resolves to the outer host,
+  telnet inside telnet, or an outer connection whose host PrismTTY does not
+  know because its command line was recalled from history or edited with the
+  arrow keys), it ended the outer connection too, and the outer device's
+  output was drawn in the colors of the connection it was opened from until
+  PrismTTY recognized that device again, often at its prompt after the next
+  command, or at another banner. The close line now stays paired with the
+  `logout`, as it does when the switch applies. This needs a profile whose
+  rules cannot be built and the `logout`, the switch and the close line in
+  three separate reads, so it is rare; only colors were affected. Versions
+  1.6.7 to 1.6.9 have the bug (1.6.9 measured, 1.6.7 and 1.6.8 read from
+  their code).
+
 ### Documentation
 
 - README: when a `logout` line or a close line ends a connection, the rest of
