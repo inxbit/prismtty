@@ -454,6 +454,8 @@ pub(crate) struct ProfileRuntime {
     stack: Vec<ProfileFrame>,
     output_window: String,
     output_window_lower: String,
+    // A detection pass dropped the start of the line now being written.
+    line_start_dropped: bool,
     output_bytes_since_detection: usize,
     input_line: String,
     input_line_reliable: bool,
@@ -537,6 +539,7 @@ impl ProfileRuntime {
             stack: Vec::new(),
             output_window: String::new(),
             output_window_lower: String::new(),
+            line_start_dropped: false,
             output_bytes_since_detection: 0,
             input_line: String::new(),
             input_line_reliable: true,
@@ -1277,18 +1280,13 @@ impl ProfileRuntime {
             complete
         };
         let complete_text = String::from_utf8_lossy(marker_bytes);
-        let complete_tail = recent_chars(&complete_text, CLOSE_MARKER_WINDOW_LIMIT);
         let mut complete_marker_text =
-            String::with_capacity(window_tail.len() + complete_tail.len());
+            String::with_capacity(window_tail.len() + complete_text.len());
         if !first_line_is_ordinary {
             complete_marker_text.push_str(window_tail);
         }
-        complete_marker_text.push_str(&complete_tail.to_ascii_lowercase());
-        let complete_has_close_marker = !observed_close_markers(recent_complete_lines(
-            &complete_marker_text,
-            CLOSE_MARKER_WINDOW_LIMIT,
-        ))
-        .is_empty();
+        complete_marker_text.push_str(&complete_text.to_ascii_lowercase());
+        let complete_has_close_marker = !close_markers_in_lines(&complete_marker_text).0.is_empty();
         let unfinished_shape = (!unfinished.is_empty())
             .then(|| unfinished_line_shape(&String::from_utf8_lossy(unfinished)));
         let unfinished_is_ordinary = unfinished_shape == Some(UnfinishedLineShape::Ordinary);
@@ -1469,7 +1467,7 @@ impl ProfileRuntime {
     fn observe_output_bytes(
         &mut self,
         visible_output: &[u8],
-        context: ReleasedOutputContext,
+        mut context: ReleasedOutputContext,
         store: &ProfileStore,
         exit_depth: &mut usize,
     ) -> Option<Vec<String>> {
@@ -1479,6 +1477,11 @@ impl ProfileRuntime {
         }
 
         let starts_at_line_start = self.last_output_line.is_empty();
+        if self.line_start_dropped && text.contains(is_line_terminator) {
+            // Its first line is only the end of a physical line.
+            self.line_start_dropped = false;
+            context.first_line_is_ordinary |= context.marker_prefix.is_none();
+        }
         match text.rfind(is_line_terminator) {
             Some(end) => {
                 if self.line_start_prompt.is_none() {
@@ -1884,6 +1887,11 @@ impl ProfileRuntime {
 
         if active_profile.is_some() && !context.retain_later_tail {
             self.clear_output_window();
+            // A prompt's line may go on with a close line, as after an
+            // idle timeout; another line's start is lost here.
+            let tail = unterminated_tail(&window);
+            self.line_start_dropped =
+                !tail.trim().is_empty() && !looks_like_prompt_detection_boundary(tail);
         } else {
             self.retain_unterminated_tail(window, window_lower);
         }
@@ -2666,6 +2674,7 @@ impl ProfileRuntime {
     fn clear_output_window(&mut self) {
         self.output_window.clear();
         self.output_window_lower.clear();
+        self.line_start_dropped = false;
         self.output_bytes_since_detection = 0;
     }
 
@@ -3074,9 +3083,10 @@ fn trim_to_recent_chars(text: &mut String, limit: usize) {
     text.drain(..start);
 }
 
-// Scan the same complete-line horizon as the joined strings, without
-// storing marker-only bytes in either profile window. Keep a byte before
-// the horizon so a clipped leading line cannot become a marker.
+// Scan every complete line of `text`, the first joined with its start in
+// `prefix`, without storing marker-only bytes in either profile window.
+// Keep a byte past the line limit so a clipped leading line cannot become a
+// marker.
 fn close_markers_after(prefix: &str, text: &str) -> (Vec<ObservedCloseMarker>, Option<usize>) {
     let Some(end) = text.rfind(is_line_terminator) else {
         return (
@@ -3085,14 +3095,37 @@ fn close_markers_after(prefix: &str, text: &str) -> (Vec<ObservedCloseMarker>, O
         );
     };
     let complete = &text[..=end];
-    if prefix.is_empty() || complete.len() > CLOSE_MARKER_WINDOW_LIMIT {
-        return scan_close_markers(recent_complete_lines(complete, CLOSE_MARKER_WINDOW_LIMIT));
+    if prefix.is_empty() {
+        return close_markers_in_lines(complete);
     }
     let prefix = recent_chars(prefix, CLOSE_MARKER_WINDOW_LIMIT + 4);
     let mut joined = String::with_capacity(prefix.len() + complete.len());
     joined.push_str(prefix);
     joined.push_str(complete);
-    scan_close_markers(recent_complete_lines(&joined, CLOSE_MARKER_WINDOW_LIMIT))
+    close_markers_in_lines(&joined)
+}
+
+/// The close markers of the terminated lines of `text`, which starts at a
+/// line start, in order. A line longer than `CLOSE_MARKER_WINDOW_LIMIT`
+/// bytes, its line end counted, is no marker wherever it is. Blank lines
+/// are skipped cheaply. The distance is from the start of the first marker
+/// line to the end of `text`.
+fn close_markers_in_lines(text: &str) -> (Vec<ObservedCloseMarker>, Option<usize>) {
+    let mut markers = Vec::new();
+    let mut first_from_end = None;
+    let mut start = 0;
+    while let Some(len) = physical_line_end(&text.as_bytes()[start..]) {
+        let line = &text[start..start + len];
+        if len <= CLOSE_MARKER_WINDOW_LIMIT && !line.trim().is_empty() {
+            let (found, _) = scan_close_markers(line);
+            if !found.is_empty() {
+                first_from_end.get_or_insert(text.len() - start);
+            }
+            markers.extend(found);
+        }
+        start += len;
+    }
+    (markers, first_from_end)
 }
 
 fn observed_close_markers(text: &str) -> Vec<ObservedCloseMarker> {
@@ -4723,6 +4756,164 @@ mod tests {
         }
     }
 
+    // Review find 5a (reviewer's probe rows N9 and N8): an exit line followed
+    // in the same read by more than 256 bytes of complete lines is not seen.
+    // The expected values are the same bytes with a read boundary right
+    // after the exit line, which main already ends at the laptop.
+    const LONG_GOODBYE: &str = "Goodbye. Your session has been logged.\r\n";
+
+    #[test]
+    fn a_logout_followed_by_a_long_message_in_its_read_still_ends_its_connection() {
+        let store = ProfileStore::builtin();
+        let exit = format!(
+            "logout\r\n{}Connection to router-a closed.\r\n",
+            LONG_GOODBYE.repeat(8)
+        );
+        let leave_both = |reads: &[&[u8]]| {
+            let mut runtime = juniper_in_juniper(&store, "ssh router-a", "ssh alias-a");
+            for read in reads {
+                runtime.observe_output(read, &store);
+            }
+            runtime.observe_output(
+                b"logout\r\nConnection to router-a closed.\r\nuser@laptop:~$ ",
+                &store,
+            );
+            (runtime.stack_len(), runtime.active_profiles())
+        };
+
+        let split = leave_both(&[b"logout\r\n", &exit.as_bytes()[8..]]);
+        assert_eq!(split, (0, names(&["generic", "linux-unix"])));
+        // Today: the first `logout` is not seen, the close line names the
+        // outer host, and the laptop is left in the Junos colors.
+        assert_eq!(leave_both(&[exit.as_bytes()]), split);
+    }
+
+    #[test]
+    fn a_close_line_followed_by_long_local_output_in_its_read_still_ends_its_connection() {
+        let store = ProfileStore::builtin();
+        let exit = format!(
+            "Connection to sw1 closed.\r\n{}user@laptop:~$ ",
+            LONG_GOODBYE.repeat(8)
+        );
+        let leave = |reads: &[&[u8]]| {
+            let mut runtime = one_juniper_frame(&store, "ssh sw1");
+            for read in reads {
+                runtime.observe_output(read, &store);
+            }
+            (runtime.stack_len(), runtime.active_profiles())
+        };
+
+        let close_end = "Connection to sw1 closed.\r\n".len();
+        let split = leave(&[&exit.as_bytes()[..close_end], &exit.as_bytes()[close_end..]]);
+        assert_eq!(split, (0, names(&["generic", "linux-unix"])));
+        assert_eq!(leave(&[exit.as_bytes()]), split);
+    }
+
+    // The same result wherever the reads of a quiet exit are cut.
+    #[test]
+    fn a_logout_before_a_long_message_ends_its_connection_however_it_is_cut() {
+        let store = ProfileStore::builtin();
+        let initial = one_juniper_frame(&store, "ssh sw1");
+        let exit = format!("logout\r\n{}user@laptop:~$ ", LONG_GOODBYE.repeat(8));
+        let bytes = exit.as_bytes();
+        for cut in 0..=bytes.len() {
+            let reads = [&bytes[..cut], &bytes[cut..]];
+            let states = later_read_states(&mut initial.clone(), &store, &reads);
+            assert_eq!(states[1], "0:linux-unix", "cut at byte {cut}");
+        }
+    }
+
+    // Each kind of close line, followed by 320 bytes in its read.
+    #[test]
+    fn every_close_line_ends_its_connection_before_long_output_in_its_read() {
+        let store = ProfileStore::builtin();
+        for (command, marker) in [
+            ("ssh router", "Connection to router closed."),
+            ("ssh router", "logout"),
+            ("mosh router", "Connection closed."),
+            ("telnet router", "Connection closed by foreign host."),
+            ("screen /dev/ttyUSB0", "[screen is terminating]"),
+            ("cu -l /dev/ttyUSB0", "Disconnected."),
+            ("minicom router", "Leaving Minicom.."),
+            ("picocom /dev/ttyUSB0", "Terminating..."),
+        ] {
+            let mut runtime = ProfileRuntime::new(names(&["generic", "linux-unix"]));
+            runtime.observe_input(format!("{command}\r").as_bytes());
+            assert_eq!(
+                runtime.observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &store),
+                Some(names(&["generic", "juniper"]))
+            );
+            let read = format!("{marker}\r\n{}user@laptop:~$ ", LONG_GOODBYE.repeat(8));
+            assert_eq!(
+                runtime.observe_output(read.as_bytes(), &store),
+                Some(names(&["generic", "linux-unix"])),
+                "{command} did not unwind on {marker:?}"
+            );
+            assert_eq!(runtime.stack_len(), 0);
+        }
+    }
+
+    // A close line counts up to 256 bytes with its line end, in any place.
+    #[test]
+    fn a_close_line_of_at_most_256_bytes_ends_its_connection_in_a_long_read() {
+        let store = ProfileStore::builtin();
+        let close = "Connection to sw1 closed.";
+        for (width, expected) in [(254, "0:linux-unix"), (255, "1:juniper")] {
+            let read = format!("{close:>width$}\r\n{}", LONG_GOODBYE.repeat(8));
+            let mut runtime = one_juniper_frame(&store, "ssh sw1");
+            let states = later_read_states(&mut runtime, &store, &[read.as_bytes()]);
+            assert_eq!(states, [expected], "{width} bytes before the line end");
+        }
+    }
+
+    // A known limit: a saved log with a `logout` line ends the colors.
+    #[test]
+    fn a_logout_line_early_in_a_long_read_of_device_output_ends_its_connection() {
+        let store = ProfileStore::builtin();
+        let line = "Dec  6 14:05:01 sw1 mgd[4001]: UI_CMDLINE_READ_LINE: user lab ok\r\n";
+        let log = format!("logout\r\n{}lab@sw1> ", line.repeat(60));
+        let mut runtime = one_juniper_frame(&store, "ssh sw1");
+        let states = later_read_states(&mut runtime, &store, &[log.as_bytes()]);
+        assert_eq!(states, ["0:linux-unix"]);
+    }
+
+    /// Shell history shown on a Junos device: the lines look like another
+    /// system's output, so the detection pass does not keep `  717 `.
+    fn history_cut_before_logout() -> String {
+        let mut history = String::from("\r\n");
+        for number in 680..717 {
+            let command = ["ls -la", "cd /var/log", "sudo -i", "grep -r bgp ."][number % 4];
+            history.push_str(&format!("  {number}  {command}\r\n"));
+        }
+        history.push_str("  717 ");
+        history
+    }
+
+    #[test]
+    fn a_line_cut_before_its_last_word_is_no_logout_in_a_long_read() {
+        let store = ProfileStore::builtin();
+        let rest = format!(
+            " logout\r\n{}user@jump:~$ ",
+            "  718  vi notes.txt\r\n".repeat(20)
+        );
+        let mut runtime = one_juniper_frame(&store, "ssh jump");
+        let history = history_cut_before_logout();
+        let states =
+            later_read_states(&mut runtime, &store, &[history.as_bytes(), rest.as_bytes()]);
+        // The physical line is `  717  logout`, which is no close line.
+        assert_eq!(states, ["1:juniper", "1:juniper"]);
+    }
+
+    #[test]
+    fn a_line_cut_before_its_last_word_is_no_logout_in_a_short_read() {
+        let store = ProfileStore::builtin();
+        let mut runtime = one_juniper_frame(&store, "ssh jump");
+        let history = history_cut_before_logout();
+        let reads: [&[u8]; 2] = [history.as_bytes(), b" logout\r\nuser@jump:~$ "];
+        let states = later_read_states(&mut runtime, &store, &reads);
+        assert_eq!(states, ["1:juniper", "1:juniper"]);
+    }
+
     /// `outer` typed at the local shell and `inner` typed on the device it
     /// opened, each answered by a Junos banner: two nested connections.
     fn juniper_in_juniper(store: &ProfileStore, outer: &str, inner: &str) -> ProfileRuntime {
@@ -5550,21 +5741,30 @@ mod tests {
     fn paid_close_evidence_excludes_only_the_marker_that_paid() {
         let store = ProfileStore::builtin();
         let initial = one_juniper_frame(&store, "ssh sw1");
-        // Only the first of two eligible closes pays. A marker outside
-        // the scan horizon also remains ordinary detector evidence.
+        // Only the first of two eligible closes pays, wherever it is in the
+        // read. A close-shaped line longer than 256 bytes is no marker and
+        // remains ordinary detector evidence.
         let first = "Connection to pan-os-1 closed.\r\nConnection to junos-sw1 closed.\r\n";
-        let clipped = format!(
+        let far = format!(
             "Connection to junos-sw1 closed.\r\n{}\r\nConnection to pan-os-1 closed.\r\n",
             "x".repeat(260)
         );
-        for read in [first, &clipped] {
+        let long = format!(
+            "{:>260}\r\nConnection to pan-os-1 closed.\r\n",
+            "Connection to junos-sw1 closed."
+        );
+        for (read, parent) in [
+            (first, "1:juniper"),
+            (far.as_str(), "1:palo-alto"),
+            (long.as_str(), "1:juniper"),
+        ] {
             assert_eq!(
                 later_read_states(
                     &mut initial.clone(),
                     &store,
                     &[b"logout\r\n", read.as_bytes()]
                 ),
-                ["0:linux-unix", "1:juniper"]
+                ["0:linux-unix", parent]
             );
         }
     }
