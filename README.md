@@ -214,6 +214,20 @@ same banner in a later read switches them. A close line that arrives in a later
 read than its `logout`, with no key typed in between, ends nothing more, and the
 output after it is used.
 
+PrismTTY checks every complete line it reads for a `logout` line or a close
+line, so one that arrives with more output, such as a long logout message or
+the output of your local prompt, still ends its connection. A line counts only
+when it is at most 256 bytes long with its line end, and it counts wherever it
+appears: `logout` or `Connection to NAME closed.` alone on a line of a saved
+session log or a shell history file that you print on a device ends the
+connection you are still on, and two such lines end two connections. The
+device's colors come back when PrismTTY recognizes the device again, often at
+its first or second prompt, sometimes in another vendor's colors. In a
+connection opened from another device, the device you are on is then shown in
+the first device's colors, and those end too when you leave it, until the
+first device is recognized again. Up to 1.6.9 such a line counted only near
+the end of what PrismTTY read at once.
+
 Leaving a device that you reached from another device returns to the first
 device's colors when the output shows the end of that connection. After you type
 or paste `exit`, `quit` or `logout`, or press Ctrl-D on an empty line (a line

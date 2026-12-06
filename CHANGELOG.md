@@ -37,6 +37,28 @@ All notable changes to PrismTTY are documented here.
   three separate reads, so it is rare; only colors were affected. Versions
   1.6.7 to 1.6.9 have the bug (1.6.9 measured, 1.6.7 and 1.6.8 read from
   their code).
+- A `logout` line or a close line such as `Connection to NAME closed.` was not
+  seen unless it lay in the last 256 bytes of the complete lines of its read,
+  so a long logout message or the output of a local prompt hook in the same
+  read hid it, and so did more than about 256 bytes of output in the read that
+  completed a close line begun earlier. After `ssh -q`, which prints no close
+  line, or an ssh alias whose close line names its real host, the colors of
+  the device you left then stayed at the prompt you returned to. PrismTTY now
+  checks every complete line of a read; a line still counts only when it is at
+  most 256 bytes long with its line end. Versions 1.0.0 to 1.6.9 have the bug
+  (1.6.9 measured, earlier versions read from their code). Known limit: a line
+  of device output that is exactly such a line, such as `logout` in a saved log
+  that you print, now ends the connection you are on wherever it is in the
+  output, not only near the end of a read; the README says when the colors
+  come back.
+- Inside a connection, a line cut by a read just before its last word, such as
+  `  717  logout` in a shell history shown on a device, could be taken for a
+  `logout` line when the output before the cut looked like another system's,
+  and the connection's colors ended while you were still on it. Up to 1.6.9
+  this happened when a short read followed the cut (measured on the current
+  code, 1.6.9 read from its code); the line is now read whole. A close line
+  written onto the end of such a cut line, such as a pager prompt, is read
+  with it and does not count.
 - On a terminal, output that ends inside an escape sequence after prompt-like
   text is now made inert like other output: an unfinished OSC, DCS, SOS, PM or
   APC string is dropped, and any other unfinished control is written with `^`
