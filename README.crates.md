@@ -150,7 +150,11 @@ ptty /bin/zsh
 
 From inside that shell, run normal `ssh`, `telnet`, or console-wrapper commands.
 PrismTTY dynamically switches profiles from observed login banners and prompts,
-then keeps the selected remote profile locked for the session.
+then keeps the selected remote profile locked for the session. Normal command
+output such as interface descriptions cannot churn the profile in the middle of
+the session. Nested remote sessions are still supported: a typed remote-jump
+command arms the next strong banner or repeated prompt to push a new profile, and
+connection-close markers pop back to the previous profile.
 If a connection attempt fails with a message PrismTTY does not recognize and a
 device prompt follows it, a later close line that names an outer host can leave
 the remote profile active.

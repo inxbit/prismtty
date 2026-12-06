@@ -49,6 +49,9 @@ All notable changes to PrismTTY are documented here.
   typed in between, ends nothing more, and output after it is used. PrismTTY has
   done this for lines that arrive whole in that read since dynamic profiles
   began (read from the code of 0.2.1). No product behavior changed.
+- The crates.io README now has the sentences of the main README that say a
+  locked profile is not changed by ordinary command output and how nested
+  sessions push and pop profiles. They were missing there.
 
 ## 1.6.9 - 2026-12-04
 
