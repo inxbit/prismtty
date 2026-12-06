@@ -37,6 +37,30 @@ All notable changes to PrismTTY are documented here.
   three separate reads, so it is rare; only colors were affected. Versions
   1.6.7 to 1.6.9 have the bug (1.6.9 measured, 1.6.7 and 1.6.8 read from
   their code).
+- On a terminal, output that ends inside an escape sequence after prompt-like
+  text is now made inert like other output: an unfinished OSC, DCS, SOS, PM or
+  APC string is dropped, and any other unfinished control is written with `^`
+  for its ESC. Before, `a>b ESC]0;title` with no terminator reached the
+  terminal open, and the shell's next prompt became part of the title; with
+  `--sanitize` an ESC left open, as after `user@host $ 9D X` in a UTF-8
+  locale, could become an OSC 52 with whatever came next. Output in the middle
+  of a session was not affected. Every version up to 1.6.9 has it; before
+  1.2.0 it happened after any text when neither `--sanitize` nor
+  `--strip-ansi` was given (read from the code).
+- Library: a `StreamingHighlighter::new_interactive` stream no longer breaks a
+  control or a UTF-8 character that a pushed chunk cuts off after prompt-like
+  text, on the alternate screen or after a cursor move. `a>b ESC[` then
+  `0m ESC[35m x` gave `a>b ESC[ ESC[39m 0m x`, shown as `a>b0mx`, and now
+  gives `a>b ESC[39m x`; on the alternate screen the rest of a cut character
+  was lost (versions up to 1.6.9, read from the code; only 1.6.9 was run).
+  The cut-off end now waits for the next push, as on other lines, so a lone
+  byte from C2 to F4 at the end of a push waits too, and a control built over
+  several pushes meets the limits other lines have: a string over 16 KiB is
+  dropped, and a CSI over 1 KiB is written as text. `prismtty` and `ptty` were
+  not affected by the loss, but they now hold such a byte on a line with
+  prompt-like text too, as they already did on other lines: when
+  `--strip-ansi` or `--sanitize` removes the control after it, or a read cuts
+  that control, it is written when more output arrives.
 
 ### Documentation
 
