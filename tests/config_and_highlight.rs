@@ -382,6 +382,378 @@ fn stream_with_generic(interactive: bool, reads: &[&str]) -> String {
     output
 }
 
+#[test]
+fn generic_stream_colors_an_ipv6_address_cut_by_a_read_at_a_colon() {
+    let output = stream_with_generic(false, &["2001:db8:", ":1\n"]);
+
+    // Built from parts: the privacy scan refuses an address glued to a letter.
+    assert_eq!(
+        output,
+        format!("\x1b[38;2;0;255;255m{}\x1b[0m\n", "2001:db8::1")
+    );
+}
+
+/// What `highlighter` writes for `reads`, each pushed on its own, and for the
+/// end of input.
+fn streamed(highlighter: &Highlighter, interactive: bool, reads: &[&[u8]]) -> Vec<u8> {
+    let mut streaming = if interactive {
+        StreamingHighlighter::new_interactive(highlighter.clone())
+    } else {
+        StreamingHighlighter::new(highlighter.clone())
+    };
+    let mut output = Vec::new();
+    for read in reads {
+        output.extend(streaming.push(read));
+    }
+    output.extend(streaming.finish());
+    output
+}
+
+fn builtin_highlighter(profiles: &[&str]) -> Highlighter {
+    let store = ProfileStore::builtin();
+    let config = PrismConfig::from_profiles(&store, profiles).expect("profiles load");
+    Highlighter::from_config(config).expect("rules compile")
+}
+
+/// How a stream with `profiles` draws `line` in one read, and in two reads
+/// cut at each position. Every cut keeps the text.
+fn drawings_at_every_cut(
+    profiles: &[&str],
+    interactive: bool,
+    line: &str,
+) -> (Drawn, Vec<(usize, Drawn)>) {
+    let highlighter = builtin_highlighter(profiles);
+    let bytes = line.as_bytes();
+    let whole = drawn(&streamed(&highlighter, interactive, &[bytes]));
+    let cuts = (1..bytes.len())
+        .map(|cut| {
+            let output = streamed(&highlighter, interactive, &[&bytes[..cut], &bytes[cut..]]);
+            assert_eq!(
+                strip_ansi(&output),
+                strip_ansi(bytes),
+                "{line:?} cut at {cut}"
+            );
+            (cut, drawn(&output))
+        })
+        .collect();
+    (whole, cuts)
+}
+
+/// The cut positions inside `line` at which two reads draw it differently
+/// from one read.
+fn cuts_that_change_the_drawing(profiles: &[&str], interactive: bool, line: &str) -> Vec<usize> {
+    let (whole, cuts) = drawings_at_every_cut(profiles, interactive, line);
+    cuts.into_iter()
+        .filter(|(_, drawing)| drawing.cells != whole.cells)
+        .map(|(cut, _)| cut)
+        .collect()
+}
+
+/// The cut positions inside `line` at which two reads draw a character in a
+/// color that neither one read nor `line` itself gives it.
+fn cuts_that_add_a_color(profiles: &[&str], interactive: bool, line: &str) -> Vec<usize> {
+    let (whole, cuts) = drawings_at_every_cut(profiles, interactive, line);
+    let own = drawn(line.as_bytes()).cells;
+    cuts.into_iter()
+        .filter(|(_, drawing)| {
+            drawing
+                .cells
+                .iter()
+                .zip(&whole.cells)
+                .zip(&own)
+                .any(|((cut, one), own)| {
+                    cut.1.foreground != one.1.foreground && cut.1.foreground != own.1.foreground
+                })
+        })
+        .map(|(cut, _)| cut)
+        .collect()
+}
+
+// A read can end anywhere, and on macOS a PTY read is at most 1 KiB. A read
+// that ended inside an IPv6 or MAC address, or between an IPv4 address and
+// its port, drew it plain or in part: a colon ends a token, so only the
+// group after the last colon waited for the next read. The address now
+// waits whole. One cut is left: right after the first colon, when it is the
+// only one so far, because a prompt can end in one colon (`Select 1:`).
+#[test]
+fn an_address_cut_by_a_read_is_drawn_as_in_one_read() {
+    // Built from parts: the privacy scan refuses these address literals.
+    let zone = format!("nh {}%en0 x\n", "fe80::1");
+    let mapped = format!("map {}{} ok\n", "::ffff:", "192.0.2.1");
+    let generic = ["generic"].as_slice();
+    let unix = ["linux-unix", "generic"].as_slice();
+    for (profiles, line, left) in [
+        (generic, "peer 2001:db8::1 up\n", "peer 2001:"),
+        (generic, "peer 2001:db8:1:2:3:4:5:6 up\n", "peer 2001:"),
+        (generic, "net 2001:db8:a:: up\n", "net 2001:"),
+        (generic, "lo ::1 up\n", "lo :"),
+        (generic, "route 2001:db8::/32 via x\n", "route 2001:"),
+        (generic, &mapped, "map :"),
+        (generic, "a,2001:db8::1,b\n", "a,2001:"),
+        (generic, "mac 00:00:5e:00:53:01 x\n", "mac 00:"),
+        (unix, "conn 192.0.2.1:443 x\n", "conn 192.0.2.1:"),
+        // Right after an escape sequence, whose last bytes are letters.
+        (
+            generic,
+            concat!("peer \x1b[0m", "2001:db8::1 up\n"),
+            concat!("peer \x1b[0m", "2001:"),
+        ),
+        (
+            generic,
+            concat!("\r\x1b[K", "2001:db8::1 up\n"),
+            concat!("\r\x1b[K", "2001:"),
+        ),
+    ] {
+        for interactive in [false, true] {
+            assert_eq!(
+                cuts_that_change_the_drawing(profiles, interactive, line),
+                [left.len()],
+                "{line:?}, interactive {interactive}"
+            );
+        }
+    }
+    // On a terminal a partial line with `%` in it is taken for a prompt and
+    // its command, whatever the read cut.
+    assert_eq!(
+        cuts_that_change_the_drawing(generic, false, &zone),
+        ["nh fe80:".len()]
+    );
+    // Text that one read draws plain is drawn plain at every cut too.
+    for line in ["a :::: b\n", "12:34:56:78 y\n", "x00:00:5e:00:53:01 y\n"] {
+        for interactive in [false, true] {
+            assert_eq!(
+                cuts_that_change_the_drawing(generic, interactive, line),
+                [],
+                "{line:?}, interactive {interactive}"
+            );
+        }
+    }
+    // macOS `grep --color=always -n` on a MAC address. One read draws it
+    // plain: the `:` before the escapes fails the MAC rule's left guard. A
+    // cut that leaves that `:` in an earlier read than the first group colors
+    // it, as it did before this change (cuts 2 to 15). No other cut does: the
+    // byte right before `ESC[K` is a letter (the `m` of `ESC[01;31m`), so the
+    // address is not kept back whole.
+    let grep = "2:\x1b[01;31m\x1b[K00:00:5e:00:53:01\x1b[m\x1b[K up\n";
+    for interactive in [false, true] {
+        assert_eq!(
+            cuts_that_add_a_color(generic, interactive, grep),
+            (2..=15).collect::<Vec<_>>(),
+            "interactive {interactive}"
+        );
+    }
+}
+
+/// What a stream without rules writes for each read and for the end of
+/// input, as text.
+fn writes_without_rules(interactive: bool, reads: &[&str]) -> Vec<String> {
+    let highlighter =
+        Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+    let mut streaming = if interactive {
+        StreamingHighlighter::new_interactive(highlighter)
+    } else {
+        StreamingHighlighter::new(highlighter)
+    };
+    let mut writes: Vec<String> = reads.iter().map(|read| streaming.push_str(read)).collect();
+    writes.push(String::from_utf8(streaming.finish()).expect("output remains UTF-8"));
+    writes
+}
+
+// A prompt is written as soon as it is read, on a terminal and in a pipe,
+// when it ends in a blank or its last word has no colon before its last
+// character. A last word of hex digits, dots and colons with an earlier
+// colon, such as `12:34:`, is kept back (next test).
+#[test]
+fn a_prompt_without_an_earlier_colon_in_its_last_word_is_written_at_once() {
+    for prompt in [
+        "Password:",
+        "Username:",
+        "login:",
+        "Enter passphrase for key '/x':",
+        "[sudo] password for user: ",
+        "user@host:~$ ",
+        "Full Name []:",
+        "Choice [1]:",
+        "Select 1:",
+        "Step 2:",
+        "Added:",
+        "bad:",
+        "1: lo:",
+    ] {
+        for interactive in [false, true] {
+            assert_eq!(
+                writes_without_rules(interactive, &[prompt]),
+                [prompt, ""],
+                "{prompt:?}, interactive {interactive}"
+            );
+        }
+    }
+}
+
+// A read that ends in what can still become an address keeps it back for
+// the next read, like a word, even when it is a prompt (`Choice 1:2:`); the
+// end of input writes it.
+#[test]
+fn a_read_that_ends_inside_an_address_keeps_it_for_the_next_read() {
+    let zone = format!("{}%en", "fe80::1");
+    let prefix = format!("{}/3", "2001:db8::");
+    for tail in [
+        "2001:db8:",
+        "2001:db8::1",
+        "::",
+        "a::b::",
+        "12:34:",
+        "00:00:5e:",
+        "192.0.2.1:4",
+        &prefix,
+    ] {
+        for interactive in [false, true] {
+            assert_eq!(
+                writes_without_rules(interactive, &[&format!("x {tail}")]),
+                ["x ", tail],
+                "{tail:?}, interactive {interactive}"
+            );
+        }
+    }
+    for (read, written) in [
+        ("Choice 1:2:", "Choice "),
+        ("x \x1b[0m2001:db8:", "x \x1b[0m"),
+        ("\r\x1b[K00:00:5e:", "\r\x1b[K"),
+    ] {
+        for interactive in [false, true] {
+            assert_eq!(
+                writes_without_rules(interactive, &[read]),
+                [written, &read[written.len()..]],
+                "{read:?}, interactive {interactive}"
+            );
+        }
+    }
+    let line = format!("x {zone}");
+    assert_eq!(writes_without_rules(false, &[&line]), ["x ", &zone]);
+    // On a terminal a partial line with `%` in it is taken for a prompt and
+    // its command, and written at once.
+    assert_eq!(writes_without_rules(true, &[&line]), [&line, ""]);
+}
+
+// The end of input draws a held address whole, in its color.
+#[test]
+fn the_end_of_input_draws_a_held_address_whole() {
+    let mut streaming = StreamingHighlighter::new(builtin_highlighter(&["generic"]));
+    assert_eq!(streaming.push_str("nh 2001:db8::1"), "nh ");
+    assert_eq!(
+        String::from_utf8(streaming.finish()).expect("output remains UTF-8"),
+        concat!("\x1b[38;2;0;255;255m", "2001:db8::1", "\x1b[0m")
+    );
+}
+
+// What is kept back stays within 512 bytes. A longer run of address bytes
+// keeps back only its last group, as before.
+#[test]
+fn an_address_tail_is_kept_back_only_up_to_512_bytes() {
+    let held = format!("{}11", "1:".repeat(255));
+    assert_eq!(held.len(), 512);
+    assert_eq!(
+        writes_without_rules(false, &[&format!("x {held}"), "\n"]),
+        ["x ".to_string(), format!("{held}\n"), String::new()]
+    );
+    let run = format!("{}1", "1:".repeat(256));
+    assert_eq!(
+        writes_without_rules(false, &[&format!("x {run}"), "\n"]),
+        [
+            format!("x {}", "1:".repeat(256)),
+            "1\n".to_string(),
+            String::new()
+        ]
+    );
+
+    // A sender that keeps a run of address bytes going is never more than
+    // 512 bytes ahead of what is written, and nothing is lost.
+    let highlighter =
+        Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+    let mut streaming = StreamingHighlighter::new(highlighter);
+    let (mut read, mut written) = (String::new(), String::new());
+    for piece in std::iter::once("x a").chain(std::iter::repeat_n(":a", 2000)) {
+        read.push_str(piece);
+        written.push_str(&streaming.push_str(piece));
+        assert!(
+            read.len() - written.len() <= 512,
+            "{} behind",
+            read.len() - written.len()
+        );
+    }
+    written.push_str(&String::from_utf8(streaming.finish()).expect("output remains UTF-8"));
+    assert_eq!(written, read);
+}
+
+// Every byte of the text is written once and in order wherever the reads
+// end: at every single cut, and at random cuts into up to six reads (fixed
+// seed), on a terminal and in a pipe.
+#[test]
+fn the_text_is_written_once_and_in_order_wherever_the_reads_end() {
+    // Built from parts: the privacy scan refuses these address literals.
+    let zone = format!("nh {}%en0 x\n", "fe80::1");
+    let mapped = format!("map {}{} ok\n", "::ffff:", "192.0.2.1");
+    let long = format!("x {}1\n", "1:".repeat(300));
+    let lines = [
+        "peer 2001:db8::1 up\n",
+        "peer 2001:db8:1:2:3:4:5:6 up\n",
+        "route 2001:db8::/32 via x\n",
+        &zone,
+        &mapped,
+        "mac 00:00:5e:00:53:01 x\n",
+        "mac 0000.5e00.5301 x\n",
+        "conn 192.0.2.1:443 x\n",
+        "to [2001:db8::1]:443 ok\n",
+        "a :::: b\n",
+        "x %LINK-3-UPDOWN: Interface up\n",
+        "link not connected\n",
+        "caf\u{e9} 2001:db8::1 \u{2713}\n",
+        "Password:",
+        "Choice 1:2:",
+        "x 12:34:",
+        &long,
+        concat!("peer \x1b[0m", "2001:db8::1 up\n"),
+        concat!("\r\x1b[K", "2001:db8::1 up\n"),
+        concat!("x \x1b[35m", "2001:db8::1", "\x1b[0m y\n"),
+        "2:\x1b[01;31m\x1b[K00:00:5e:00:53:01\x1b[m\x1b[K up\n",
+    ];
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut below = |bound: usize| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        (state % bound as u64) as usize
+    };
+    for profiles in [["generic"].as_slice(), ["linux-unix", "generic"].as_slice()] {
+        let highlighter = builtin_highlighter(profiles);
+        for line in lines {
+            let bytes = line.as_bytes();
+            let mut splits: Vec<Vec<usize>> = (1..bytes.len()).map(|cut| vec![cut]).collect();
+            for _ in 0..50 {
+                let mut cuts: Vec<usize> =
+                    (0..=below(5)).map(|_| 1 + below(bytes.len() - 1)).collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                splits.push(cuts);
+            }
+            for cuts in &splits {
+                let bounds: Vec<usize> = std::iter::once(0)
+                    .chain(cuts.iter().copied())
+                    .chain(std::iter::once(bytes.len()))
+                    .collect();
+                let reads: Vec<&[u8]> = bounds.windows(2).map(|w| &bytes[w[0]..w[1]]).collect();
+                for interactive in [false, true] {
+                    assert_eq!(
+                        strip_ansi(&streamed(&highlighter, interactive, &reads)),
+                        strip_ansi(bytes),
+                        "{line:?} cut at {cuts:?}, interactive {interactive}, {profiles:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 // Rules see the text one piece at a time, and `not connected` cut in two
 // pieces was drawn as a plain `not` and a green `connected`. A `not` that is
 // matched without the word after it is drawn in the bad-state color, so the

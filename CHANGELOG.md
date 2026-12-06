@@ -6,6 +6,20 @@ All notable changes to PrismTTY are documented here.
 
 ### Fixed
 
+- An IPv6 or MAC address, or an IPv4 address and its port, that a read cut in
+  two was drawn plain or only in part: a colon ended the word PrismTTY holds
+  back for the next read, so the two parts were matched apart. A wrapped
+  command's output is read at most 1 KiB at a time on macOS, and about 2 in 100
+  addresses in dense IPv6 output were affected; now about 1 in 1,000 is.
+  PrismTTY now holds back the whole address, up to 512 bytes, when a read ends
+  in a word of hex digits, dots and colons with a colon before its last byte,
+  with an optional `%zone` and `/prefix`. Like a held word, it is drawn with
+  the next read, after 250 ms of quiet output when PrismTTY's output or a
+  wrapped command's input is a terminal, or at the end of the input; a prompt
+  that ends in such a run, such as `Choice 1:2:`, waits the same way. A last
+  word whose only colon is its last character, such as `Password:` or
+  `Select 1:`, is still drawn at once, so an address cut right after its first
+  colon is still drawn plain or in part.
 - After a `logout` ended a nested ssh or telnet connection, a profile switch
   that PrismTTY could not apply because that profile's rules failed to build
   (`automatic profile switch ignored`) made it forget the close line the

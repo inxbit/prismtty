@@ -5871,6 +5871,10 @@ fn streaming_split_at(chunk: &AnsiChunk) -> usize {
         return utf8_start;
     }
 
+    if let Some(address_start) = address_tail_start(chunk) {
+        return address_start;
+    }
+
     if !is_token_continuation(*bytes.last().expect("checked non-empty")) {
         return bytes.len();
     }
@@ -5889,6 +5893,67 @@ fn streaming_split_at(chunk: &AnsiChunk) -> usize {
     } else {
         bytes.len()
     }
+}
+
+/// Where an address that the end of the chunk may have cut off starts: a run
+/// of hex digits, dots and colons with a colon before its last byte (an IPv6
+/// or MAC address, an IPv4 address and port), then an optional `%zone` and
+/// `/prefix`, at most 512 bytes in all. A colon is not a token byte, so the
+/// token alone would keep back only the group after the last colon and the
+/// two parts of the address would be matched apart. A colon only at the very
+/// end is not enough (`Password:`, `Select 1:`), so such a prompt is drawn at
+/// once; one with an earlier colon (`Choice 1:2:`) is kept back like a word.
+fn address_tail_start(chunk: &AnsiChunk) -> Option<usize> {
+    let bytes = chunk.bytes();
+    let member = |byte: u8| is_token_continuation(byte) || matches!(byte, b':' | b'%');
+    let run = bytes.iter().rev().take_while(|byte| member(**byte)).count();
+    let mut start = bytes.len() - run;
+    // The last bytes of an escape such as `ESC[0m` are letters or digits, so
+    // the run can begin inside one that ends right before the address. Start
+    // after it, unless a member byte comes right before it: one read sees that
+    // byte left of the address, the next read would not.
+    let mut offset = 0;
+    for token in &chunk.tokens {
+        let end = offset + token.as_bytes().len();
+        if end > start {
+            if offset < start && matches!(token, Token::Ansi(_)) {
+                if offset > 0 && member(bytes[offset - 1]) {
+                    return None;
+                }
+                start = end;
+            }
+            break;
+        }
+        offset = end;
+    }
+    let tail = &bytes[start..];
+    if tail.len() > 512 {
+        return None;
+    }
+    let (address, prefix) = tail.split_at(
+        tail.iter()
+            .position(|byte| *byte == b'/')
+            .unwrap_or(tail.len()),
+    );
+    let (head, zone) = address.split_at(
+        address
+            .iter()
+            .position(|byte| *byte == b'%')
+            .unwrap_or(address.len()),
+    );
+    let colon_before_last = head
+        .split_last()
+        .is_some_and(|(_, before_last)| before_last.contains(&b':'));
+    (colon_before_last
+        && head
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
+        && zone
+            .iter()
+            .skip(1)
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        && prefix.iter().skip(1).all(u8::is_ascii_digit))
+    .then_some(start)
 }
 
 #[cfg(test)]
@@ -10844,6 +10909,23 @@ rules:
         );
 
         // Nothing remains buffered.
+        assert!(streaming.finish().is_empty());
+    }
+
+    #[test]
+    fn interactive_buffered_echo_holds_a_pasted_address_whole() {
+        // A pasted address echoes back in one read. It is kept back whole, so
+        // the echo match against the pasted bytes surfaces all of it at once.
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut streaming = StreamingHighlighter::new_interactive(highlighter);
+
+        assert_eq!(streaming.push_str("ping 2001:db8::1"), "ping ");
+        assert_eq!(streaming.buffered_echo(), b"2001:db8::1");
+        assert_eq!(
+            String::from_utf8(streaming.flush_buffered_echo()).expect("echo is UTF-8"),
+            "2001:db8::1"
+        );
         assert!(streaming.finish().is_empty());
     }
 
