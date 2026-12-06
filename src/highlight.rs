@@ -1413,7 +1413,8 @@ impl StreamingHighlighter {
         // only meaningful alongside the `pending` this call produces. Each split
         // site below re-asserts it; resetting here keeps a stale `true` from an
         // earlier chunk (e.g. after a partial `flush_buffered_echo` drain or an
-        // emit-all passthrough that leaves `pending` untouched) from surviving.
+        // emit-all passthrough, which holds back at most a cut-off control or
+        // character) from surviving.
         self.pending_from_prompt_echo_remainder = false;
         self.pending_from_interactive_split = false;
         combined.neutralize_oversized_incomplete_escape();
@@ -1469,7 +1470,12 @@ impl StreamingHighlighter {
             let Some(prefix_len) =
                 prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
             else {
-                let output = self.emit_prompt_echo_passthrough(combined.bytes());
+                // A control or character cut off at the end waits for its
+                // rest, as on every other path: written now, it would be cut
+                // again by whatever the next chunk puts before that rest.
+                let keep = flushable_pending_len(combined.bytes());
+                self.pending = combined.bytes[keep..].to_vec();
+                let output = self.emit_prompt_echo_passthrough(&combined.bytes[..keep]);
                 self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
                 self.prompt_echo_passthrough = true;
                 return output;
@@ -1495,7 +1501,9 @@ impl StreamingHighlighter {
             let Some(prefix_len) =
                 prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
             else {
-                let output = self.emit_prompt_echo_passthrough(combined.bytes());
+                let keep = flushable_pending_len(combined.bytes());
+                self.pending = combined.bytes[keep..].to_vec();
+                let output = self.emit_prompt_echo_passthrough(&combined.bytes[..keep]);
                 self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
                 return output;
             };
@@ -6081,7 +6089,7 @@ fn interactive_split_at_chunk(
         || contains_cursor_positioning_sequence_tokens(&chunk.tokens)
         || prompt_echo_passthrough
     {
-        incomplete_top_level_escape_start(chunk.bytes()).unwrap_or(chunk.bytes.len())
+        flushable_pending_len(chunk.bytes())
     } else {
         streaming_split_at(chunk)
     }
@@ -12880,5 +12888,407 @@ rules:
 
         assert!(!function_source.contains("contains_alternate_screen_enable(input)"));
         assert!(!function_source.contains("contains_cursor_positioning_sequence(input)"));
+    }
+
+    /// One unit of what a terminal reads, for the read-cut tests below.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum TerminalUnit {
+        /// A printable character, a C0 control or a byte that is neither.
+        Text,
+        /// A control sequence its terminator ends.
+        Control,
+        /// A control an ESC, CAN or SUB inside it, or the end, cuts off.
+        Abandoned,
+    }
+
+    /// What a terminal reads in `bytes`, unit by unit. A CSI ends at its final
+    /// byte, an OSC at BEL or ST, a DCS, SOS, PM or APC at ST, and any other
+    /// ESC sequence at the final byte after its intermediates. A UTF-8
+    /// character is one unit; a lead byte that its continuation bytes do not
+    /// follow at once is a unit of its own, so a byte put inside a character
+    /// shows.
+    fn terminal_units(bytes: &[u8]) -> Vec<(TerminalUnit, &[u8])> {
+        let mut units = Vec::new();
+        let mut index = 0;
+        while index < bytes.len() {
+            let start = index;
+            if bytes[index] != 0x1b {
+                let width = match bytes[index] {
+                    0xc2..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    0xf0..=0xf4 => 4,
+                    _ => 1,
+                };
+                let whole = bytes.len() >= index + width
+                    && bytes[index + 1..index + width]
+                        .iter()
+                        .all(|byte| (0x80..=0xbf).contains(byte));
+                index += if whole { width } else { 1 };
+                units.push((TerminalUnit::Text, &bytes[start..index]));
+                continue;
+            }
+            let (end, complete) = match bytes.get(index + 1) {
+                None => (bytes.len(), false),
+                Some(b'[') => {
+                    let body = index + 2;
+                    match bytes[body..].iter().position(|byte| {
+                        (0x40..=0x7e).contains(byte) || matches!(byte, 0x18 | 0x1a | 0x1b)
+                    }) {
+                        Some(at) if (0x40..=0x7e).contains(&bytes[body + at]) => {
+                            (body + at + 1, true)
+                        }
+                        Some(at) => (body + at, false),
+                        None => (bytes.len(), false),
+                    }
+                }
+                Some(b']' | b'P' | b'X' | b'^' | b'_') => {
+                    let osc = bytes[index + 1] == b']';
+                    let body = index + 2;
+                    match bytes[body..]
+                        .iter()
+                        .position(|byte| *byte == 0x1b || (osc && *byte == 0x07))
+                    {
+                        Some(at) if bytes[body + at] == 0x07 => (body + at + 1, true),
+                        Some(at) if bytes.get(body + at + 1) == Some(&b'\\') => {
+                            (body + at + 2, true)
+                        }
+                        Some(at) => (body + at, false),
+                        None => (bytes.len(), false),
+                    }
+                }
+                Some(_) => {
+                    let body = index + 1;
+                    match bytes[body..]
+                        .iter()
+                        .position(|byte| !(0x20..=0x2f).contains(byte))
+                    {
+                        Some(at) if (0x30..=0x7e).contains(&bytes[body + at]) => {
+                            (body + at + 1, true)
+                        }
+                        Some(at) => (body + at, false),
+                        None => (bytes.len(), false),
+                    }
+                }
+            };
+            let kind = if complete {
+                TerminalUnit::Control
+            } else {
+                TerminalUnit::Abandoned
+            };
+            units.push((kind, &bytes[start..end]));
+            index = end;
+        }
+        units
+    }
+
+    /// The units of `bytes` without its complete SGR sequences (`ESC [`,
+    /// digits, `;` or `:`, `m`). PrismTTY writes SGRs and, on a prompt-echo
+    /// line, takes the program's out; it adds and removes nothing else. So
+    /// what is left must be the program's units, whole and in order: a cut
+    /// control, a stray parameter byte or a split character shows here.
+    fn terminal_units_without_sgr(bytes: &[u8]) -> Vec<(TerminalUnit, Vec<u8>)> {
+        terminal_units(bytes)
+            .into_iter()
+            .filter(|(kind, unit)| {
+                !(*kind == TerminalUnit::Control
+                    && unit.starts_with(b"\x1b[")
+                    && unit.ends_with(b"m")
+                    && unit[2..unit.len() - 1]
+                        .iter()
+                        .all(|byte| byte.is_ascii_digit() || matches!(byte, b';' | b':')))
+            })
+            .map(|(kind, unit)| (kind, unit.to_vec()))
+            .collect()
+    }
+
+    fn empty_and_generic_highlighters() -> [(&'static str, Highlighter); 2] {
+        let store = crate::ProfileStore::builtin();
+        [
+            (
+                "empty",
+                Highlighter::from_config(PrismConfig::default()).expect("empty config"),
+            ),
+            (
+                "generic",
+                Highlighter::from_config(
+                    PrismConfig::from_profiles(&store, &["generic"]).expect("generic profile"),
+                )
+                .expect("generic rules compile"),
+            ),
+        ]
+    }
+
+    /// True when `line` holds a byte or character that can end a prompt. Only
+    /// on such a line does PrismTTY take program colors out of a typed command.
+    fn has_prompt_marker(line: &[u8]) -> bool {
+        line.iter().any(|byte| b">#$%".contains(byte))
+            || super::UNICODE_PROMPT_MARKERS.iter().any(|marker| {
+                line.windows(marker.len())
+                    .any(|window| window == marker.as_bytes())
+            })
+    }
+
+    /// Pushes each read, then finishes; `flush_after` lists the reads after
+    /// which the read loop's idle flush runs.
+    fn interactive_output(
+        highlighter: &Highlighter,
+        reads: &[&[u8]],
+        flush_after: &[usize],
+    ) -> Vec<u8> {
+        let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+        let mut output = Vec::new();
+        for (index, read) in reads.iter().enumerate() {
+            output.extend(stream.push(read));
+            if flush_after.contains(&index) {
+                output.extend(stream.flush_buffered_echo());
+            }
+        }
+        output.extend(stream.finish());
+        output
+    }
+
+    // A read that ends inside a control or a UTF-8 character on a line with
+    // prompt-like text. The bytes are the program's text and non-SGR controls,
+    // whole and in order, with the program's colors on the echo replaced by
+    // one reset, as when such a line arrives in one read. 1.6.9 put the reset
+    // inside the cut control or character there, so the terminal cut it off
+    // and showed the rest as text. Output that ends inside a control is made
+    // inert at the end, as on a line without prompt-like text. The same holds
+    // once a line is passed through, and on the alternate screen, where 1.6.9
+    // wrote the first byte of a cut character and, in the 8-bit model pinned
+    // here, read a 9D in its rest as an unfinished OSC. The row after a cursor
+    // move guards that path: 1.6.9 passes it.
+    #[test]
+    fn interactive_read_cut_inside_a_control_after_prompt_text_loses_no_byte() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        let highlighter = Highlighter::from_config(PrismConfig::default()).expect("empty config");
+        let cases: [(&[&[u8]], &[u8]); 19] = [
+            (&[b"a>b\x1b[0m\x1b[35mx\n"], b"a>\x1b[39mbx\n"),
+            (&[b"a>b\x1b[", b"0m\x1b[35mx\n"], b"a>b\x1b[39mx\n"),
+            (&[b"a>b\x1b[0", b"m\x1b[35mx\n"], b"a>b\x1b[39mx\n"),
+            (
+                &[b"user@host:~$ ls\x1b[", b"0m\x1b[35mx\n"],
+                b"user@host:~$ ls\x1b[39mx\n",
+            ),
+            (&[b"a>b\x1b[2", b"J\x1b[35mx\n"], b"a>b\x1b[2J\x1b[39mx\n"),
+            (
+                &[b"a>b\x1b[?10", b"49h\x1b[35mx\n"],
+                b"a>b\x1b[?1049h\x1b[35mx\n",
+            ),
+            (
+                &[b"a>b\x1b]0;ti", b"tle\x07\x1b[35mx\n"],
+                b"a>b\x1b]0;title\x07\x1b[39mx\n",
+            ),
+            (
+                &[b"a>b\x1bP", b"q#0\x1b\\\x1b[35mx\n"],
+                b"a>b\x1bPq#0\x1b\\\x1b[39mx\n",
+            ),
+            (&[b"a>b\x1b", b"7\x1b[35mx\n"], b"a>b\x1b7\x1b[39mx\n"),
+            (
+                &[b"a>b\xe2\x9d", b"\xaf\x1b[35mx\n"],
+                b"a>b\x1b[39m\xe2\x9d\xafx\n",
+            ),
+            (&[b"a>b\x1b[", b"0mx\n"], b"a>b\x1b[0mx\n"),
+            (&[b"a>b\x1b]0;t"], b"a>b"),
+            (&[b"a>b\x1b[3"], b"a>b^[3"),
+            (&[b"plain \x1b]0;t"], b"plain "),
+            (&[b"plain \x1b[3"], b"plain ^[3"),
+            (&[b"a>b", b"c\x1b[", b"0m\x1b[35mx\n"], b"a>bc\x1b[39mx\n"),
+            (&[b"a>b ", b"\x1b]0;t"], b"a>b "),
+            (
+                &[b"\x1b[?1049h\xe2", b"\x9d\xafx\n"],
+                b"\x1b[?1049h\xe2\x9d\xafx\n",
+            ),
+            (
+                &[b"a\x1b[10;5H\xe2", b"\x9d\xafx\n"],
+                b"a\x1b[10;5H\xe2\x9d\xafx\n",
+            ),
+        ];
+        for (reads, expected) in cases {
+            let output = interactive_output(&highlighter, reads, &[]);
+            assert_eq!(
+                output.escape_ascii().to_string(),
+                expected.escape_ascii().to_string(),
+                "reads {:?}",
+                reads
+                    .iter()
+                    .map(|read| read.escape_ascii().to_string())
+                    .collect::<Vec<_>>()
+            );
+        }
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    /// Prompt-like and plain lines, each with one control of every kind or a
+    /// UTF-8 character in the middle, then text with or without a program
+    /// color that the prompt-echo path takes out.
+    fn read_cut_lines() -> Vec<Vec<u8>> {
+        let starts: [&[u8]; 6] = [
+            b"a>b",
+            b"R1#show run",
+            b"user@host:~$ ls",
+            b"x 50% done",
+            b"user@host> ",
+            b"plain text",
+        ];
+        let middles: [&[u8]; 14] = [
+            b"\x1b[0m",
+            b"\x1b[38;2;1;2;3m",
+            b"\x1b[2J",
+            b"\x1b[10;5H",
+            b"\x1b[K",
+            b"\x1b[?1049h",
+            b"\x1b[?2004l",
+            b"\x1b]0;title\x07",
+            b"\x1b]8;;id\x1b\\",
+            b"\x1bPq#0\x1b\\",
+            b"\x1b7",
+            b"\x1b(B",
+            "\u{e9}".as_bytes(),
+            "\u{276f}".as_bytes(),
+        ];
+        let ends: [&[u8]; 2] = [b"x\n", b"\x1b[35mx\n"];
+        let mut lines = Vec::new();
+        for start in starts {
+            for middle in middles {
+                for end in ends {
+                    lines.push([start, middle, end].concat());
+                }
+            }
+        }
+        lines
+    }
+
+    // Every place two reads can split each line. Without SGRs, what reaches
+    // the terminal must be the line's units, whole and in order, with an
+    // empty configuration and with the generic profile. With an empty
+    // configuration, which writes no color of its own, a line that holds no
+    // SGR or no prompt marker must come out byte for byte.
+    #[test]
+    fn interactive_output_keeps_the_program_bytes_at_every_two_read_split() {
+        let mut failures = Vec::new();
+        for (name, highlighter) in empty_and_generic_highlighters() {
+            for line in read_cut_lines() {
+                let expected = terminal_units_without_sgr(&line);
+                let no_sgr = terminal_units(&line).len() == expected.len();
+                for cut in 1..line.len() {
+                    let output =
+                        interactive_output(&highlighter, &[&line[..cut], &line[cut..]], &[]);
+                    if terminal_units_without_sgr(&output) != expected
+                        || (name == "empty"
+                            && (no_sgr || !has_prompt_marker(&line))
+                            && output != line)
+                    {
+                        failures.push(format!(
+                            "{name}: {} | {} -> {}",
+                            line[..cut].escape_ascii(),
+                            line[cut..].escape_ascii(),
+                            output.escape_ascii()
+                        ));
+                    }
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} splits lose or reorder bytes, first: {:#?}",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
+    }
+
+    // Many reads of 1 to 10 bytes over random lines, with the read loop's
+    // idle flush after about a third of them, checked as at every two-read
+    // split. The seed is fixed, so a failure names a case that replays.
+    #[test]
+    fn interactive_output_keeps_the_program_bytes_at_random_reads_and_flushes() {
+        let pieces: [&[u8]; 44] = [
+            b"a",
+            b"x",
+            b" ",
+            b"router",
+            b"user@host",
+            b"show run",
+            b"%LINK-3-UPDOWN",
+            b"Password:",
+            b">",
+            b"#",
+            b"$",
+            b"%",
+            b":",
+            b"> ",
+            b"# ",
+            b"$ ",
+            b"\n",
+            b"\r\n",
+            b"\r",
+            b"\t",
+            b"\x08",
+            "\u{e9}".as_bytes(),
+            "\u{276f}".as_bytes(),
+            b"\x1b[0m",
+            b"\x1b[35m",
+            b"\x1b[1;31m",
+            b"\x1b[38;2;1;2;3m",
+            b"\x1b[m",
+            b"\x1b[K",
+            b"\x1b[2J",
+            b"\x1b[H",
+            b"\x1b[10;5H",
+            b"\x1b[3D",
+            b"\x1b[P",
+            b"\x1b[?1049h",
+            b"\x1b[?1049l",
+            b"\x1b[?2004h",
+            b"\x1b[?2004l",
+            b"\x1b]0;title\x07",
+            b"\x1b]8;;id\x1b\\",
+            b"\x1bPq#0\x1b\\",
+            b"\x1b7",
+            b"\x1b8",
+            b"\x1b(B",
+        ];
+        let mut state: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut below = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let highlighters = empty_and_generic_highlighters();
+        let mut failures = Vec::new();
+        for case in 0..2000 {
+            let mut line = Vec::new();
+            for _ in 0..1 + below(25) {
+                line.extend_from_slice(pieces[below(pieces.len())]);
+            }
+            let mut reads = Vec::new();
+            let mut flush_after = Vec::new();
+            let mut start = 0;
+            while start < line.len() {
+                let end = start + 1 + below(10.min(line.len() - start));
+                if below(3) == 0 {
+                    flush_after.push(reads.len());
+                }
+                reads.push(&line[start..end]);
+                start = end;
+            }
+            let expected = terminal_units_without_sgr(&line);
+            let no_sgr = terminal_units(&line).len() == expected.len();
+            for (name, highlighter) in &highlighters {
+                let output = interactive_output(highlighter, &reads, &flush_after);
+                if terminal_units_without_sgr(&output) != expected
+                    || (*name == "empty" && (no_sgr || !has_prompt_marker(&line)) && output != line)
+                {
+                    failures.push(format!("case {case} {name}: {}", output.escape_ascii()));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty(),
+            "{} cases lose or reorder bytes, first: {:#?}",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
     }
 }

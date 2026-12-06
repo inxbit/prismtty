@@ -1808,19 +1808,19 @@ fn a_prompt_holding_a_raw_c1_byte_is_read_as_the_terminal_shows_it() {
     }
 }
 
-/// Known limit, stated in SECURITY.md and both READMEs: on a terminal
-/// `--sanitize` does not end every unfinished control at the end of input.
-/// In a UTF-8 locale `9D X` is text, and the ESC after it reaches the
-/// terminal as it came, still open for whatever writes to the terminal next.
-/// In an 8-bit locale the raw OSC is dropped and nothing is left open.
+/// On a terminal `--sanitize` ends an unfinished control at the end of input
+/// also after prompt-like text, where 1.6.9 wrote it as it came, still open
+/// for whatever writes to the terminal next. In a UTF-8 locale `9D X` is
+/// text, and the ESC after it is written as `^`, as at the end of any other
+/// output. In an 8-bit locale the raw OSC is dropped and nothing is left open.
 #[test]
-fn known_limit_sanitize_on_a_terminal_can_end_with_an_unfinished_escape() {
+fn sanitize_on_a_terminal_ends_an_unfinished_escape_after_prompt_text() {
     let tail = "user@host $ \\235X\\033";
     for how in [OnPty::Stdout, OnPty::Wrapped] {
         for locale in UTF8_LOCALES_ON_A_PTY {
             let out = printf_on_a_pty(how, locale, &["--sanitize"], tail);
             assert!(
-                out.ends_with(b"user@host $ \x9dX\x1b"),
+                out.ends_with(b"user@host $ \x9dX^"),
                 "{how:?} {locale:?}: {:?}",
                 String::from_utf8_lossy(&out)
             );
@@ -1830,6 +1830,30 @@ fn known_limit_sanitize_on_a_terminal_can_end_with_an_unfinished_escape() {
             assert!(
                 out.ends_with(b"user@host $ ") && !contains_bytes(&out, b"X"),
                 "{how:?} {locale:?}: {:?}",
+                String::from_utf8_lossy(&out)
+            );
+        }
+    }
+}
+
+/// Output that ends inside a control after prompt-like text ends as output
+/// without such text does: an unfinished string is dropped, and any other
+/// unfinished control is written with `^` for its ESC. 1.6.9 wrote both as
+/// they came, so the terminal took the next program's first bytes, such as
+/// the shell's prompt, as the rest of the control.
+#[test]
+fn an_unfinished_control_after_prompt_text_at_the_end_of_output_is_made_inert() {
+    for how in [OnPty::Stdout, OnPty::Wrapped] {
+        for (format, expected) in [
+            ("plain \\033]0;t", &b"plain "[..]),
+            ("a>b \\033]0;t", b"a>b "),
+            ("plain \\033[3", b"plain ^[3"),
+            ("a>b \\033[3", b"a>b ^[3"),
+        ] {
+            let out = printf_on_a_pty(how, UTF8_LOCALES_ON_A_PTY[0], &[], format);
+            assert!(
+                out.ends_with(expected) && !contains_bytes(&out, b"\x1b]0;t"),
+                "{how:?} {format:?}: {:?}",
                 String::from_utf8_lossy(&out)
             );
         }
