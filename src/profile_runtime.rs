@@ -4651,6 +4651,71 @@ mod tests {
         assert_eq!(runtime.stack_len(), 1);
     }
 
+    // A banner in the read of a `logout` is not used; in a later read it is.
+    #[test]
+    fn a_banner_in_the_read_of_a_logout_counts_only_when_it_arrives_again() {
+        let store = ProfileStore::builtin();
+        let initial = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        let bytes = b"logout\r\nCisco IOS Software\r\ncab@sw1> ";
+        let run = |reads: &[&[u8]]| later_read_states(&mut initial.clone(), &store, reads);
+
+        assert_eq!(run(&[bytes]), ["1:juniper"]);
+        for cut in 0..=bytes.len() {
+            // Only a cut at the end of the `logout` line puts the whole
+            // banner in a later read.
+            let expected = if cut == 7 || cut == 8 {
+                "1:cisco"
+            } else {
+                "1:juniper"
+            };
+            let states = run(&[&bytes[..cut], &bytes[cut..]]);
+            assert_eq!(states[1], expected, "cut at byte {cut}");
+        }
+        assert_eq!(
+            run(&[bytes, b"\r\nCisco IOS Software\r\n"]),
+            ["1:juniper", "1:cisco"]
+        );
+    }
+
+    // A banner in the read of a close line is not used; in a later read it is.
+    #[test]
+    fn a_banner_in_the_read_of_a_close_line_counts_only_when_it_arrives_again() {
+        let store = ProfileStore::builtin();
+        let initial = juniper_in_juniper(&store, "ssh sw1", "ssh sw2");
+        let bytes = b"Connection to sw2 closed.\r\nCisco IOS Software\r\ncab@sw1> ";
+        let run = |reads: &[&[u8]]| later_read_states(&mut initial.clone(), &store, reads);
+
+        assert_eq!(run(&[bytes]), ["1:juniper"]);
+        for cut in 0..=bytes.len() {
+            let expected = if cut == 26 || cut == 27 {
+                "1:cisco"
+            } else {
+                "1:juniper"
+            };
+            let states = run(&[&bytes[..cut], &bytes[cut..]]);
+            assert_eq!(states[1], expected, "cut at byte {cut}");
+        }
+    }
+
+    // A close line a read after its `logout` ends nothing; output after counts.
+    #[test]
+    fn a_banner_after_the_close_line_of_an_earlier_logout_counts_however_it_is_cut() {
+        let store = ProfileStore::builtin();
+        let mut initial = juniper_in_juniper(&store, "ssh sw1", "ssh sw1");
+        assert_eq!(
+            later_read_states(&mut initial, &store, &[b"logout\r\n"]),
+            ["1:juniper"]
+        );
+        let bytes = b"Connection to sw1 closed.\r\nCisco IOS Software\r\ncab@sw1> ";
+        let run = |reads: &[&[u8]]| later_read_states(&mut initial.clone(), &store, reads);
+
+        assert_eq!(run(&[bytes]), ["1:cisco"]);
+        for cut in 0..=bytes.len() {
+            let states = run(&[&bytes[..cut], &bytes[cut..]]);
+            assert_eq!(states[1], "1:cisco", "cut at byte {cut}");
+        }
+    }
+
     /// `outer` typed at the local shell and `inner` typed on the device it
     /// opened, each answered by a Junos banner: two nested connections.
     fn juniper_in_juniper(store: &ProfileStore, outer: &str, inner: &str) -> ProfileRuntime {

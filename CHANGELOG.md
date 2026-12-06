@@ -2,6 +2,20 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Documentation
+
+- README: when a `logout` line or a close line ends a connection, the rest of
+  the output in the same read, including the start of a line that ends in a
+  later read, is not used to recognize a device, as the README already says for
+  the read that brings the parent's prompt after a typed exit. A banner there
+  keeps the colors you returned to; the same banner in a later read switches
+  them. The close line that follows a `logout` in a later read, with no key
+  typed in between, ends nothing more, and output after it is used. PrismTTY has
+  done this for lines that arrive whole in that read since dynamic profiles
+  began (read from the code of 0.2.1). No product behavior changed.
+
 ## 1.6.9 - 2026-12-04
 
 ### Fixed

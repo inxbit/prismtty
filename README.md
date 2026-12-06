@@ -206,7 +206,13 @@ other output and that start arrive together and the rest of the line follows
 later: a line of text and `Connection to junos-sw1` in one read, then
 ` closed.`. The same happens when you type a key between the `logout` and the
 start of the close line. The colors stay until other device output or the end
-of another connection replaces them.
+of another connection replaces them. When a `logout` line or a close line ends
+the connection you were on, the rest of the output that arrives in the same
+read, including the start of a line that ends in a later read, is not used to
+recognize a device: a banner there keeps the colors you returned to, while the
+same banner in a later read switches them. A close line that arrives in a later
+read than its `logout`, with no key typed in between, ends nothing more, and the
+output after it is used.
 
 Leaving a device that you reached from another device returns to the first
 device's colors when the output shows the end of that connection. After you type
