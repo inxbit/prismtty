@@ -1334,6 +1334,31 @@ fn quiet_piped_output_tail_is_visible_after_holdback() {
     );
 }
 
+/// A read that ends inside an address keeps the whole address back, colons
+/// and all, for the read that may complete it. The same hold ends when the
+/// program goes quiet there.
+#[test]
+fn quiet_program_output_address_tail_is_visible_after_holdback() {
+    let visible = shown_while_program_output_is_quiet(
+        env!("CARGO_BIN_EXE_ptty"),
+        &[
+            "-p",
+            "generic",
+            "sh",
+            "-c",
+            "printf 'neighbor 2001:db8:'; \
+             while [ ! -f \"$PRISMTTY_TEST_CONTINUE\" ]; do sleep 0.05; done; \
+             printf ':1 up\\r\\n'",
+        ],
+        |screen| ends_with_visible(screen, "2001:db8:"),
+    );
+
+    assert!(
+        ends_with_visible(&visible, "neighbor 2001:db8:"),
+        "quiet address tail stayed hidden; saw: {visible:?}"
+    );
+}
+
 /// Whether the terminal reads UTF-8 decides what a raw `9B` is: in a UTF-8
 /// locale an isolated invalid byte in ordinary text, in an 8-bit one a CSI.
 /// In UTF-8 the bytes after it are text like any other, so the highlight

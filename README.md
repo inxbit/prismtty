@@ -295,6 +295,20 @@ echo, including zsh prompts that use decorative Unicode prompt markers such as
 character, such as a Latin-1 `é` (byte `E9`), is held: the byte is shown when
 more output arrives or the output ends.
 
+A read can end in the middle of a word or an address. PrismTTY holds back
+such a tail, at most 512 bytes, so that it is colored as one with the read
+that completes it. When PrismTTY's output is a terminal, or it wraps a
+command and its input is a terminal, a held tail is drawn after 250 ms of
+quiet output; otherwise it waits for more output or the end of the output.
+Output whose last word is hex digits, dots and colons with a colon before
+the last character, such as `2001:db8:` or `12:34:`, is held like a word,
+even when it is a prompt such as `Choice 1:2:`. A last word whose only colon
+is its last character, such as `Password:` or `Select 1:`, is not held, so
+such prompts appear at once, and an address cut right after its first colon
+is drawn plain or in part. Matches with other punctuation (a bracketed address
+and port, a syslog tag, a prompt) or that span blanks can still lose their
+color where a read ends.
+
 Use stdin mode for noninteractive output from files or pipes:
 
 ```sh

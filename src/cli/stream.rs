@@ -1606,10 +1606,10 @@ fn should_flush_input_echo(
 
 /// Bytes a device consumes from the command line as a completion/help trigger
 /// without echoing them back (Tab) or without re-emitting them in the redraw
-/// (`?`). A buffered echo token is built only from token-continuation bytes
-/// (see `is_token_continuation` in `highlight.rs`), so it never ends in one of
-/// these; ignoring a trailing run of them on `recent_input` therefore cannot
-/// drop a byte a genuine echo match needs.
+/// (`?`). A buffered echo token is built only from token-continuation bytes,
+/// colons and `%` (see `streaming_split_at` in `highlight.rs`), so it never
+/// ends in one of these; ignoring a trailing run of them on `recent_input`
+/// therefore cannot drop a byte a genuine echo match needs.
 fn is_completion_trigger_byte(byte: u8) -> bool {
     matches!(byte, b'\t' | b'?')
 }
@@ -2084,6 +2084,102 @@ mod tests {
                 "bracket {bracket}"
             );
         }
+    }
+
+    /// Options that read `config` as the overlay and draw in 24-bit color.
+    fn address_options(config: &tempfile::NamedTempFile) -> crate::cli::args::Options {
+        crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            force_rgb: true,
+            ..crate::cli::args::Options::default()
+        }
+    }
+
+    // A profile switch keeps an address held back at the end of a read: the
+    // next read matches it with the new profile's rules, and no byte is lost.
+    // The first profile has no rules, so only the switch colors the address.
+    #[test]
+    fn a_profile_switch_draws_a_held_address_with_the_new_rules() {
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("config writes");
+        let options = address_options(&config);
+        let mut store = crate::profiles::ProfileStore::builtin();
+        store.insert_profile("bare".to_string(), Vec::new(), Vec::new(), Vec::new());
+        let mut session =
+            super::HighlightSession::new(&options, store, false, vec!["bare".to_string()])
+                .expect("session builds");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut rendered = Vec::new();
+        let read = |bytes: &[u8]| crate::highlight::AnsiChunk::from_slice(bytes);
+
+        session
+            .push(&mut rendered, &trace, &read(b"nh 2001:db8:"))
+            .expect("first read renders");
+        assert_eq!(rendered, b"nh ");
+        assert_eq!(
+            session
+                .switch_profiles(&mut rendered, &trace, vec!["generic".to_string()])
+                .expect("switch succeeds"),
+            super::ProfileSwitchOutcome::Switched
+        );
+        session
+            .push(&mut rendered, &trace, &read(b":1 x\n"))
+            .expect("second read renders");
+        session.finish(&mut rendered, &trace).expect("end renders");
+        assert_eq!(
+            String::from_utf8(rendered).expect("output is UTF-8"),
+            concat!("nh \x1b[38;2;0;255;255m", "2001:db8::1", "\x1b[0m x\n")
+        );
+    }
+
+    // A reload keeps an address held back at the end of a read: the next read
+    // matches it with the reloaded rules, and no byte is lost.
+    #[test]
+    fn a_reload_draws_a_held_address_with_the_reloaded_rules() {
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        let write_config = |color: &str| {
+            std::fs::write(
+                config.path(),
+                format!(
+                    "rules:\n  - description: address\n    regex: '2001:db8::1'\n    color: {color}\n"
+                ),
+            )
+            .expect("config writes");
+        };
+        write_config("f#ff0000");
+        let options = address_options(&config);
+        let mut session = super::HighlightSession::new(
+            &options,
+            crate::profiles::ProfileStore::builtin(),
+            false,
+            vec!["cisco".to_string()],
+        )
+        .expect("session builds");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut rendered = Vec::new();
+        let read = |bytes: &[u8]| crate::highlight::AnsiChunk::from_slice(bytes);
+
+        session
+            .push(&mut rendered, &trace, &read(b"nh 2001:db8:"))
+            .expect("first read renders");
+        assert_eq!(rendered, b"nh ");
+        write_config("f#00ff00");
+        session
+            .reload_with_store(
+                &mut rendered,
+                &trace,
+                crate::profiles::ProfileStore::builtin(),
+                &[],
+            )
+            .expect("reload succeeds");
+        session
+            .push(&mut rendered, &trace, &read(b":1 x\n"))
+            .expect("second read renders");
+        session.finish(&mut rendered, &trace).expect("end renders");
+        assert_eq!(
+            String::from_utf8(rendered).expect("output is UTF-8"),
+            concat!("nh \x1b[38;2;0;255;0m", "2001:db8::1", "\x1b[0m x\n")
+        );
     }
 
     #[test]
