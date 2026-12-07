@@ -29,7 +29,7 @@ use crate::highlight::{
     Highlighter, StreamingHighlighter, read_screen_titles_as_apc, set_terminal_reads_utf8,
     strip_ansi, strip_string_escapes,
 };
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{cut_untrusted, escape_untrusted};
 
 use args::{Action, Options, parse_args, print_help};
 use profile_selection::profile_store;
@@ -304,7 +304,7 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
                 .rule_errors()
                 .map(|(_index, rule)| {
                     debug_assert!(rule.count > 0);
-                    let description = escape_untrusted(rule.description);
+                    let description = escape_untrusted(&cut_untrusted(rule.description));
                     let error = escape_untrusted(rule.last.unwrap_or("PCRE2 match error"));
                     format!(
                         "rule '{description}' stopped after a bounded regex match error: {error} (inspect with --benchmark)"

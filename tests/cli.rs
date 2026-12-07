@@ -4208,3 +4208,382 @@ fn unfinished_last_line_reaches_the_output_before_its_rule_message() {
         String::from_utf8_lossy(&combined)
     );
 }
+
+/// What one error case gave: whether stderr is under 1,000 bytes and names
+/// every place, or why not.
+fn cut_value_failure(name: &str, stderr: &[u8], places: &[String]) -> Option<String> {
+    let text = String::from_utf8_lossy(stderr);
+    let missing: Vec<&String> = places
+        .iter()
+        .filter(|place| !text.contains(place.as_str()))
+        .collect();
+    if stderr.len() < 1000 && missing.is_empty() {
+        return None;
+    }
+    let shown: String = text.chars().take(300).collect();
+    Some(format!(
+        "{name}: {} bytes, missing {missing:?}: {shown}",
+        stderr.len()
+    ))
+}
+
+// An error that repeats a value from a configuration or profile file, a
+// rule description included, cut a 100,000 byte value to its first and last
+// 100 characters with `...` between, and a YAML parser message, which holds
+// the value, to 300 of each end: before, the error repeated all of it. The
+// message still names the place: the file, the rule, the line and the
+// column.
+#[test]
+fn errors_cut_a_long_value_from_a_file_and_still_name_its_place() {
+    let long = |letter: &str| letter.repeat(100_000);
+    let cut = |letter: &str| format!("{}...{}", letter.repeat(100), letter.repeat(100));
+    let rule =
+        |color: &str| format!("rules:\n  - description: d\n    regex: x\n    color: {color}\n");
+    let described = |color: &str| {
+        format!(
+            "rules:\n  - description: {}\n    regex: x\n    color:{color}\n",
+            long("D")
+        )
+    };
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = temp.path().join("rules.yml");
+    let path = config.display().to_string();
+    // The parser's own message holds the value, so the cut keeps the ends
+    // of that message, 300 characters of each: what it says before the
+    // value, and after it the fields or variants it expects, the line and
+    // the column. A message about a value of an ordinary length is whole.
+    let prompts = "expected one of `none`, `junos_user_at_host`, `cisco_host_marker`, \
+                   `arista_host_marker`, `fortinet_host_hash`, `unix_user_at_host_path`, \
+                   `palo_alto_user_at_host`, `versa_user_at_host` at line 4 column 21";
+    let runtime_prompt = |value: &str| {
+        format!("profile:\n  name: p\n  runtime:\n    runtime_prompt: {value}\nrules: []\n")
+    };
+    let cases: Vec<(&str, String, Vec<String>)> = vec![
+        (
+            "a YAML type error",
+            format!("rules: {}\n", long("A")),
+            vec![
+                format!("failed to parse YAML in {path}: rules: invalid type: string \"AAAA"),
+                "AAAA...AAAA".to_string(),
+                "AAAA\", expected a sequence at line 1 column 8".to_string(),
+            ],
+        ),
+        (
+            "an unknown YAML field",
+            format!("? {}\n: 1\nrules: []\n", long("k")),
+            vec![
+                format!("failed to parse YAML in {path}: unknown field `kkkk"),
+                "kkkk...kkkk".to_string(),
+                "kkkk`, expected one of `profile`, `palette`, `rules` at line 1 column 3"
+                    .to_string(),
+            ],
+        ),
+        (
+            "an unknown variant",
+            runtime_prompt(&long("u")),
+            vec![
+                "profile.runtime.runtime_prompt: unknown variant `uuuu".to_string(),
+                "uuuu...uuuu".to_string(),
+                format!("uuuu`, {prompts}"),
+            ],
+        ),
+        (
+            "an unknown variant of an ordinary length",
+            runtime_prompt("unix_user_at_host_path_with_tilde"),
+            vec![format!(
+                "profile.runtime.runtime_prompt: unknown variant \
+                 `unix_user_at_host_path_with_tilde`, {prompts}"
+            )],
+        ),
+        (
+            "a style token",
+            rule(&long("z")),
+            vec![format!(
+                "rule 'd' has invalid style: unsupported style token '{}'",
+                cut("z")
+            )],
+        ),
+        (
+            "a hex color",
+            rule(&format!("f#{}", long("1"))),
+            vec![format!(
+                "rule 'd' has invalid style: expected 6 hex digits in '#{}'",
+                cut("1")
+            )],
+        ),
+        (
+            "a palette color used",
+            rule(&format!("f.{}", long("q"))),
+            vec![format!(
+                "rule 'd' has invalid style: palette color '{}' used, but no palette was specified",
+                cut("q")
+            )],
+        ),
+        (
+            "a palette color name",
+            format!("palette:\n  ? p!{}\n  : '#ffffff'\nrules: []\n", long("p")),
+            vec![format!(
+                "palette has invalid color: palette color name 'p!{}...{}' must contain only",
+                "p".repeat(98),
+                "p".repeat(100)
+            )],
+        ),
+        (
+            "a palette color value",
+            format!("palette:\n  p: '#{}'\nrules: []\n", long("1")),
+            vec![format!(
+                "palette has invalid color: expected 6 hex digits in '#{}'",
+                cut("1")
+            )],
+        ),
+        (
+            "a rule description with a bad style",
+            format!(
+                "rules:\n  - description: {}\n    regex: x\n    color: nope\n",
+                long("D")
+            ),
+            vec![format!(
+                "rule '{}' has invalid style: unsupported style token 'nope'",
+                cut("D")
+            )],
+        ),
+        (
+            "a capture number",
+            rule(&format!("\n      ? {}\n      : f#ff0000", long("9"))),
+            vec![format!("rule 'd' has invalid capture key: {}", cut("9"))],
+        ),
+        (
+            "a capture name",
+            rule(&format!("\n      ? '-{}'\n      : f#ff0000", long("n"))),
+            vec![format!(
+                "rule 'd' has invalid capture key: -{}...{}",
+                "n".repeat(99),
+                "n".repeat(100)
+            )],
+        ),
+        (
+            "a rule description with a bad regex",
+            format!(
+                "rules:\n  - description: {}\n    regex: '('\n    color: bold\n",
+                long("D")
+            ),
+            vec![format!("rule '{}' failed to compile: PCRE2", cut("D"))],
+        ),
+        (
+            "a capture that does not exist",
+            rule(&format!("\n      ? {}\n      : f#ff0000", long("n"))),
+            vec![format!(
+                "d references capture '{}' that does not exist",
+                cut("n")
+            )],
+        ),
+        (
+            "a capture color that is not a string",
+            described("\n      1: [bold]"),
+            vec![format!(
+                "rule '{}' has invalid style: capture color must be a string",
+                cut("D")
+            )],
+        ),
+        (
+            "a color of another type",
+            described(" [bold]"),
+            vec![format!(
+                "rule '{}' has invalid style: color must be a string or capture-group mapping",
+                cut("D")
+            )],
+        ),
+        (
+            "a capture number below zero",
+            described("\n      ? -1\n      : bold"),
+            vec![format!("rule '{}' has invalid capture key: -1", cut("D"))],
+        ),
+        (
+            "a capture key that is a list",
+            described(&format!(
+                "\n      ? [{}]\n      : bold",
+                vec!["a"; 30_000].join(", ")
+            )),
+            vec![
+                format!(
+                    "rule '{}' has invalid capture key: Sequence [String(\"a\"), ",
+                    cut("D")
+                ),
+                "String(\"a\"), String(\"a\")]".to_string(),
+            ],
+        ),
+        (
+            "a capture number too long",
+            described(&format!("\n      ? '{}'\n      : bold", long("9"))),
+            vec![format!(
+                "rule '{}' has invalid capture key: {}",
+                cut("D"),
+                cut("9")
+            )],
+        ),
+        (
+            "a capture name with a long description",
+            described(&format!("\n      ? '-{}'\n      : bold", long("n"))),
+            vec![format!(
+                "rule '{}' has invalid capture key: -{}...{}",
+                cut("D"),
+                "n".repeat(99),
+                "n".repeat(100)
+            )],
+        ),
+        (
+            "a pattern setting that is not a known limit",
+            format!(
+                "rules:\n  - description: {}\n    regex: '(*LIMIT_{}=1)x'\n    color: bold\n",
+                long("D"),
+                long("Z")
+            ),
+            vec![format!(
+                "rule '{}': the pattern's LIMIT_{}...{} setting is not a limit PrismTTY can check",
+                cut("D"),
+                "Z".repeat(94),
+                "Z".repeat(100)
+            )],
+        ),
+        (
+            "a pattern limit out of range",
+            format!(
+                "rules:\n  - description: {}\n    regex: '(*LIMIT_MATCH=99999999999999)x'\n    color: bold\n",
+                long("D")
+            ),
+            vec![format!(
+                "rule '{}': the pattern's LIMIT_MATCH setting must be a decimal number no greater than ",
+                cut("D")
+            )],
+        ),
+    ];
+
+    let mut failures = Vec::new();
+    for (name, yaml, places) in &cases {
+        fs::write(&config, yaml).expect("config writes");
+        let output = isolated("prismtty", temp.path())
+            .arg("-c")
+            .arg(&config)
+            .write_stdin("")
+            .output()
+            .expect("prismtty runs");
+        assert!(!output.status.success(), "{name}: {output:?}");
+        failures.extend(cut_value_failure(name, &output.stderr, places));
+    }
+
+    // `profiles validate`, which the finding used, prints the same error.
+    fs::write(&config, &cases[0].1).expect("config writes");
+    let output = isolated("prismtty", temp.path())
+        .args(["profiles", "validate"])
+        .arg(&config)
+        .output()
+        .expect("prismtty runs");
+    assert!(!output.status.success(), "{output:?}");
+    failures.extend(cut_value_failure(
+        "profiles validate",
+        &output.stderr,
+        &cases[0].2,
+    ));
+
+    // A rule a match error switches off is named while the input is read.
+    fs::write(
+        &config,
+        format!(
+            "rules:\n  - description: {}\n    regex: '^(a+)+$'\n    color: bold\n",
+            long("D")
+        ),
+    )
+    .expect("config writes");
+    let output = isolated("prismtty", temp.path())
+        .arg("-c")
+        .arg(&config)
+        .write_stdin(format!("{}!\n", "a".repeat(40)))
+        .output()
+        .expect("prismtty runs");
+    assert!(output.status.success(), "{output:?}");
+    failures.extend(cut_value_failure(
+        "a rule a match error switches off",
+        &output.stderr,
+        &[format!(
+            "rule '{}' stopped after a bounded regex match error",
+            cut("D")
+        )],
+    ));
+
+    // And by `profiles test`, at the end of its fixture.
+    let profiles_dir = temp.path().join("xdg").join("prismtty").join("profiles.d");
+    fs::create_dir_all(&profiles_dir).expect("create profiles.d");
+    fs::write(
+        profiles_dir.join("runaway.yml"),
+        format!(
+            "profile:\n  name: runaway\nrules:\n  - description: {}\n    regex: '^(a+)+$'\n    color: bold\n",
+            long("D")
+        ),
+    )
+    .expect("profile writes");
+    let fixture = temp.path().join("fixture.txt");
+    fs::write(&fixture, format!("{}b", "a".repeat(511))).expect("fixture writes");
+    let output = isolated("prismtty", temp.path())
+        .args(["profiles", "test", "runaway"])
+        .arg(&fixture)
+        .output()
+        .expect("prismtty runs");
+    assert!(!output.status.success(), "{output:?}");
+    failures.extend(cut_value_failure(
+        "profiles test",
+        &output.stderr,
+        &[format!(
+            "rule '{}' stopped after a bounded regex match error",
+            cut("D")
+        )],
+    ));
+
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// The name of a profile that detection selects comes from a file in
+// profiles.d, and so does a rule description in the benchmark report: both
+// are cut like a value in an error.
+#[test]
+fn the_selected_profile_notice_and_the_benchmark_report_cut_a_long_value() {
+    let xdg = tempfile::tempdir().expect("temp xdg config");
+    let profiles_dir = xdg.path().join("prismtty").join("profiles.d");
+    fs::create_dir_all(&profiles_dir).expect("create profiles.d");
+    fs::write(
+        profiles_dir.join("big.yml"),
+        format!(
+            "profile:\n  name: {}\n  detection: [zqzqzq]\nrules: []\n",
+            "B".repeat(100_000)
+        ),
+    )
+    .expect("write the profile");
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = temp.path().join("rules.yml");
+    fs::write(
+        &config,
+        format!(
+            "rules:\n  - description: {}\n    regex: hello\n    color: f#ff0000\n",
+            "D".repeat(100_000)
+        ),
+    )
+    .expect("write the config");
+
+    let output = Command::cargo_bin("prismtty")
+        .expect("binary exists")
+        .env("XDG_CONFIG_HOME", xdg.path())
+        .args(["--show-profile", "--benchmark", "--config"])
+        .arg(&config)
+        .write_stdin("zqzqzq\nhello\n")
+        .output()
+        .expect("prismtty runs");
+
+    assert!(output.status.success(), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.stderr.len() < 2_000, "{} bytes", output.stderr.len());
+    let cut = |letter: &str| format!("{}...{}", letter.repeat(100), letter.repeat(100));
+    assert!(
+        stderr.contains(&format!("profiles selected: generic, {}\n", cut("B"))),
+        "{stderr}"
+    );
+    assert!(stderr.contains(&format!("  {}\n", cut("D"))), "{stderr}");
+}

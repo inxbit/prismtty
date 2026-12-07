@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{cut_untrusted, escape_untrusted};
 
 /// Terminal style attributes applied to highlighted spans.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
@@ -86,7 +86,7 @@ impl Style {
                 _ => {
                     return Err(format!(
                         "unsupported style token '{}'",
-                        escape_untrusted(&token)
+                        escape_untrusted(&cut_untrusted(&token))
                     ));
                 }
             }
@@ -251,7 +251,7 @@ pub fn parse_palette(input: &BTreeMap<String, String>) -> Result<BTreeMap<String
     let mut palette = BTreeMap::new();
     for (name, value) in input {
         let name = name.to_ascii_lowercase();
-        let display_name = escape_untrusted(&name);
+        let display_name = escape_untrusted(&cut_untrusted(&name));
         if !is_palette_name(&name) {
             return Err(format!(
                 "palette color name '{display_name}' must contain only alphanumerics, dashes, and underscores"
@@ -287,7 +287,7 @@ fn resolve_palette_color(
     palette: Option<&BTreeMap<String, Rgb>>,
     name: &str,
 ) -> Result<Rgb, String> {
-    let display_name = escape_untrusted(name);
+    let display_name = escape_untrusted(&cut_untrusted(name));
     let palette = palette.ok_or_else(|| {
         format!("palette color '{display_name}' used, but no palette was specified")
     })?;
@@ -305,7 +305,7 @@ fn is_palette_name(name: &str) -> bool {
 }
 
 fn parse_rgb(hex: &str) -> Result<Rgb, String> {
-    let display_hex = escape_untrusted(hex);
+    let display_hex = escape_untrusted(&cut_untrusted(hex));
     if hex.len() != 6 {
         return Err(format!("expected 6 hex digits in '#{display_hex}'"));
     }

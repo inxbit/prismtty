@@ -45,6 +45,24 @@ All notable changes to PrismTTY are documented here.
   before the command. Output to a pipe and the C locale are unchanged.
   Versions 1.6.9 and 1.6.10 have the bug (both measured); earlier versions
   take the color out the same way and likely have it too (not measured).
+- An error about a value read from a configuration or profile file repeated
+  all of it: for a file of 1 MiB up to about 2 MB on one line, since each
+  control character in the value is written as four characters, 5.5 MB over
+  500,000 lines for a value made of line breaks, and about four times the file
+  for a capture key written as a list. It did so for a YAML type error or
+  unknown field, a style token, a color or palette name, a capture key, a
+  pattern's `(*LIMIT_...)` setting, and a rule description in an error, in the
+  message about a rule a match error switched off, in the slow-rule warning
+  and in the `--benchmark` report; the `profiles selected:` notice repeated
+  the whole name of a profile that detection chose. Such a value is now cut to
+  its first and last 100 characters with `...` between, and a YAML parser
+  message, which holds the value, to its first and last 300, which keep the
+  fields or variants it expects; the file, the rule, the line and the column
+  are still named. Every value was already escaped, so no control other than a
+  line break reached the terminal. `profiles list`, `profiles show` and
+  `profiles validate` still print names and descriptions whole. Version 1.6.10
+  has the bug (measured); the messages that repeat a value go back to 1.0.0
+  (read in its source, not measured).
 
 ## 1.6.10 - 2026-12-07
 

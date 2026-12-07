@@ -6,7 +6,7 @@
 
 use crate::config::{CaptureRef, PrismConfig, RuleSpec, RuleStyle};
 use crate::style::{ColorMode, Style};
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{cut_untrusted, escape_untrusted};
 use pcre2::bytes::{Regex, RegexBuilder};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -2947,7 +2947,7 @@ fn compile_rule(
             .build(&bounded_pattern)
     };
     let compile_error = |source| HighlightError::Regex {
-        description: escape_untrusted(&description),
+        description: escape_untrusted(&cut_untrusted(&description)),
         // The offset in `source` counts the limits in front. Compile the
         // rule as written to report where it fails in the user's text.
         source: RegexBuilder::new()
@@ -3016,8 +3016,9 @@ fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<bool, HighlightError
             // cannot check is refused, not passed through.
             _ if name.starts_with("LIMIT_") => {
                 return Err(configuration_validation_error(format!(
-                    "rule '{}': the pattern's {name} setting is not a limit PrismTTY can check",
-                    rule.description,
+                    "rule '{}': the pattern's {} setting is not a limit PrismTTY can check",
+                    cut_untrusted(&rule.description),
+                    cut_untrusted(name),
                 )));
             }
             _ => None,
@@ -3026,7 +3027,7 @@ fn validate_rule_resource_limits(rule: &RuleSpec) -> Result<bool, HighlightError
             if !value.is_some_and(|value| decimal_digits_at_most(value, ceiling)) {
                 return Err(configuration_validation_error(format!(
                     "rule '{}': the pattern's {name} setting must be a decimal number no greater than {ceiling}",
-                    rule.description,
+                    cut_untrusted(&rule.description),
                 )));
             }
         }
@@ -3114,8 +3115,8 @@ fn resolve_capture_references(
             };
             return Err(configuration_validation_error(format!(
                 "{} references capture '{}' that does not exist",
-                escape_untrusted(description),
-                escape_untrusted(&capture)
+                escape_untrusted(&cut_untrusted(description)),
+                escape_untrusted(&cut_untrusted(&capture))
             )));
         };
         resolved.push((index, style));
