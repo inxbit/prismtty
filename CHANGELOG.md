@@ -14,10 +14,9 @@ All notable changes to PrismTTY are documented here.
   PrismTTY now holds back the whole address, up to 512 bytes, when a read ends
   in a word of hex digits, dots and colons with a colon before its last byte,
   with an optional `%zone` and `/prefix`. Like a held word, it is drawn with
-  the next read, after 250 ms of quiet output when PrismTTY's output or a
-  wrapped command's input is a terminal, or at the end of the input; a prompt
-  that ends in such a run, such as `Choice 1:2:`, waits the same way. A last
-  word whose only colon is its last character, such as `Password:` or
+  the next read, after 250 ms of quiet output, or at the end of the input; a
+  prompt that ends in such a run, such as `Choice 1:2:`, waits the same way.
+  A last word whose only colon is its last character, such as `Password:` or
   `Select 1:`, is still drawn at once, so an address cut right after its first
   colon is still drawn plain or in part.
 - After a `logout` ended a nested ssh or telnet connection, a profile switch
@@ -103,6 +102,24 @@ All notable changes to PrismTTY are documented here.
   `/caf%c3%a9`, or `/caf%C3%A9` where a read ends right after the `%` or
   inside the word after it) can still lose their colors where a read
   ends. Every release has the bug.
+- When PrismTTY's output went to a file or a pipe, and, for a wrapped
+  command, its own input did not come from a terminal, a last word that it
+  held back for the next read waited for more output with no time limit. A
+  prompt that ends in a word, such as `Username`, `login as` or
+  `---- More ----`, came only with the next output. A program that runs
+  PrismTTY with pipes for its input and output, and answers a prompt only
+  once it sees it, waited until its own timeout, or forever, since the device
+  waited for the answer. Output read through a pipe or followed in a file,
+  as in `ssh host | prismtty | tee log` or
+  `prismtty ssh host < commands > log`, showed such a prompt late. A held word
+  or address, including a prompt held as an address such as `Choice 1:2:` (the
+  address fix above), is now drawn after 250 ms of quiet output there too, as
+  on a terminal. Input read from a file (`prismtty < log`) has no pauses and
+  is colored as before. A word or an address that the output pauses in for
+  longer than 250 ms is now colored in two parts there too: it can lose its
+  color or get a wrong one, and it keeps the colors in force when it is drawn,
+  even when the next read selects another profile. Every version up to 1.6.9
+  has the bug (1.6.9 measured, 0.2.1 read from its code).
 
 ### Documentation
 

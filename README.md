@@ -311,9 +311,14 @@ more output arrives or the output ends.
 
 A read can end in the middle of a word or an address. PrismTTY holds back
 such a tail, at most 512 bytes, so that it is colored as one with the read
-that completes it. When PrismTTY's output is a terminal, or it wraps a
-command and its input is a terminal, a held tail is drawn after 250 ms of
-quiet output; otherwise it waits for more output or the end of the output.
+that completes it. A held tail is drawn after 250 ms of quiet output, also
+when the output goes to a file or a pipe, so a prompt that ends in a word
+reaches a program that reads the output and waits for it. A word or an
+address that the output pauses in for longer than that is colored in two
+parts: it can lose its color or get a wrong one, and it keeps the colors in
+force when it is drawn, even if output after it selects another profile. Input
+read from a file (`prismtty < log`) never pauses, so its colors do not depend
+on timing.
 Output whose last word is hex digits, dots and colons with a colon before
 the last character, such as `2001:db8:` or `12:34:`, is held like a word,
 even when it is a prompt such as `Choice 1:2:`. A last word whose only colon

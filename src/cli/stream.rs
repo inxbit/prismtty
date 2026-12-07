@@ -47,7 +47,7 @@ struct ChunkFilterState {
 /// the first few megabytes and would otherwise read as a silent hang.
 const SLOW_RULE_WARN_THRESHOLD: Duration = Duration::from_secs(5);
 
-/// How long an interactive stream holds back a trailing token of program
+/// How long a stream holds back a trailing token of program
 /// output, waiting for the read that may complete it, before drawing it
 /// anyway. Long enough that a token split across writes a few tens of
 /// milliseconds apart still highlights as one span; short enough that output
@@ -812,6 +812,7 @@ fn held_output_pending(
     input: &InputSource,
 ) -> bool {
     (input.interactive && !session.buffered_echo().is_empty())
+        || session.holds_tail()
         || profile_runtime
             .as_ref()
             .is_some_and(ProfileRuntime::waiting_prompt_pending)
@@ -846,6 +847,12 @@ fn flush_held_after_quiet<W: Write>(
     if echo_held {
         trace.log("FLUSH", b"holdback");
         session.flush_input_echo(writer, trace)?;
+        report_rule_messages(session, writer, trace, input)?;
+        flush_before_wait(session, writer, trace, input)?;
+    }
+    if session.holds_tail() {
+        trace.log("FLUSH", b"holdback");
+        session.flush_held_tail(writer, trace)?;
         report_rule_messages(session, writer, trace, input)?;
         flush_before_wait(session, writer, trace, input)?;
     }
@@ -1257,6 +1264,20 @@ impl<'a> HighlightSession<'a> {
     /// `StreamingHighlighter::buffered_echo_completes_line_edit_redraw`.
     fn buffered_line_edit_redraw(&self) -> bool {
         self.streaming.buffered_echo_completes_line_edit_redraw()
+    }
+
+    /// Whether a noninteractive stream holds back a tail for the next read.
+    fn holds_tail(&self) -> bool {
+        self.streaming.holds_tail()
+    }
+
+    fn flush_held_tail<W: Write>(
+        &mut self,
+        writer: &mut W,
+        trace: &IoTrace,
+    ) -> Result<(), CliError> {
+        write_rendered(writer, trace, self.streaming.flush_held_tail())?;
+        Ok(())
     }
 
     fn finish<W: Write>(&mut self, writer: &mut W, trace: &IoTrace) -> Result<(), CliError> {
@@ -2402,6 +2423,16 @@ mod tests {
     /// and the last entry is what it wrote at the end of input. An
     /// interactive stream is given a PTY, as a wrapped command has one.
     fn generic_stream_writes(reads: &[&[u8]], interactive: bool) -> Vec<Vec<u8>> {
+        generic_stream_writes_with_quiet(reads, interactive, None)
+    }
+
+    /// The same, with the source quiet for the holdback before every read
+    /// when `quiet` is `Some(true)`, never when it is `Some(false)`.
+    fn generic_stream_writes_with_quiet(
+        reads: &[&[u8]],
+        interactive: bool,
+        quiet: Option<bool>,
+    ) -> Vec<Vec<u8>> {
         use std::cell::{Cell, RefCell};
         use std::collections::VecDeque;
         use std::io::{Read, Write};
@@ -2449,7 +2480,9 @@ mod tests {
             idle_fd: None,
             recent_input: None,
             terminal: None,
-            holdback: None,
+            holdback: quiet.map(|quiet| {
+                std::sync::Arc::new(move || quiet) as std::sync::Arc<dyn Fn() -> bool + Send + Sync>
+            }),
         };
         let reads_made = Rc::new(Cell::new(0));
         let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
@@ -2463,6 +2496,69 @@ mod tests {
         super::highlight_stream(reader, &mut writer, prepared, input, None, trace, None)
             .expect("highlight_stream succeeds");
         writes.take()
+    }
+
+    // Output to a file or a pipe holds back a last word or address for the
+    // read that may complete it, as output to a terminal does, and draws it
+    // once the source has been quiet for the holdback. A program that reads
+    // the output and waits for a prompt that ends in a word gets it.
+    #[test]
+    fn noninteractive_stream_draws_a_held_tail_once_the_source_is_quiet() {
+        for prompt in [
+            b"login as".as_slice(),
+            b"Username",
+            b"Choice 1:2:",
+            b"12:34:",
+            b"---- More ----",
+            b"peer 192.0.",
+        ] {
+            let writes = generic_stream_writes_with_quiet(&[prompt, b"\n"], false, Some(true));
+            assert_eq!(
+                super::strip_ansi(&writes[0]),
+                prompt,
+                "drawn before the next read: {:?}",
+                String::from_utf8_lossy(&writes[0])
+            );
+        }
+    }
+
+    // While output keeps coming, a word or an address that a read cuts is
+    // still held and colored as in one read.
+    #[test]
+    fn noninteractive_stream_colors_a_cut_address_whole_while_output_flows() {
+        let line = b"peer 192.0.2.1 is up\n";
+        let whole = generic_stream_writes_with_quiet(&[line], false, Some(false)).concat();
+        assert!(whole.contains(&0x1b), "the address is colored: {whole:?}");
+        for cut in 1..line.len() {
+            let (first, second) = line.split_at(cut);
+            assert_eq!(
+                generic_stream_writes_with_quiet(&[first, second], false, Some(false)).concat(),
+                whole,
+                "cut after {:?}",
+                String::from_utf8_lossy(first)
+            );
+        }
+    }
+
+    // A quiet source at any cut adds, drops and reorders no byte: text that
+    // no rule colors, with its own escapes and a UTF-8 character, comes out
+    // as it went in, and colored text keeps its characters.
+    #[test]
+    fn noninteractive_holdback_flush_keeps_every_byte_at_every_cut() {
+        let plain = b"\x1b[1mlogin\x1b[0m as caf\xc3\xa9 Username\nnext";
+        let colored = b"peer 192.0.2.1 and 2001:db8::1 Choice 1:2: up\n";
+        for (input, exact) in [(plain.as_slice(), true), (colored.as_slice(), false)] {
+            for cut in 1..input.len() {
+                let (first, second) = input.split_at(cut);
+                let output =
+                    generic_stream_writes_with_quiet(&[first, second], false, Some(true)).concat();
+                if exact {
+                    assert_eq!(output, input, "cut at {cut}");
+                } else {
+                    assert_eq!(super::strip_ansi(&output), input, "cut at {cut}");
+                }
+            }
+        }
     }
 
     const BAD: &[u8] = b"\x1b[1;38;2;255;0;0m";
