@@ -165,7 +165,11 @@ examples that preserve only the token shape needed to reproduce the issue.
   `^`, not only that of the last control: written as they are, the controls
   in front of it would be finished by that `^`. The library's
   `StreamingHighlighter` drops nothing: it writes part of such a run as text,
-  with `^` for each ESC. When working against
+  with `^` for each ESC. On a terminal in a UTF-8 locale PrismTTY also takes
+  a program's colors out of a command echoed after a prompt; a color that
+  stands between a character cut short and a byte that could go on with it
+  is kept, so taking colors out does not join the two into a character the
+  program did not send. When working against
   untrusted remote devices, `--sanitize` strips string-type
   escapes (window title, OSC 52 clipboard, DCS/SOS/PM/APC payloads) from
   program output while leaving colors and cursor control intact. That
