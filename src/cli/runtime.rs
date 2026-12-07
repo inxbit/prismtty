@@ -2298,10 +2298,26 @@ mod tests {
                 .join(pid.to_string())
                 .is_file()
         );
+        let first_time = std::fs::metadata(runtime.join("reload"))
+            .expect("first reload marker stats")
+            .modified()
+            .expect("first reload marker has a time");
 
         std::fs::remove_dir_all(&runtime).expect("recreated runtime directory removes");
         super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
             .expect("second reload marker writes in recreated directory");
+        // A file system can give the second marker the inode of the first,
+        // removed with its directory, and within one tick of its clock the
+        // same time. A later time keeps the two apart there too.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(runtime.join("reload"))
+            .expect("second reload marker opens")
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(first_time + std::time::Duration::from_secs(1)),
+            )
+            .expect("second reload marker time sets");
         watcher.next_removed_check = std::time::Instant::now();
 
         assert!(watcher.reload_requested());
@@ -2443,6 +2459,18 @@ mod tests {
 
         super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
             .expect("a new reload marker writes");
+        // A file system can give the new marker the inode of the first one,
+        // removed with the old directory, and within one tick of its clock
+        // the same time. A later time keeps the two apart there too.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(runtime.join("reload"))
+            .expect("the new marker opens")
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(acted_on_time + std::time::Duration::from_secs(1)),
+            )
+            .expect("the new marker time sets");
         assert!(watcher.reload_requested());
     }
 

@@ -5842,6 +5842,33 @@ mod tests {
         event
     }
 
+    /// A source whose waits run the macOS kqueue adapter on the listed event
+    /// arrays, one per wait, and log each wait. Past the list it returns the
+    /// stop byte, which ends the loop.
+    #[cfg(target_os = "macos")]
+    struct KeventSource<'a> {
+        waits: VecDeque<Vec<libc::kevent>>,
+        read_fd: RawFd,
+        log: &'a std::cell::RefCell<Vec<&'static str>>,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl super::SessionSignalSource for KeventSource<'_> {
+        fn wait(&mut self) -> super::SessionSignalBatch {
+            self.log.borrow_mut().push("wait");
+            match self.waits.pop_front() {
+                Some(events) => super::macos_signal_batch(&events, self.read_fd),
+                None => super::SessionSignalBatch::Items(vec![super::SessionSignalItem::PipeByte(
+                    super::RAW_SIGNAL_STOP_BYTE,
+                )]),
+            }
+        }
+
+        fn read_fd(&self) -> RawFd {
+            self.read_fd
+        }
+    }
+
     #[test]
     fn stdin_reader_waits_through_would_block_instead_of_failing() {
         use std::io::{Read, Write};
@@ -6719,6 +6746,120 @@ mod tests {
         );
     }
 
+    /// Starts `sigcont_exec_action_probe` as a wrapped command, through the
+    /// spawn path a session uses, and returns what it printed.
+    #[cfg(target_os = "macos")]
+    fn run_exec_action_probe_as_wrapped_command() -> String {
+        use std::io::Read;
+
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("openpty");
+        let mut builder =
+            portable_pty::CommandBuilder::new(std::env::current_exe().expect("test binary"));
+        builder.args([
+            "--exact",
+            &format!("{module}::sigcont_exec_action_probe"),
+            "--nocapture",
+            "--test-threads=1",
+        ]);
+        builder.env(PROBE, "sigcont_exec_action_probe:inherited");
+        builder.cwd("/");
+        let mut child =
+            super::spawn_with_pty_slave(&builder, &*pair.master, false, &[]).expect("spawn");
+        let mut reader = pair.master.try_clone_reader().expect("command output");
+        let reported = |output: &[u8]| {
+            [&b"exec ignored=true"[..], b"exec ignored=false"]
+                .iter()
+                .any(|line| output.windows(line.len()).any(|window| window == *line))
+        };
+        // The slave stays open here until the report is read, so the
+        // command's exit cannot discard output not yet read (macOS discards
+        // it at the last close of the slave). After that the reads end when
+        // the command exits: the master then reads zero.
+        let mut slave = Some(pair.slave);
+        let mut output = Vec::new();
+        let mut buffer = [0; 1024];
+        loop {
+            if slave.is_some() && reported(&output) {
+                drop(slave.take());
+            }
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => output.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        let _ = child.wait();
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    /// Runs a real session, with SIGCONT ignored as a caller can leave it,
+    /// whose command is this test binary running `sigcont_exec_action_probe`.
+    /// The session passes on what the command prints.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn sigcont_ignored_session_probe() {
+        use std::os::fd::AsRawFd;
+
+        if probe_state("sigcont_ignored_session_probe").is_none() {
+            return;
+        }
+        let scratch = tempfile::tempdir().expect("probe scratch directory");
+        let config = scratch.path().join("config.yml");
+        std::fs::write(&config, "rules: []\n").expect("empty config");
+        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+        // SAFETY: this isolated probe replaces its own stdin, ignores SIGCONT
+        // as a caller can, and sets the variables before any thread reads
+        // them. The session registers in its own runtime directory.
+        unsafe {
+            assert_eq!(libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO), 0);
+            libc::signal(libc::SIGCONT, libc::SIG_IGN);
+            std::env::set_var(PROBE, "sigcont_exec_action_probe:inherited");
+            std::env::set_var("PRISMTTY_RUNTIME_DIR", scratch.path().join("runtime"));
+        }
+        let module = module_path!()
+            .split_once("::")
+            .map_or(module_path!(), |(_, path)| path);
+        let result = super::run_session(
+            super::Options {
+                no_auto_detect: true,
+                config: Some(config),
+                ..super::Options::default()
+            },
+            vec![
+                std::env::current_exe()
+                    .expect("test binary")
+                    .into_os_string(),
+                "--exact".into(),
+                format!("{module}::sigcont_exec_action_probe").into(),
+                "--nocapture".into(),
+                "--test-threads=1".into(),
+            ],
+            true,
+        );
+        println!("session_ok={}", result.is_ok());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ignored_sigcont_reaches_the_command_of_a_session() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "sigcont_ignored_session_probe",
+            "ignored",
+            Duration::from_secs(10),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("exec ignored=true") && printed.contains("session_ok=true"),
+            "{printed}"
+        );
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn sigcont_disposition_probe() {
@@ -6792,15 +6933,13 @@ mod tests {
             });
         }
         let resumed_count = CAUGHT_SIGCONT_COUNT.load(Ordering::SeqCst);
+        // The command is started during the session through the session's
+        // spawn path, so a reset of SIGCONT there is seen too.
+        let exec_ignored = state != "ignored"
+            || run_exec_action_probe_as_wrapped_command().contains("exec ignored=true");
         let _ = watcher.stop();
         let after = signal_action_for_test(libc::SIGCONT);
 
-        let exec_ignored = if state == "ignored" {
-            let printed = run_probe("sigcont_exec_action_probe", "inherited");
-            printed.contains("exec ignored=true")
-        } else {
-            true
-        };
         println!(
             "unchanged={} saved={saved_continue} running={running_count} resumed={resumed_count} exec_ignored={exec_ignored}",
             before == action && during == action && after == action
@@ -8164,22 +8303,47 @@ mod tests {
         assert_eq!(written, bytes.len() as isize);
         let pipe = kevent_for_test(libc::EVFILT_READ, read_fd as usize, 0, 65);
         let signal = kevent_for_test(libc::EVFILT_SIGNAL, libc::SIGCONT as usize, 0, 9);
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut source = KeventSource {
+            waits: VecDeque::from([vec![pipe, signal], vec![pipe]]),
+            read_fd,
+            log: &log,
+        };
 
-        let super::SessionSignalBatch::Items(first) =
-            super::macos_signal_batch(&[pipe, signal], read_fd)
-        else {
-            panic!("first batch was not items");
-        };
-        assert_eq!(first.len(), 65, "pipe read exceeded its 64-byte bound");
-        assert_eq!(first[64], super::SessionSignalItem::Continue);
-        let super::SessionSignalBatch::Items(residual) =
-            super::macos_signal_batch(&[pipe], read_fd)
-        else {
-            panic!("residual batch was not items");
-        };
-        assert_eq!(
-            residual,
-            [super::SessionSignalItem::PipeByte(libc::SIGUSR1 as u8)]
+        super::handle_session_signal_source(
+            &mut source,
+            &super::PendingEnd::new(),
+            &AtomicBool::new(false),
+            || log.borrow_mut().push("continue"),
+            || panic!("no stop was requested"),
+            |signal| {
+                assert_eq!(signal, libc::SIGUSR1);
+                log.borrow_mut().push("message");
+            },
+            |_| panic!("no end was recorded"),
+        )
+        .expect("the stop byte ends the loop");
+
+        // The first read takes 64 bytes; the Continue runs before the next
+        // wait reads the residual byte.
+        let mut expected = vec!["wait"];
+        expected.extend(["message"; 64]);
+        expected.extend(["continue", "wait", "message", "wait"]);
+        assert_eq!(log.into_inner(), expected);
+        super::close_fd(read_fd);
+        super::close_fd(write_fd);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ev_eof_with_an_open_writer_and_no_bytes_is_not_the_end() {
+        let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+        super::set_fd_nonblocking(read_fd).expect("nonblocking reader");
+        let event = kevent_for_test(libc::EVFILT_READ, read_fd as usize, libc::EV_EOF, 0);
+        let batch = super::macos_signal_batch(&[event], read_fd);
+        assert!(
+            matches!(&batch, super::SessionSignalBatch::Items(items) if items.is_empty()),
+            "{batch:?}"
         );
         super::close_fd(read_fd);
         super::close_fd(write_fd);
@@ -8188,43 +8352,143 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn ev_eof_is_advisory_until_the_signal_pipe_reads_zero() {
-        let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
-        super::set_fd_nonblocking(read_fd).expect("nonblocking reader");
-        let bytes = [libc::SIGUSR2 as u8; 129];
-        // SAFETY: `bytes` is valid and the descriptor is our pipe writer.
-        let written = unsafe { libc::write(write_fd, bytes.as_ptr().cast(), bytes.len()) };
-        assert_eq!(written, bytes.len() as isize);
-        super::close_fd(write_fd);
-        let event = kevent_for_test(
-            libc::EVFILT_READ,
-            read_fd as usize,
-            libc::EV_EOF,
-            bytes.len() as isize,
-        );
+        // A command another test thread starts while this pipe is open can
+        // hold a copy of its write end: until its exec, or for its whole
+        // life when it starts between `pipe()` and the close-on-exec flag in
+        // `pipe_fds`. That pipe then never reads zero here, so its end cannot
+        // be checked, and the check runs again on a new pipe.
+        for _ in 0..5 {
+            let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+            super::set_fd_nonblocking(read_fd).expect("nonblocking reader");
+            let bytes = [libc::SIGUSR2 as u8; 129];
+            // SAFETY: `bytes` is valid and the descriptor is our pipe writer.
+            let written = unsafe { libc::write(write_fd, bytes.as_ptr().cast(), bytes.len()) };
+            assert_eq!(written, bytes.len() as isize);
+            super::close_fd(write_fd);
+            let event = kevent_for_test(
+                libc::EVFILT_READ,
+                read_fd as usize,
+                libc::EV_EOF,
+                bytes.len() as isize,
+            );
 
-        let lengths: Vec<_> = (0..3)
-            .map(|_| match super::macos_signal_batch(&[event], read_fd) {
-                super::SessionSignalBatch::Items(items) => items.len(),
-                other => panic!("EV_EOF dropped unread bytes: {other:?}"),
-            })
-            .collect();
-        assert_eq!(lengths, [64, 64, 1]);
-        assert!(matches!(
-            super::macos_signal_batch(&[event], read_fd),
-            super::SessionSignalBatch::PipeEnd
-        ));
-        super::close_fd(read_fd);
+            let lengths: Vec<_> = (0..3)
+                .map(|_| match super::macos_signal_batch(&[event], read_fd) {
+                    super::SessionSignalBatch::Items(items) => items.len(),
+                    other => panic!("EV_EOF dropped unread bytes: {other:?}"),
+                })
+                .collect();
+            assert_eq!(lengths, [64, 64, 1]);
+            // Every byte is read, so this read takes none: it returns zero
+            // when no write end is left anywhere, and would block while
+            // another process still holds one.
+            let mut byte = [0_u8; 1];
+            // SAFETY: `byte` is valid for writes of its length and `read_fd`
+            // is our open, nonblocking pipe reader.
+            let read = unsafe { libc::read(read_fd, byte.as_mut_ptr().cast(), byte.len()) };
+            let held_elsewhere =
+                read < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EAGAIN);
+            assert!(read == 0 || held_elsewhere, "unexpected read {read}");
+            if held_elsewhere {
+                super::close_fd(read_fd);
+                continue;
+            }
+            let last = super::macos_signal_batch(&[event], read_fd);
+            assert!(
+                matches!(last, super::SessionSignalBatch::PipeEnd),
+                "{last:?}"
+            );
+            super::close_fd(read_fd);
+            return;
+        }
+        panic!("another process held the write end of every pipe");
     }
 
     #[cfg(target_os = "macos")]
     #[test]
     fn positive_coalesced_sigcont_count_yields_one_continue() {
         let event = kevent_for_test(libc::EVFILT_SIGNAL, libc::SIGCONT as usize, 0, 17);
-        let super::SessionSignalBatch::Items(items) = super::macos_signal_batch(&[event], -1)
-        else {
-            panic!("positive SIGCONT count was rejected");
+        let log = std::cell::RefCell::new(Vec::new());
+        let mut source = KeventSource {
+            waits: VecDeque::from([vec![event]]),
+            read_fd: -1,
+            log: &log,
         };
-        assert_eq!(items, [super::SessionSignalItem::Continue]);
+
+        super::handle_session_signal_source(
+            &mut source,
+            &super::PendingEnd::new(),
+            &AtomicBool::new(false),
+            || log.borrow_mut().push("continue"),
+            || panic!("no stop was requested"),
+            |_| panic!("no message was sent"),
+            |_| panic!("no end was recorded"),
+        )
+        .expect("the stop byte ends the loop");
+
+        assert_eq!(log.into_inner(), ["wait", "continue", "wait"]);
+    }
+
+    /// The real kqueue source: 65 message bytes, the stop byte and a SIGCONT
+    /// are pending before its first wait. A probe, since the SIGCONT goes to
+    /// the whole process.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kqueue_source_continue_probe() {
+        if probe_state("kqueue_source_continue_probe").is_none() {
+            return;
+        }
+        let (read_fd, write_fd) = super::pipe_fds().expect("signal pipe");
+        let mut bytes = vec![libc::SIGUSR1 as u8; 65];
+        bytes.push(super::RAW_SIGNAL_STOP_BYTE);
+        // SAFETY: `bytes` is valid for its length and the descriptor is our
+        // pipe writer.
+        let written = unsafe { libc::write(write_fd, bytes.as_ptr().cast(), bytes.len()) };
+        assert_eq!(written, bytes.len() as isize);
+        let mut source = super::KqueueSessionSignalSource::new(read_fd).expect("kqueue source");
+        // SAFETY: the target is this probe process, where SIGCONT only
+        // continues a running process.
+        unsafe {
+            libc::kill(libc::getpid(), libc::SIGCONT);
+        }
+        let log = std::cell::RefCell::new(Vec::new());
+        super::handle_session_signal_source(
+            &mut source,
+            &super::PendingEnd::new(),
+            &AtomicBool::new(false),
+            || log.borrow_mut().push("continue"),
+            || panic!("no stop was requested"),
+            |signal| {
+                assert_eq!(signal, libc::SIGUSR1);
+                log.borrow_mut().push("message");
+            },
+            |_| panic!("no end was recorded"),
+        )
+        .expect("the stop byte ends the loop");
+        let log = log.into_inner();
+        println!(
+            "continue_at={:?} actions={}",
+            log.iter().position(|action| *action == "continue"),
+            log.len()
+        );
+        // The source closes the read end when it is dropped.
+        drop(source);
+        super::close_fd(write_fd);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn kqueue_source_acts_on_a_continue_before_residual_pipe_bytes() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "kqueue_source_continue_probe",
+            "pending",
+            Duration::from_secs(10),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("continue_at=Some(64) actions=66"),
+            "{printed}"
+        );
     }
 
     #[cfg(target_os = "macos")]
@@ -8778,6 +9042,133 @@ mod tests {
         );
     }
 
+    /// The pid a command wrote to `marker`, once its line is complete.
+    fn pid_in(marker: &std::path::Path) -> Option<libc::pid_t> {
+        let text = std::fs::read_to_string(marker).ok()?;
+        text.strip_suffix('\n')?.parse().ok()
+    }
+
+    /// Fails the watcher of a real `run_session` after the command is
+    /// spawned and before the session checks the watcher once the command is
+    /// registered. A helper holds the forward-child lock, so registration
+    /// waits. Once the command has trapped HUP and written its pid, the helper
+    /// releases the paused source wait, which then fails; the watcher stores
+    /// its error and then restores the terminal, and only then does the
+    /// helper let registration go on. The input worker's start is armed to
+    /// fail: the session starts it after that check, so it stays armed only
+    /// when the session stopped there. After registration the session's
+    /// cleanup and the watcher's own wake of the main loop both end the
+    /// command under the forward-child lock, whichever takes it first: the
+    /// cleanup kills it two seconds after its hangup, the wake 100 ms after
+    /// its own. Either way the session reaps it.
+    #[test]
+    fn watcher_failure_in_session_after_child_registration_probe() {
+        if probe_state("watcher_failure_in_session_after_child_registration_probe").is_none() {
+            return;
+        }
+        let (outer_pty, terminal, original) = setup_thread_failure_terminal();
+        let scratch = tempfile::tempdir().expect("probe scratch directory");
+        let marker = scratch.path().join("command-pid");
+        let is_raw = || {
+            nix::sys::termios::tcgetattr(&terminal)
+                .is_ok_and(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
+        };
+        super::SIGNAL_SOURCE_WAIT_PAUSE_ENTERED.store(false, Ordering::SeqCst);
+        super::SIGNAL_SOURCE_WAIT_PAUSE_RELEASED.store(false, Ordering::SeqCst);
+        super::SIGNAL_SOURCE_WAIT_PAUSE_ARMED.store(true, Ordering::SeqCst);
+        super::SIGNAL_SOURCE_WAIT_FAILURE.store(true, Ordering::SeqCst);
+        super::fail_thread_start(super::ThreadStart::InputWorker);
+        let command: Vec<std::ffi::OsString> = vec![
+            "/bin/sh".into(),
+            "-c".into(),
+            format!(
+                "trap '' HUP; echo $$ > \"$1\"; exec /bin/sleep {THREAD_FAILURE_COMMAND_SECONDS}"
+            )
+            .into(),
+            "sh".into(),
+            marker.clone().into_os_string(),
+        ];
+
+        let (result, (spawned, raw_before, cooked_at_release)) = std::thread::scope(|scope| {
+            let (locked_sender, locked_receiver) = mpsc::channel();
+            let (marker, is_raw) = (&marker, &is_raw);
+            let helper = scope.spawn(move || {
+                let registration = super::forward_child_lock();
+                let _ = locked_sender.send(());
+                // Shorter than the paused wait's own five-second limit.
+                let spawned = holds_within(Duration::from_secs(4), || pid_in(marker).is_some());
+                let raw_before = is_raw();
+                super::SIGNAL_SOURCE_WAIT_PAUSE_RELEASED.store(true, Ordering::SeqCst);
+                let cooked = holds_within(Duration::from_secs(2), || !is_raw());
+                drop(registration);
+                (spawned, raw_before, cooked)
+            });
+            locked_receiver.recv().expect("the helper holds the lock");
+            let result = super::run_session(
+                super::Options {
+                    no_auto_detect: true,
+                    ..super::Options::default()
+                },
+                command,
+                true,
+            );
+            (result, helper.join().expect("helper"))
+        });
+        let error = match result {
+            Err(error) => error.to_string(),
+            Ok(_) => "none".to_owned(),
+        };
+        let session_went_on = super::THREAD_START_FAILURE.with(std::cell::Cell::get)
+            != Some(super::ThreadStart::InputWorker);
+        let restored = nix::sys::termios::tcgetattr(&terminal).expect("restored terminal attrs");
+        let terminal_restored = same_terminal_mode(&original, &restored);
+        let (group_gone, reaped) = pid_in(&marker).map_or((false, false), |pid| {
+            let group_gone =
+                holds_within(Duration::from_secs(2), || !super::process_group_exists(pid));
+            let mut status = 0;
+            // SAFETY: `status` is valid for output and `pid` is the command
+            // this probe's session spawned. WNOHANG cannot block.
+            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+            let reaped = waited == -1
+                && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD);
+            if waited == 0 {
+                // A cleanup that failed left the command running; end it so
+                // this probe leaves no process behind.
+                // SAFETY: the command is this probe's unreaped child, so its
+                // process-group id has not been reused.
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                    libc::waitpid(pid, &mut status, 0);
+                }
+            }
+            (group_gone, reaped)
+        });
+        println!(
+            "error={error} spawned={spawned} raw_before={raw_before} cooked_at_release={cooked_at_release} session_went_on={session_went_on} terminal_restored={terminal_restored} group_gone={group_gone} reaped={reaped} unarmed={}",
+            super::RAW_MODE_SIGNAL_PIPE.write_fd.load(Ordering::SeqCst) == -1
+        );
+        // Closing the master would hang up this isolated probe's controlling
+        // terminal before the test harness can report success.
+        std::mem::forget(outer_pty);
+    }
+
+    #[test]
+    fn watcher_failure_after_registration_in_a_session_cleans_up_before_it_goes_on() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "watcher_failure_in_session_after_child_registration_probe",
+            "injected wait failure after the spawn",
+            Duration::from_secs(14),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("injected source wait failure")
+                && printed.contains(
+                    "spawned=true raw_before=true cooked_at_release=true session_went_on=false terminal_restored=true group_gone=true reaped=true unarmed=true"
+                ),
+            "{printed}"
+        );
+    }
+
     extern "C" fn prior_thread_failure_signal(_signal: libc::c_int) {}
 
     fn signal_action(signal: libc::c_int) -> usize {
@@ -8878,6 +9269,9 @@ mod tests {
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, path)| path);
+        // A probe that gets as far as live reload must not register in the
+        // caller's runtime directory.
+        let runtime = tempfile::tempdir().expect("probe runtime directory");
         let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
         command
             .args([
@@ -8887,6 +9281,7 @@ mod tests {
                 "--test-threads=1",
             ])
             .env(PROBE, format!("{probe}:{state}"))
+            .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
         // Keep the probe in the parent's group until its own setsid call. Its pid therefore
