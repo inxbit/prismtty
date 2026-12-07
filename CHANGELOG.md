@@ -2,7 +2,7 @@
 
 All notable changes to PrismTTY are documented here.
 
-## Unreleased
+## 1.6.10 - 2026-12-07
 
 ### Fixed
 
@@ -134,6 +134,15 @@ All notable changes to PrismTTY are documented here.
   did not exist yet, could not be used yet, or was replaced, is still missed.
   Releases 1.3.0 to 1.6.9 have the bug (read from their code; 1.2.5 read the
   config after it registered).
+
+### Security
+
+- `Cargo.lock` listed `serde_json` 1.0.149, which two advisories published on
+  2026-12-06 name (RUSTSEC-2026-0649 and RUSTSEC-2026-0650). It now lists
+  1.0.157. PrismTTY does not use `serde_json` and no build of it for macOS or
+  Linux compiles it: the lock file lists it only through a test-only
+  dependency, for a WebAssembly target. A tool that reads the lock file of
+  1.6.9 or older reports the two advisories; the programs are not affected.
 
 ### Documentation
 
