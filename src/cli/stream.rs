@@ -18,7 +18,7 @@ use crate::highlight::{
 };
 use crate::profile_runtime::{Foreground, GroupState, ProfileRuntime, TerminalProbe};
 use crate::profiles::ProfileStore;
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{cut_untrusted, escape_untrusted};
 
 use super::CliError;
 use super::args::Options;
@@ -1221,7 +1221,7 @@ impl<'a> HighlightSession<'a> {
             .find(|(index, _rule)| !self.reported_rule_errors.contains(index));
         if let Some((index, rule)) = unreported {
             self.reported_rule_errors.insert(index);
-            let description = escape_untrusted(rule.description);
+            let description = escape_untrusted(&cut_untrusted(rule.description));
             let error = escape_untrusted(rule.last.unwrap_or("PCRE2 match error"));
             return Some(format!(
                 "prismtty: rule '{description}' stopped after a bounded regex match error: {error} (inspect with --benchmark)"
@@ -1235,7 +1235,7 @@ impl<'a> HighlightSession<'a> {
             return None;
         }
         self.slow_rule_warned = true;
-        let description = escape_untrusted(&rule.description);
+        let description = escape_untrusted(&cut_untrusted(&rule.description));
         Some(format!(
             "prismtty: rule '{}' has spent {:.1}s matching; a slow regex is degrading throughput (profile with --benchmark)",
             description,
@@ -1472,7 +1472,7 @@ fn write_benchmark_report(
             } else {
                 0.0
             };
-            let description = escape_untrusted(&rule.description);
+            let description = escape_untrusted(&cut_untrusted(&rule.description));
             writeln!(
                 out,
                 "{percent:>6.2}% {:>8.3}s  {:<7}  {}",
@@ -5901,6 +5901,55 @@ mod tests {
             rule_warnings(&mut session, std::time::Duration::ZERO),
             Vec::<String>::new(),
             "the slow-rule warning fires once"
+        );
+    }
+
+    // The slow-rule warning repeats the rule's description, which comes from
+    // a file: a long one is cut to its first and last 100 characters.
+    #[test]
+    fn the_slow_rule_warning_cuts_a_long_rule_description() {
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(
+            config.path(),
+            format!(
+                "rules:\n  - description: {}\n    regex: x\n    color: bold\n",
+                "D".repeat(100_000)
+            ),
+        )
+        .expect("config writes");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let mut session = super::HighlightSession::new(
+            &options,
+            crate::profiles::ProfileStore::builtin(),
+            false,
+            Vec::new(),
+        )
+        .expect("session builds");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut writer = Vec::new();
+        session
+            .push(
+                &mut writer,
+                &trace,
+                &crate::highlight::AnsiChunk::from_slice(b"x\n"),
+            )
+            .expect("push succeeds");
+
+        let warnings = rule_warnings(&mut session, std::time::Duration::ZERO);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        let named = format!(
+            "prismtty: rule '{}...{}' has spent ",
+            "D".repeat(100),
+            "D".repeat(100)
+        );
+        assert!(
+            warnings[0].starts_with(&named) && warnings[0].len() < 1000,
+            "{} bytes: {}",
+            warnings[0].len(),
+            warnings[0].chars().take(300).collect::<String>()
         );
     }
 

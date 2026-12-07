@@ -7,7 +7,7 @@ use crate::config::{PrismConfig, parse_profile_file_contents, read_profile_file_
 use crate::highlight::{Highlighter, RuleIdentityRegistry, strip_ansi};
 use crate::profiles::{ProfileStore, is_generic_profile_set};
 use crate::style::ColorMode;
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{cut_untrusted, escape_untrusted};
 
 use super::CliError;
 use super::args::Options;
@@ -160,7 +160,7 @@ impl ProfileReporter {
         self.last_reported = Some(profile_names.to_vec());
         let display_names = profile_names
             .iter()
-            .map(|name| escape_untrusted(name))
+            .map(|name| escape_untrusted(&cut_untrusted(name)))
             .collect::<Vec<_>>()
             .join(", ");
         Some(format!("prismtty: profiles selected: {}", display_names))

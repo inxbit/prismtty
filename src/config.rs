@@ -5,7 +5,7 @@
 
 use crate::profiles::{ProfileRuntimeMeta, ProfileStore};
 use crate::style::{Style, parse_palette};
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{cut_parser_message, cut_untrusted, escape_untrusted};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
@@ -29,10 +29,10 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     /// YAML decoding failed.
-    #[error("failed to parse YAML: {0}")]
+    #[error("failed to parse YAML: {}", cut_parser_message(&.0.to_string()))]
     Yaml(#[from] serde_norway::Error),
     /// YAML decoding failed for a specific file.
-    #[error("failed to parse YAML in {path}: {source}")]
+    #[error("failed to parse YAML in {path}: {}", cut_parser_message(&.source.to_string()))]
     YamlFile {
         /// Path that failed to parse.
         path: PathBuf,
@@ -677,7 +677,7 @@ fn parse_color_doc(
             for (group, spec) in captures {
                 let group = parse_capture_ref(description, group)?;
                 let spec = spec.as_str().ok_or_else(|| ConfigError::InvalidStyle {
-                    description: escape_untrusted(description),
+                    description: escape_untrusted(&cut_untrusted(description)),
                     message: "capture color must be a string".to_string(),
                 })?;
                 parsed.insert(group, parse_style(description, spec, palette)?);
@@ -685,7 +685,7 @@ fn parse_color_doc(
             Ok(RuleStyle::Captures(parsed))
         }
         _ => Err(ConfigError::InvalidStyle {
-            description: escape_untrusted(description),
+            description: escape_untrusted(&cut_untrusted(description)),
             message: "color must be a string or capture-group mapping".to_string(),
         }),
     }
@@ -704,16 +704,16 @@ fn parse_capture_ref(
                 .and_then(|group| usize::try_from(group).ok())
             else {
                 return Err(ConfigError::InvalidCaptureKey {
-                    description: escape_untrusted(description),
-                    key: escape_untrusted(&number.to_string()),
+                    description: escape_untrusted(&cut_untrusted(description)),
+                    key: escape_untrusted(&cut_untrusted(&number.to_string())),
                 });
             };
             Ok(CaptureRef::Index(group))
         }
         serde_norway::Value::String(name) => parse_capture_ref_string(description, name),
         other => Err(ConfigError::InvalidCaptureKey {
-            description: escape_untrusted(description),
-            key: escape_untrusted(&format!("{other:?}")),
+            description: escape_untrusted(&cut_untrusted(description)),
+            key: escape_untrusted(&cut_untrusted(&format!("{other:?}"))),
         }),
     }
 }
@@ -722,8 +722,8 @@ fn parse_capture_ref_string(description: &str, name: String) -> Result<CaptureRe
     if name.bytes().all(|byte| byte.is_ascii_digit()) {
         return name.parse::<usize>().map(CaptureRef::Index).map_err(|_| {
             ConfigError::InvalidCaptureKey {
-                description: escape_untrusted(description),
-                key: escape_untrusted(&name),
+                description: escape_untrusted(&cut_untrusted(description)),
+                key: escape_untrusted(&cut_untrusted(&name)),
             }
         });
     }
@@ -732,8 +732,8 @@ fn parse_capture_ref_string(description: &str, name: String) -> Result<CaptureRe
         Ok(CaptureRef::Name(name))
     } else {
         Err(ConfigError::InvalidCaptureKey {
-            description: escape_untrusted(description),
-            key: escape_untrusted(&name),
+            description: escape_untrusted(&cut_untrusted(description)),
+            key: escape_untrusted(&cut_untrusted(&name)),
         })
     }
 }
@@ -754,7 +754,7 @@ fn parse_style(
 ) -> Result<Style, ConfigError> {
     let palette = (!palette.is_empty()).then_some(palette);
     Style::parse_with_palette(spec, palette).map_err(|message| ConfigError::InvalidStyle {
-        description: escape_untrusted(description),
+        description: escape_untrusted(&cut_untrusted(description)),
         message: escape_untrusted(&message),
     })
 }
