@@ -34,7 +34,7 @@ use crate::terminal_text::escape_untrusted;
 use args::{Action, Options, parse_args, print_help};
 use profile_selection::profile_store;
 use pty::{WaitWhenWouldBlock, run_command};
-use runtime::{register_for_reload, request_reload};
+use runtime::{register_for_reload, reload_baseline, request_reload};
 use stream::{InputSource, highlight_stream, prepare_session};
 use trace::IoTrace;
 
@@ -321,11 +321,14 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
 fn run_stdin(options: Options) -> Result<ExitCode, CliError> {
     let stdout = io::stdout();
     let interactive = stdin_mode_interactive_highlighting(stdout.is_terminal());
+    // Taken before the config is read, so a reload asked for while it is read
+    // is still taken.
+    let reload_baseline = reload_baseline();
     // Reject a bad config before reading: with empty input it would otherwise
     // never be loaded, and with input it would cost the first chunk.
     let prepared = prepare_session(&options, interactive)?;
     let trace = IoTrace::open(options.trace_io.as_deref())?;
-    let reload_watcher = register_for_reload();
+    let reload_watcher = register_for_reload(reload_baseline);
     let stdin = io::stdin();
     // As in PTY mode, another program on the terminal or pipe can leave
     // stdin and stdout non-blocking.
@@ -465,5 +468,33 @@ mod tests {
             !source.contains("run_stdin"),
             "stdin orchestration should stay outside pty.rs"
         );
+    }
+
+    #[test]
+    fn reload_baseline_is_taken_before_the_config_is_read() {
+        for (source, start) in [
+            (include_str!("cli.rs"), "fn run_stdin("),
+            (include_str!("cli/pty.rs"), "fn run_session("),
+        ] {
+            let body = source
+                .split(start)
+                .nth(1)
+                .expect("function exists")
+                .split("\n}\n")
+                .next()
+                .expect("function ends");
+            let baseline = body.find("reload_baseline()").expect("baseline taken");
+            assert_eq!(
+                body.matches("reload_baseline()").count(),
+                1,
+                "{start} takes a second baseline"
+            );
+            let config = body.find("prepare_session(").expect("config read");
+            assert!(baseline < config, "{start} reads the config first");
+            assert!(
+                body.contains("register_for_reload(reload_baseline)"),
+                "{start} registers without its baseline"
+            );
+        }
     }
 }

@@ -54,8 +54,8 @@ impl RegisteredPidFile {
 /// reload for the session with one warning instead of stopping the
 /// highlighting. The reload marker in such a directory is never watched,
 /// since whoever controls the directory could keep touching it.
-pub(super) fn register_for_reload() -> Option<ReloadWatcher> {
-    match ReloadWatcher::register() {
+pub(super) fn register_for_reload(baseline: ReloadBaseline) -> Option<ReloadWatcher> {
+    match ReloadWatcher::register(baseline) {
         Ok(watcher) => Some(watcher),
         Err(error) => {
             super::diagnostic(format_args!(
@@ -64,6 +64,55 @@ pub(super) fn register_for_reload() -> Option<ReloadWatcher> {
             ));
             None
         }
+    }
+}
+
+/// The reload marker as it was before the session read its config. A
+/// request made after it, even before the session registers, is owed.
+pub(super) struct ReloadBaseline {
+    marker: Option<ReloadMarker>,
+    /// The device and inode of the directory the marker was looked for in.
+    /// The baseline counts only for a session that registers in that same
+    /// directory: another one can bring an older marker of its own.
+    dir: Option<(u64, u64)>,
+}
+
+impl ReloadBaseline {
+    const NONE: Self = Self {
+        marker: None,
+        dir: None,
+    };
+}
+
+fn directory_identity(dir: &Directory) -> Option<(u64, u64)> {
+    let metadata = dir.file.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Takes the baseline. Call it before the config is read. A directory that
+/// cannot be used gives none; registration then reports why.
+pub(super) fn reload_baseline() -> ReloadBaseline {
+    let (dir, origin) = runtime_dir();
+    reload_baseline_in(&dir, origin)
+}
+
+fn reload_baseline_in(dir: &Path, origin: DirOrigin) -> ReloadBaseline {
+    // A directory that is not there holds no marker. Creating it is left to
+    // registration, which a bad config never reaches.
+    if fs::symlink_metadata(dir).is_err() {
+        return ReloadBaseline::NONE;
+    }
+    match open_runtime_dir(dir, origin) {
+        // On Linux a directory its owner cannot search still opens, and the
+        // marker in it cannot be looked for: that is no baseline.
+        Ok(runtime_dir) => match stat_at(&runtime_dir, RELOAD_CSTR) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => ReloadBaseline::NONE,
+            _ => ReloadBaseline {
+                marker: reload_marker(&runtime_dir),
+                dir: directory_identity(&runtime_dir),
+            },
+        },
+        Err(_) => ReloadBaseline::NONE,
     }
 }
 
@@ -156,18 +205,33 @@ pub(super) struct ReloadWatcher {
 }
 
 impl ReloadWatcher {
-    fn register() -> io::Result<Self> {
+    fn register(baseline: ReloadBaseline) -> io::Result<Self> {
         let (registration, removal_monitor, path_is_current) = RuntimeRegistration::register()?;
-        Ok(Self::new(registration, removal_monitor, path_is_current))
+        Ok(Self::new(
+            registration,
+            removal_monitor,
+            path_is_current,
+            baseline,
+        ))
     }
 
     fn new(
         registration: RuntimeRegistration,
         removal_monitor: RuntimeDirRemovalMonitor,
         path_is_current: bool,
+        baseline: ReloadBaseline,
     ) -> Self {
-        let last_seen = reload_marker(&registration.runtime_dir);
         let minimum_marker_time = registration.registered_at;
+        // Without a baseline taken in this very directory, the marker found
+        // now is the one already seen: an older one must not count as a
+        // request.
+        let last_seen = if baseline.dir.is_some()
+            && baseline.dir == directory_identity(&registration.runtime_dir)
+        {
+            baseline.marker
+        } else {
+            reload_marker(&registration.runtime_dir)
+        };
         Self {
             registration,
             last_seen,
@@ -1340,6 +1404,16 @@ mod tests {
 
     #[cfg(unix)]
     fn watcher_for_runtime(path: &std::path::Path) -> super::ReloadWatcher {
+        watcher_with_baseline(path, None)
+    }
+
+    /// Without a baseline, the watcher takes the marker its registration
+    /// finds, as main did before sessions took a baseline.
+    #[cfg(unix)]
+    fn watcher_with_baseline(
+        path: &std::path::Path,
+        baseline: Option<super::ReloadBaseline>,
+    ) -> super::ReloadWatcher {
         let candidate = super::monitored_registration_candidate(
             path,
             super::DirOrigin::Default,
@@ -1354,6 +1428,7 @@ mod tests {
             registered_at,
             path_is_current,
         } = candidate;
+        let baseline = baseline.unwrap_or(super::ReloadBaseline::NONE);
         super::ReloadWatcher::new(
             super::RuntimeRegistration {
                 dir: path.to_path_buf(),
@@ -1364,6 +1439,7 @@ mod tests {
             },
             removal_monitor,
             path_is_current,
+            baseline,
         )
     }
 
@@ -2298,10 +2374,26 @@ mod tests {
                 .join(pid.to_string())
                 .is_file()
         );
+        let first_time = std::fs::metadata(runtime.join("reload"))
+            .expect("first reload marker stats")
+            .modified()
+            .expect("first reload marker has a time");
 
         std::fs::remove_dir_all(&runtime).expect("recreated runtime directory removes");
         super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
             .expect("second reload marker writes in recreated directory");
+        // A file system can give the second marker the inode of the first,
+        // removed with its directory, and within one tick of its clock the
+        // same time. A later time keeps the two apart there too.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(runtime.join("reload"))
+            .expect("second reload marker opens")
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(first_time + std::time::Duration::from_secs(1)),
+            )
+            .expect("second reload marker time sets");
         watcher.next_removed_check = std::time::Instant::now();
 
         assert!(watcher.reload_requested());
@@ -2443,6 +2535,18 @@ mod tests {
 
         super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
             .expect("a new reload marker writes");
+        // A file system can give the new marker the inode of the first one,
+        // removed with the old directory, and within one tick of its clock
+        // the same time. A later time keeps the two apart there too.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(runtime.join("reload"))
+            .expect("the new marker opens")
+            .set_times(
+                std::fs::FileTimes::new()
+                    .set_modified(acted_on_time + std::time::Duration::from_secs(1)),
+            )
+            .expect("the new marker time sets");
         assert!(watcher.reload_requested());
     }
 
@@ -2518,6 +2622,159 @@ mod tests {
             watcher.reload_requested(),
             "new request after rollback must be taken"
         );
+    }
+
+    // A session reads its config before it registers. A request made in
+    // between, here right after registration wrote the pid file, comes after
+    // the config the session loaded, so the session still owes the reload.
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_takes_a_request_made_while_the_session_started() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("an earlier reload marker writes");
+        // An hour back, so the request below differs in time even where the
+        // file system reuses the inode within one tick.
+        std::fs::File::open(runtime.join("reload"))
+            .expect("earlier marker opens")
+            .set_times(
+                std::fs::FileTimes::new().set_modified(
+                    std::time::SystemTime::now() - std::time::Duration::from_secs(3600),
+                ),
+            )
+            .expect("earlier marker time sets");
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Default);
+        let counted = std::rc::Rc::new(std::cell::Cell::new(None));
+        super::set_removal_monitor_step_hook_for_test({
+            let runtime = runtime.clone();
+            let counted = std::rc::Rc::clone(&counted);
+            move || {
+                let count =
+                    super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |pid| {
+                        pid == std::process::id()
+                    })
+                    .expect("reload marker writes while the session starts");
+                counted.set(Some(count));
+            }
+        });
+        let mut watcher = watcher_with_baseline(&runtime, Some(baseline));
+
+        assert_eq!(counted.get(), Some(1));
+        assert!(watcher.reload_requested());
+        assert!(!watcher.reload_requested());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_does_not_take_a_request_made_before_the_session_started() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("an earlier reload marker writes");
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Default);
+        let mut watcher = watcher_with_baseline(&runtime, Some(baseline));
+
+        assert!(!watcher.reload_requested());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_baseline_does_not_create_the_runtime_dir() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Default);
+
+        assert!(baseline.marker.is_none());
+        assert!(!runtime.exists());
+    }
+
+    #[cfg(unix)]
+    fn runtime_dir_with_an_old_marker(path: &std::path::Path, hours: u64) {
+        super::request_reload_in_dir(path, super::DirOrigin::Default, |_| true)
+            .expect("old marker writes");
+        std::fs::File::open(path.join("reload"))
+            .expect("old marker opens")
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - std::time::Duration::from_secs(3600 * hours),
+            ))
+            .expect("old marker time sets");
+    }
+
+    // The baseline is of one directory. A session that registers in another
+    // one, here an older directory put in its place, owes nothing for the
+    // older marker that directory brings.
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_does_not_take_the_older_marker_of_a_directory_put_in_place_at_start() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let other = temp.path().join("other");
+        runtime_dir_with_an_old_marker(&runtime, 1);
+        runtime_dir_with_an_old_marker(&other, 2);
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Default);
+        assert!(baseline.marker.is_some());
+        std::fs::rename(&runtime, temp.path().join("aside")).expect("first directory moves aside");
+        std::fs::rename(&other, &runtime).expect("the other directory moves into the place");
+        let mut watcher = watcher_with_baseline(&runtime, Some(baseline));
+
+        assert!(!watcher.reload_requested());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_does_not_take_the_older_marker_of_a_directory_made_at_start() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let other = temp.path().join("other");
+        runtime_dir_with_an_old_marker(&other, 2);
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Default);
+        assert!(baseline.marker.is_none());
+        std::fs::rename(&other, &runtime).expect("the other directory moves into the place");
+        let mut watcher = watcher_with_baseline(&runtime, Some(baseline));
+
+        assert!(!watcher.reload_requested());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_takes_a_request_after_the_marker_of_its_baseline_is_removed() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        runtime_dir_with_an_old_marker(&runtime, 1);
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Default);
+        assert!(baseline.marker.is_some());
+        std::fs::remove_file(runtime.join("reload")).expect("marker removes");
+        let mut watcher = watcher_with_baseline(&runtime, Some(baseline));
+
+        assert!(!watcher.reload_requested());
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("new marker writes");
+        assert!(watcher.reload_requested());
+        assert!(!watcher.reload_requested());
+    }
+
+    // Linux opens an override directory its owner cannot search; the marker
+    // in it cannot be looked for until the owner makes it searchable.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn reload_watcher_does_not_take_the_older_marker_of_a_directory_made_searchable_at_start() {
+        // SAFETY: geteuid has no preconditions.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        runtime_dir_with_an_old_marker(&runtime, 1);
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o600))
+            .expect("search permission removes");
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Override);
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700))
+            .expect("search permission restores");
+        let mut watcher = watcher_with_baseline(&runtime, Some(baseline));
+
+        assert!(!watcher.reload_requested());
     }
 
     #[cfg(unix)]
