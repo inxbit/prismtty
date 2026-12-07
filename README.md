@@ -316,7 +316,7 @@ when the output goes to a file or a pipe, so a prompt that ends in a word
 reaches a program that reads the output and waits for it. A word or an
 address that the output pauses in for longer than that is colored in two
 parts: it can lose its color or get a wrong one, and it keeps the colors in
-force when it is drawn, even if the next line selects another profile. Input
+force when it is drawn, even if output after it selects another profile. Input
 read from a file (`prismtty < log`) never pauses, so its colors do not depend
 on timing.
 Output whose last word is hex digits, dots and colons with a colon before

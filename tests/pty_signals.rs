@@ -3207,17 +3207,18 @@ const COUNT_INHERITED_DESCRIPTORS: &str = "inherited=0; fd=3; while [ $fd -lt 55
 /// Starts the wrapper as a caller short of descriptors would: from a child
 /// forked by hand that closes every descriptor above stderr, opens
 /// /dev/null on every one from 3 to below [`TIGHT_DESCRIPTOR_FLOOR`] without
-/// close-on-exec, lowers RLIMIT_NOFILE to [`TIGHT_DESCRIPTOR_LIMIT`] and
-/// execs. Nothing of the test process (std's close-on-exec descriptors,
-/// other tests' files) can leave a gap among them at the exec. `stdio`
-/// becomes the wrapper's 0, 1 and 2; with `terminal`, its stdin becomes its
-/// controlling terminal in a session of its own. Returns the child's pid.
+/// close-on-exec, lowers RLIMIT_NOFILE to `limit` and execs. Nothing of the
+/// test process (std's close-on-exec descriptors, other tests' files) can
+/// leave a gap among them at the exec. `stdio` becomes the wrapper's 0, 1
+/// and 2; with `terminal`, its stdin becomes its controlling terminal in a
+/// session of its own. Returns the child's pid.
 fn spawn_wrapper_short_of_descriptors(
     arguments: &[std::ffi::OsString],
     home: &std::path::Path,
     runtime: &std::path::Path,
     stdio: [libc::c_int; 3],
     terminal: bool,
+    limit: libc::rlim_t,
 ) -> libc::pid_t {
     use std::ffi::CString;
 
@@ -3260,8 +3261,8 @@ fn spawn_wrapper_short_of_descriptors(
     assert_eq!(got, 0, "getrlimit");
     let highest = libc::c_int::try_from(current.rlim_cur.min(65_536)).unwrap_or(65_536);
     let limit = libc::rlimit {
-        rlim_cur: TIGHT_DESCRIPTOR_LIMIT,
-        rlim_max: TIGHT_DESCRIPTOR_LIMIT,
+        rlim_cur: limit,
+        rlim_max: limit,
     };
 
     // SAFETY: fork has no memory-safety preconditions. Between fork and exec
@@ -3382,6 +3383,7 @@ fn wrapped_command_runs_with_few_descriptors_to_spare() {
                 &dir.path().join("runtime"),
                 [fd, fd, fd],
                 true,
+                TIGHT_DESCRIPTOR_LIMIT,
             );
             (vec![capture], vec![tty], pid)
         } else {
@@ -3397,6 +3399,7 @@ fn wrapped_command_runs_with_few_descriptors_to_spare() {
                     stderr_write.as_raw_fd(),
                 ],
                 false,
+                TIGHT_DESCRIPTOR_LIMIT,
             );
             let (stdout_fd, stderr_fd) = (stdout_read.as_raw_fd(), stderr_read.as_raw_fd());
             (
@@ -3442,6 +3445,139 @@ fn wrapped_command_runs_with_few_descriptors_to_spare() {
             String::from_utf8_lossy(&output)
         );
     }
+}
+
+/// The wrapped command for the reload test: it says it is ready, waits for
+/// the file `gate` in `$1`, prints a word that only the reloaded rules color,
+/// waits for the file `end` and exits 23. Each wait ends after 10 s anyway.
+/// The command stays alive until its word has been read: at its exit the
+/// wrapper closes its copy of the terminal, which would free a descriptor.
+const PRINT_AFTER_THE_GATE: &str = "dir=$1; \
+     wait_for() { i=0; while [ ! -e \"$dir/$1\" ] && [ $i -lt 200 ]; do sleep 0.05; \
+     i=$((i+1)); done; }; \
+     printf 'ready\\n'; wait_for gate; printf 'reloadedword\\n'; wait_for end; exit 23";
+
+/// Runs [`PRINT_AFTER_THE_GATE`] under the wrapper short of descriptors with
+/// `limit`, stdin /dev/null and stdout and stderr pipes. Once the command is
+/// ready, it gives the configuration a rule for the word and asks for a
+/// reload in this test's own runtime directory, then opens the gate, and
+/// once the word is out it lets the command end. Returns the wrapper's wait
+/// status, its stdout and stderr, and what the reload request printed.
+fn ask_for_a_reload_short_of_descriptors(
+    limit: libc::rlim_t,
+) -> (libc::c_int, Vec<u8>, Vec<u8>, Vec<u8>) {
+    let dir = tempfile::tempdir().expect("scratch directory");
+    let config = dir.path().join("rules.yml");
+    std::fs::write(&config, "rules: []\n").expect("config without rules");
+    let (home, runtime) = (dir.path().join("home"), dir.path().join("runtime"));
+    for private in [&home, &runtime] {
+        std::fs::create_dir(private).expect("private directory");
+    }
+    let arguments: Vec<std::ffi::OsString> = vec![
+        "-c".into(),
+        config.clone().into(),
+        "--".into(),
+        "sh".into(),
+        "-c".into(),
+        PRINT_AFTER_THE_GATE.into(),
+        "sh".into(),
+        dir.path().into(),
+    ];
+    let null = File::open("/dev/null").expect("open /dev/null");
+    let (stdout_read, stdout_write) = pipe_files();
+    let (stderr_read, stderr_write) = pipe_files();
+    let pid = spawn_wrapper_short_of_descriptors(
+        &arguments,
+        &home,
+        &runtime,
+        [
+            null.as_raw_fd(),
+            stdout_write.as_raw_fd(),
+            stderr_write.as_raw_fd(),
+        ],
+        false,
+        limit,
+    );
+    let (stdout_fd, stderr_fd) = (stdout_read.as_raw_fd(), stderr_read.as_raw_fd());
+    let stdout = CaptureTask::from_reader(stdout_read, stdout_fd);
+    let stderr = CaptureTask::from_reader(stderr_read, stderr_fd);
+    drop((null, stdout_write, stderr_write));
+    // The session registers for reload before it reads the command's output.
+    stdout.wait_until(Duration::from_secs(10), |out| contains_bytes(out, b"ready"));
+    std::fs::write(
+        &config,
+        "rules:\n  - description: reloaded\n    regex: reloadedword\n    color: f#123456\n",
+    )
+    .expect("config with a rule");
+    let reload = std::process::Command::new(env!("CARGO_BIN_EXE_prismtty"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home)
+        .env("XDG_CONFIG_HOME", &home)
+        .env("PRISMTTY_RUNTIME_DIR", &runtime)
+        .arg("--reload")
+        .output()
+        .expect("the reload request runs");
+    assert!(
+        reload.status.success(),
+        "the reload request failed: {:?}",
+        String::from_utf8_lossy(&reload.stderr)
+    );
+    std::fs::write(dir.path().join("gate"), "").expect("open the gate");
+    stdout.wait_until(Duration::from_secs(10), |out| {
+        contains_bytes(&without_csi(out), b"reloadedword")
+    });
+    std::fs::write(dir.path().join("end"), "").expect("let the command end");
+    let status = wait_for_own_child(pid, Duration::from_secs(20))
+        .unwrap_or_else(|| panic!("limit {limit}: the wrapper did not exit"));
+    (
+        status,
+        completed_output(&stdout),
+        completed_output(&stderr),
+        reload.stdout,
+    )
+}
+
+// A reload works wherever the session registered for it. Registration is
+// optional and comes after everything else the session needs, so at the
+// lowest limit where a session off the terminal still registers it has just
+// the room registration took; a descriptor the session holds from then on
+// would make every reload fail with "Too many open files". The test finds
+// that limit instead of counting descriptors, and asks for a reload there
+// while the command runs.
+#[test]
+fn reload_works_at_the_lowest_descriptor_limit_that_registers_it() {
+    for limit in TIGHT_DESCRIPTOR_LIMIT..TIGHT_DESCRIPTOR_LIMIT + 32 {
+        let (status, stdout, stderr, reload) = ask_for_a_reload_short_of_descriptors(limit);
+        let report = format!(
+            "limit {limit}; wait status {status:#x}; stdout {:?}; stderr {:?}; reload {:?}",
+            String::from_utf8_lossy(&stdout),
+            String::from_utf8_lossy(&stderr),
+            String::from_utf8_lossy(&reload)
+        );
+        assert!(
+            libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 23,
+            "the command's status was lost: {report}"
+        );
+        if contains_bytes(&stderr, b"live reload disabled") {
+            continue;
+        }
+        assert_ne!(
+            limit, TIGHT_DESCRIPTOR_LIMIT,
+            "live reload was not disabled at the tight limit, so this is not the lowest limit \
+             that registers it: {report}"
+        );
+        assert!(
+            !contains_bytes(&stderr, b"reload ignored"),
+            "the session registered for reload but could not reload: {report}"
+        );
+        assert!(
+            contains_bytes(&stdout, b"mreloadedword"),
+            "the reloaded rule did not color the word: {report}"
+        );
+        return;
+    }
+    panic!("no limit registered the session for live reload");
 }
 
 /// Closing the outer terminal (a window close, or a dropped ssh link) hangs

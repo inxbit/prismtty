@@ -1441,12 +1441,10 @@ impl<R: Read, E: Read + AsRawFd> Read for ChildExitReader<R, E> {
 }
 
 /// The PTY master read as portable-pty's reader reads it, where EIO (every
-/// slave descriptor closed) is the end, from a descriptor of its own that
-/// [`ChildExitReader`] can also poll.
-#[cfg(target_os = "linux")]
+/// slave descriptor closed) is the end, from a descriptor of its own that the
+/// read loop, and on Linux [`ChildExitReader`], can also poll.
 struct MasterFile(std::fs::File);
 
-#[cfg(target_os = "linux")]
 impl Read for MasterFile {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         match self.0.read(buf) {
@@ -1456,29 +1454,17 @@ impl Read for MasterFile {
     }
 }
 
-/// The reader of the PTY master, and the descriptor it reads when that is
-/// needed to end at the child's exit: on Linux with a [`ChildExitNotice`], a
-/// duplicate of the master of its own, which costs the same one descriptor
-/// as portable-pty's reader; otherwise portable-pty's reader, as before.
-#[cfg(target_os = "linux")]
+/// The reader of the PTY master and the descriptor it reads: a duplicate of
+/// the master of its own, which costs the same one descriptor as
+/// portable-pty's reader. Off the terminal the read loop polls it to draw a
+/// held tail once the output is quiet; on Linux with a [`ChildExitNotice`],
+/// [`ChildExitReader`] polls it to end at the child's exit.
 fn master_reader(
     master: &dyn portable_pty::MasterPty,
-    child_exit: Option<&Arc<ChildExitNotice>>,
-) -> anyhow::Result<(Box<dyn Read + Send>, Option<RawFd>)> {
-    if child_exit.is_none() {
-        return Ok((master.try_clone_reader()?, None));
-    }
+) -> anyhow::Result<(Box<dyn Read + Send>, RawFd)> {
     let file = std::fs::File::from(dup_master_fd(master)?);
     let fd = file.as_raw_fd();
-    Ok((Box::new(MasterFile(file)), Some(fd)))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn master_reader(
-    master: &dyn portable_pty::MasterPty,
-    _child_exit: Option<&Arc<ChildExitNotice>>,
-) -> anyhow::Result<(Box<dyn Read + Send>, Option<RawFd>)> {
-    Ok((master.try_clone_reader()?, None))
+    Ok((Box::new(MasterFile(file)), fd))
 }
 
 /// Puts [`ChildExitReader`] in front of the master reader so that the session
@@ -1489,11 +1475,11 @@ fn master_reader(
 #[cfg(target_os = "linux")]
 fn end_reads_at_child_exit(
     reader: Box<dyn Read + Send>,
-    master: Option<RawFd>,
+    master: RawFd,
     child_exit: Option<Arc<ChildExitNotice>>,
     prepared: &mut PreparedSession<'_>,
 ) -> Box<dyn Read + Send> {
-    let (Some(master), Some(child_exit)) = (master, child_exit) else {
+    let Some(child_exit) = child_exit else {
         return reader;
     };
     let Ok((exit_read, exit_write)) = pipe_fds() else {
@@ -1524,7 +1510,7 @@ fn end_reads_at_child_exit(
 #[cfg(target_os = "macos")]
 fn end_reads_at_child_exit(
     reader: Box<dyn Read + Send>,
-    _master: Option<RawFd>,
+    _master: RawFd,
     child_exit: Option<Arc<ChildExitNotice>>,
     _prepared: &mut PreparedSession<'_>,
 ) -> Box<dyn Read + Send> {
@@ -1553,7 +1539,7 @@ fn end_reads_at_child_exit(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn end_reads_at_child_exit(
     reader: Box<dyn Read + Send>,
-    _master: Option<RawFd>,
+    _master: RawFd,
     _child_exit: Option<Arc<ChildExitNotice>>,
     _prepared: &mut PreparedSession<'_>,
 ) -> Box<dyn Read + Send> {
@@ -2498,11 +2484,7 @@ fn run_session(
         )?;
     }
 
-    let (reader, reader_fd) = cleanup_child_on_err(
-        master_reader(&*pair.master, child_exit.as_ref()),
-        &mut child,
-    )?;
-    let master_fd = pair.master.as_raw_fd();
+    let (reader, reader_fd) = cleanup_child_on_err(master_reader(&*pair.master), &mut child)?;
     let mut resize_watcher =
         cleanup_child_on_err(PtyResizeWatcher::start(pair.master), &mut child)?;
     let mut reader = end_reads_at_child_exit(reader, reader_fd, child_exit, &mut prepared);
@@ -2510,28 +2492,9 @@ fn run_session(
     // command have every file they need, so a tight limit disables reload
     // instead of preventing the command from starting.
     let reload_watcher = register_for_reload();
-    // Off the terminal the read loop polls a dup of the master too, to draw a
-    // held tail once the output is quiet. It is taken last, so that under a
-    // tight limit it never displaces the optional descriptors above; without
-    // it a held tail waits for more output. The resize watcher's thread owns
-    // the master by now and keeps it open while it runs, which is the whole
-    // session unless it fails.
-    let late_fd = if live_output {
-        None
-    } else {
-        master_fd.and_then(|fd| {
-            // SAFETY: F_DUPFD_CLOEXEC only reads `fd` and returns a fresh
-            // close-on-exec descriptor, or fails if `fd` is closed.
-            let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
-            // SAFETY: `duped` is a newly-created descriptor that nothing else
-            // owns.
-            (duped >= 0).then(|| unsafe { OwnedFd::from_raw_fd(duped) })
-        })
-    };
-    let idle_fd = pty_fd_owned
-        .as_ref()
-        .or(late_fd.as_ref())
-        .map(AsRawFd::as_raw_fd);
+    // Off the terminal the read loop polls the descriptor it reads, so that
+    // drawing a held tail once the output is quiet costs no descriptor.
+    let idle_fd = Some(pty_fd_owned.as_ref().map_or(reader_fd, AsRawFd::as_raw_fd));
     // Without a terminal on stdin nothing reaches the child through prismtty,
     // so there is no echo to wait for, and the highlight color must close
     // before each wait as in stdin mode (see `flush_before_wait`).
