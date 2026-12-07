@@ -120,6 +120,20 @@ All notable changes to PrismTTY are documented here.
   color or get a wrong one, and it keeps the colors in force when it is drawn,
   even when the next read selects another profile. Every version up to 1.6.9
   has the bug (1.6.9 measured, 0.2.1 read from its code).
+- A `--reload` made while a session was starting, after it had read its
+  config and before it finished registering, was not taken by that session,
+  which kept the rules it had read until the next request.
+  `Processes reloaded` still counted it when the session's pid file existed.
+  The gap runs from the config read to the end of registration: building the
+  rules, starting a wrapped command, and registering, which reads every entry
+  in `pids.d`. It grows with that number. The loss was reproduced only with
+  start-up slowed on purpose, with 200,000 entries in `pids.d`. A session now
+  notes the reload marker before it reads its config. It takes a request made
+  after that at its next output chunk. The first output chunk is still drawn
+  with the rules read at start. A request made while the runtime directory
+  did not exist yet, could not be used yet, or was replaced, is still missed.
+  Releases 1.3.0 to 1.6.9 have the bug (read from their code; 1.2.5 read the
+  config after it registered).
 
 ### Documentation
 
