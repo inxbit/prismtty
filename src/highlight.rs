@@ -2155,6 +2155,7 @@ fn neutralize_prompt_echo_source_sgr_on(
 
     remove_ranges.sort_unstable();
     remove_ranges.dedup();
+    keep_sgr_between_utf8_halves(input, previous_visible_tail, &mut remove_ranges);
     reset_positions.sort_unstable();
     reset_positions.dedup();
 
@@ -2452,6 +2453,55 @@ fn visible_byte_map_and_ansi_ranges(input: &[u8]) -> (Vec<VisibleByte>, Vec<Ansi
     }
 
     (visible, ansi_ranges)
+}
+
+/// Takes out of `ranges`, the sorted SGRs of `input` that a prompt echo is
+/// to lose, the last of each run of them that stand back to back when
+/// removing the whole run would join the bytes on its two sides: that SGR
+/// stays where it is, and the reset before the command is still written.
+/// On a terminal that reads UTF-8 the SGR ends a character cut short in
+/// front of it, and the byte after it starts afresh: without the SGR a lead
+/// byte and a byte from 80 to BF become one character, and `C2 9D` is an
+/// OSC. The end of the input counts as such a byte, since it is written
+/// before the next read is known. The bytes before a run at the start of
+/// the input are the end of `previous_visible_tail`, already written: a
+/// read cut inside an SGR writes the lead byte in front of it. The check
+/// ignores the controls written between those bytes and the run, the C0
+/// controls a removed SGR leaves and the off it may write, so it can keep
+/// an SGR whose removal would have joined nothing.
+fn keep_sgr_between_utf8_halves(
+    input: &[u8],
+    previous_visible_tail: &[u8],
+    ranges: &mut Vec<(usize, usize)>,
+) {
+    if !terminal_reads_utf8() {
+        return;
+    }
+    let mut run_start = None;
+    let mut idx = 0;
+    while idx < ranges.len() {
+        let (start, end) = ranges[idx];
+        let run = *run_start.get_or_insert(start);
+        if ranges.get(idx + 1).is_some_and(|next| next.0 == end) {
+            idx += 1;
+            continue;
+        }
+        run_start = None;
+        let before = [
+            &previous_visible_tail[previous_visible_tail.len().saturating_sub(3)..],
+            &input[run.saturating_sub(3)..run],
+        ]
+        .concat();
+        if incomplete_utf8_start(&before[before.len().saturating_sub(3)..]).is_some()
+            && input
+                .get(end)
+                .is_none_or(|byte| (0x80..=0xbf).contains(byte))
+        {
+            ranges.remove(idx);
+        } else {
+            idx += 1;
+        }
+    }
 }
 
 fn prompt_echo_source_sgr_leaves_active_style(input: &[u8], ranges: &[(usize, usize)]) -> bool {
@@ -10633,6 +10683,142 @@ rules:
                 "controls inside {source_sgr:02x?} were not kept: {output:02x?}"
             );
         }
+    }
+
+    /// Pushes each read to a fresh interactive stream, then finishes it.
+    fn interactive_reads(reads: &[&[u8]]) -> Vec<u8> {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut streaming = StreamingHighlighter::new_interactive(highlighter);
+        let mut output = Vec::new();
+        for read in reads {
+            output.extend(streaming.push(read));
+        }
+        output.extend(streaming.finish());
+        output
+    }
+
+    // On a terminal that reads UTF-8, an SGR between a character cut short
+    // and a byte that can go on with it keeps the two apart: the terminal
+    // shows the lead byte and the byte after the SGR each as an invalid
+    // byte. Taking the SGR out would make one character of them, and
+    // `C2 9D` is an OSC. Such an SGR stays where it is; the rest of the line
+    // is handled as before, the reset in front of the command included.
+    #[test]
+    fn prompt_echo_keeps_a_source_sgr_whose_removal_would_join_a_character() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+
+        for (input, expected) in [
+            // Where no character can form, the SGR is taken out as before.
+            (
+                b"% \xc2\x1b[4mx\n".as_slice(),
+                b"% \x1b[39m\xc2x\n".as_slice(),
+            ),
+            (b"% \xc2\xa9\x1b[4m\x9d\n", b"% \x1b[39m\xc2\xa9\x9d\n"),
+            (b"% x\x1b[4m\x9d\n", b"% \x1b[39mx\x9d\n"),
+            (b"router# \x1b[31mshow up", b"router# \x1b[39mshow up"),
+            (b"R# \x1bP\x18\x1b[31mshow", b"R# \x1bP\x18\x1b[39mshow"),
+            (
+                b"host# show \x1b[3\n1mrun\n\x1b[0mnext\n",
+                b"host# \x1b[39mshow \nrun\n\x1b[0mnext\n",
+            ),
+            // The OSC 52 of the finding, and a CSI.
+            (
+                b"% \xc2\x1b[4m\x9d52;c;QUJD\x07\n",
+                b"% \x1b[39m\xc2\x1b[4m\x9d52;c;QUJD\x07\n",
+            ),
+            (
+                b"R1# \xc2\x1b[1m\x9b2J\n",
+                b"R1# \x1b[39m\xc2\x1b[1m\x9b2J\n",
+            ),
+            // Not a control, still another character.
+            (b"% \xc3\x1b[4m\xa9x\n", b"% \x1b[39m\xc3\x1b[4m\xa9x\n"),
+            // Several SGRs in a row: the last stays between the two sides.
+            (
+                b"% \xc2\x1b[4m\x1b[1m\x9d52;c;QUJD\x07\n",
+                b"% \x1b[39m\xc2\x1b[1m\x9d52;c;QUJD\x07\n",
+            ),
+            (
+                b"% \xc2\x1b[31m\x1b[4m\x1b[1m\x9b2J\n",
+                b"% \x1b[39m\xc2\x1b[1m\x9b2J\n",
+            ),
+        ] {
+            let output = interactive_reads(&[input]);
+            assert_eq!(output, expected, "{input:02x?} gave {output:02x?}");
+        }
+
+        // A 2, 3 and 4 byte character cut at every position, U+009D among
+        // them: the SGR between the two parts stays.
+        for character in [
+            b"\xc2\x9d".as_slice(),
+            "\u{e9}".as_bytes(),
+            "\u{20ac}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+        ] {
+            for cut in 1..character.len() {
+                let line = [&character[..cut], b"\x1b[4m", &character[cut..], b"x\r\n"].concat();
+                let input = [b"% ".as_slice(), &line].concat();
+                let expected = [b"% \x1b[39m".as_slice(), &line].concat();
+                let output = interactive_reads(&[&input]);
+                assert_eq!(output, expected, "{input:02x?} gave {output:02x?}");
+            }
+        }
+
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // The lead byte, the SGR and the byte after it can come in different
+    // reads. A read that ends with the SGR is written before the next byte is
+    // known, so the SGR stays there too, and so it does after a lead byte
+    // already written.
+    #[test]
+    fn prompt_echo_keeps_a_joining_source_sgr_across_reads() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+
+        let reset_first: &[u8] = b"% \x1b[39m\xc2\x1b[4m\x9d52;c;QUJD\x07\n";
+        for (reads, expected) in [
+            (
+                [b"% \xc2".as_slice(), b"\x1b[4m\x9d52;c;QUJD\x07\n"].as_slice(),
+                reset_first,
+            ),
+            (&[b"% \xc2\x1b[4m", b"\x9d52;c;QUJD\x07\n"], reset_first),
+            (
+                &[b"% \xc2", b"\x1b[4m", b"\x9d52;c;QUJD\x07\n"],
+                reset_first,
+            ),
+            // The lead byte goes out with the first read, the reset then
+            // stands before the command's next byte.
+            (
+                &[b"% \xc2\x1b[4", b"m\x9d52;c;QUJD\x07\n"],
+                b"% \xc2\x1b[4m\x1b[39m\x9d52;c;QUJD\x07\n",
+            ),
+        ] {
+            let output = interactive_reads(reads);
+            assert_eq!(output, expected, "{reads:02x?} gave {output:02x?}");
+        }
+
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // Where the terminal reads 8-bit bytes, a raw `9D` is a control of its
+    // own whatever stands before it, so nothing changes: the bytes are
+    // 1.6.10's.
+    #[test]
+    fn prompt_echo_sgr_removal_is_unchanged_where_the_terminal_reads_8_bit_bytes() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+
+        for (input, expected) in [
+            (
+                b"% \xc2\x1b[4m\x9d52;c;QUJD\x07\n".as_slice(),
+                b"% \x1b[39m\xc2\x9d52;c;QUJD\x07\n".as_slice(),
+            ),
+            (b"% \xc3\x1b[4m\xa9x\n", b"% \x1b[39m\xc3\xa9x\n"),
+        ] {
+            let output = interactive_reads(&[input]);
+            assert_eq!(output, expected, "{input:02x?} gave {output:02x?}");
+        }
+
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
     #[test]

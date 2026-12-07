@@ -1832,6 +1832,33 @@ fn pty_reads_after_a_stray_byte_under_sanitize_follow_the_locale() {
     }
 }
 
+/// On a terminal that reads UTF-8, a color after a prompt that stands
+/// between a lead byte and a byte that can go on with it stays: taken out,
+/// it would join `C2` and `9D` into U+009D, an OSC that makes the device's
+/// text a clipboard write. Where the terminal reads 8-bit bytes the raw `9D`
+/// is already the OSC, and the bytes are 1.6.10's.
+#[test]
+fn pty_a_prompt_color_between_the_bytes_of_a_character_stays() {
+    let line: &[u8] = b"% \xc2\x1b[4m\x9d52;c;QUJD\x07\r\n";
+    for reads in [&[line][..], &[b"% \xc2\x1b[4m", b"\x9d52;c;QUJD\x07\r\n"]] {
+        let run = pty_reads_in("en_US.UTF-8", 5, 40, &[], reads);
+        assert_eq!(
+            run.renders,
+            b"% \x1b[39m\xc2\x1b[4m\x9d52;c;QUJD\x07\r\n",
+            "{} reads: {:?}",
+            reads.len(),
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
+    let run = pty_reads_in("C", 5, 40, &[], &[line]);
+    assert_eq!(
+        run.renders,
+        b"% \x1b[39m\xc2\x9d52;c;QUJD\x07\r\n",
+        "C: {:?}",
+        String::from_utf8_lossy(&run.renders)
+    );
+}
+
 /// With `--local-echo` PrismTTY writes typed bytes to the terminal outside
 /// the highlighter, where the guard does not see them, so no read is
 /// promoted in that session.

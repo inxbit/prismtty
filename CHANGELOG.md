@@ -30,6 +30,21 @@ All notable changes to PrismTTY are documented here.
   the bug (1.2.5, 1.3.0, 1.3.10, 1.5.2, 1.6.9 and 1.6.10 run, the others read
   from their code); versions back to 1.0.12 drop the carry the same way and
   were not run.
+- On a terminal, in a UTF-8 locale and without `--strip-ansi`, PrismTTY takes
+  a device's color out of the command it echoes after a prompt. When that
+  color stood between a character cut short and a byte that could go on with
+  it, taking it out made one character of the bytes on its two sides, a
+  character the device never sent. Without `--sanitize`, which drops a lone
+  `C2`, a `C2` and a raw `9D` became U+009D, which opens an OSC string, so
+  device text such as `52;c;QUJD` followed by BEL reached the terminal as an
+  OSC 52 clipboard write, and `C2` and `9B` became a CSI; with or without it,
+  `E2 80` and `AE` became U+202E, a right-to-left override, and `C3` and `A9`
+  became U+00E9. Such a color now stays where it is, also when the bytes come
+  in different reads, so from there the device's style stays on until the
+  device ends it, as on a line without a prompt; the foreground is still reset
+  before the command. Output to a pipe and the C locale are unchanged.
+  Versions 1.6.9 and 1.6.10 have the bug (both measured); earlier versions
+  take the color out the same way and likely have it too (not measured).
 
 ## 1.6.10 - 2026-12-07
 
