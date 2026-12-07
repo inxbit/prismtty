@@ -682,6 +682,7 @@ fn an_address_after_escapes_is_held_only_when_one_read_would_color_it() {
     );
     let key_v6 = concat!("x:\x1b[2~", "2001:db8::1 y\n");
     let two_escapes = concat!("x \x1b[0m\x1b[K", "2001:db8::1 y\n");
+    let key_after_reset = concat!("x \x1b[0m\x1b[2~", "2001:db8::1 y\n");
     // One read draws these addresses plain: a `:` comes before the escapes.
     // Only a cut that leaves that `:` in an earlier read colors them, as
     // the token split did before addresses were held.
@@ -698,23 +699,28 @@ fn an_address_after_escapes_is_held_only_when_one_read_would_color_it() {
             );
         }
     }
-    // A blank before the escapes: the address is held whole and drawn as in
-    // one read, except at the cut right after its first colon.
-    for interactive in [false, true] {
-        assert_eq!(
-            cuts_that_change_the_drawing(generic, interactive, two_escapes),
-            ["x \x1b[0m\x1b[K2001:".len()],
-            "interactive {interactive}"
-        );
+    // A blank before the escapes, however many they are: the address is held
+    // whole and drawn as in one read, except at the cut right after its
+    // first colon.
+    for line in [two_escapes, key_after_reset] {
+        for interactive in [false, true] {
+            assert_eq!(
+                cuts_that_change_the_drawing(generic, interactive, line),
+                [line.find(':').expect("an address") + 1],
+                "{line:?}, interactive {interactive}"
+            );
+        }
     }
-    // One read colors an address after `/` or `-`: the address rules let
-    // those two come before one. So after them the address is held too.
-    for mark in ["/", "-"] {
-        let line = format!("x{mark}\x1b[2~{} y\n", "2001:db8::1");
+    // One read colors an address after `/`, `-` or `%`: the address rules
+    // let those three come before one. So after them the address is held
+    // too. (`x%` at the end of a read is a prompt on a terminal, so the `%`
+    // stands after a blank here.)
+    for before in ["x/", "x-", "a %"] {
+        let line = format!("{before}\x1b[2~{} y\n", "2001:db8::1");
         for interactive in [false, true] {
             assert_eq!(
                 cuts_that_change_the_drawing(generic, interactive, &line),
-                ["x/\x1b[2~2001:".len()],
+                [format!("{before}\x1b[2~2001:").len()],
                 "{line:?}, interactive {interactive}"
             );
         }
@@ -3114,6 +3120,11 @@ fn output_that_only_looks_like_a_prompt_keeps_its_colors_wherever_a_read_ends() 
             Some(72..=72),
         ),
         (
+            "5 packets transmitted, 5 packets received, 0.0% packet loss\n",
+            None,
+            None,
+        ),
+        (
             "Receiving objects:  45% (450/1000) from 192.0.2.1 done\n",
             None,
             None,
@@ -3267,6 +3278,7 @@ fn a_command_typed_at_a_percent_prompt_is_written_at_once() {
         "host% ",
         "% ",
         "root@r1:RE:0% ",
+        "host:2024:% ",
         "host%",
         "user@host:~%",
         "[user@host ~]%",

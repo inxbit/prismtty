@@ -2537,14 +2537,13 @@ fn percent_ends_prompt(line: &[u8], end: usize, after: &[u8]) -> bool {
         && word
             .iter()
             .all(|byte| byte.is_ascii_digit() || *byte == b'.');
-    // Hex digits, colons and dots with two colons or more.
-    let address = before
+    // Hex digits and colons, two colons or more, ending as an address ends.
+    let address = &before[before
         .iter()
-        .rev()
-        .take_while(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
-        .filter(|byte| **byte == b':')
-        .count()
-        >= 2;
+        .rposition(|byte| !(byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.')))
+        .map_or(0, |idx| idx + 1)..];
+    let address = address.iter().filter(|byte| **byte == b':').count() >= 2
+        && (address.ends_with(b"::") || address.last().is_some_and(u8::is_ascii_hexdigit));
     if number || address {
         return false;
     }
@@ -6004,8 +6003,9 @@ fn address_tail_start(chunk: &AnsiChunk) -> Option<usize> {
     // after it. Escapes are no text: one read sees the byte before the
     // escapes that end where the address starts (`x:ESC[2~`, or grep's
     // `ESC[01;31mESC[K`) right left of the address, the next read would not,
-    // so a member byte there keeps the address from being held. One read
-    // colors an address after `/`, `-` or `%`, so those do not.
+    // so a member byte there keeps the address from being held. The generic
+    // address rules color an address after `/`, `-` or `%` in one read, so
+    // those do not.
     let mut offset = 0;
     let mut escapes_from = None;
     for token in &chunk.tokens {

@@ -324,11 +324,11 @@ and port, a syslog tag, a prompt) or that span blanks can still lose their
 color where a read ends. On a terminal, a line can also lose its colors from
 one read to its end when what has arrived of it looks like a prompt followed
 by a typed command: text from the start of the line up to a `#`, `>` or `$`,
-or up to a `%` that follows no number or IPv6 address and has a blank after
-it, or that follows a name and has a lowercase letter after it or ends what
-has arrived, then more text, as in `interface Gi0/1 # uplink`,
+or up to a `%` that follows no number and no IPv6 or MAC address and either
+has a blank after it, or follows a name and has a lowercase letter after it
+or ends what has arrived, then more text, as in `interface Gi0/1 # uplink`,
 `% Invalid input`, `/caf%c3%a9`, or `/caf%C3%A9` when a read ends just after
-its first `%`.
+its first `%` or inside the word after it.
 
 Use stdin mode for noninteractive output from files or pipes:
 
