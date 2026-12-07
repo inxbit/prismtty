@@ -27,8 +27,9 @@ The lines are colored only when all of these hold:
   counts too. Without
   its trailing spaces the text must end in `>`, `#`, `$` or `%`, or in a
   Unicode prompt mark such as `❯`, among the other conditions in
-  `looks_like_prompt_tail`. A number followed by `%`, such as `50% `, does
-  not count.
+  `looks_like_prompt_tail`. A `%` does not count after a digit, or after a
+  run of hex digits, colons and dots with two colons or more that ends in a
+  hex digit or `::`, so `50% `, `r1% ` and `2001:db8::a%` do not count.
 - PrismTTY follows the cursor's column on that line, on a terminal of the
   width it read, while the column is certain. A carriage return, or `CSI G`
   with a count it can read, makes it certain, and `CSI C` and `CSI D` keep

@@ -449,6 +449,28 @@ fn cuts_that_change_the_drawing(profiles: &[&str], interactive: bool, line: &str
         .collect()
 }
 
+/// The pairs of cut positions inside `line` at which three reads draw it
+/// differently from one read.
+fn cut_pairs_that_change_the_drawing(
+    profiles: &[&str],
+    interactive: bool,
+    line: &str,
+) -> Vec<(usize, usize)> {
+    let highlighter = builtin_highlighter(profiles);
+    let bytes = line.as_bytes();
+    let whole = drawn(&streamed(&highlighter, interactive, &[bytes])).cells;
+    let mut pairs = Vec::new();
+    for first in 1..bytes.len() {
+        for second in first + 1..bytes.len() {
+            let reads = [&bytes[..first], &bytes[first..second], &bytes[second..]];
+            if drawn(&streamed(&highlighter, interactive, &reads)).cells != whole {
+                pairs.push((first, second));
+            }
+        }
+    }
+    pairs
+}
+
 /// The cut positions inside `line` at which two reads draw a character in a
 /// color that neither one read nor `line` itself gives it.
 fn cuts_that_add_a_color(profiles: &[&str], interactive: bool, line: &str) -> Vec<usize> {
@@ -512,12 +534,15 @@ fn an_address_cut_by_a_read_is_drawn_as_in_one_read() {
             );
         }
     }
-    // On a terminal a partial line with `%` in it is taken for a prompt and
-    // its command, whatever the read cut.
-    assert_eq!(
-        cuts_that_change_the_drawing(generic, false, &zone),
-        ["nh fe80:".len()]
-    );
+    // A `%` with no blank after it ends no prompt, so on a terminal too the
+    // scoped address is not taken for a prompt and its command.
+    for interactive in [false, true] {
+        assert_eq!(
+            cuts_that_change_the_drawing(generic, interactive, &zone),
+            ["nh fe80:".len()],
+            "interactive {interactive}"
+        );
+    }
     // Text that one read draws plain is drawn plain at every cut too.
     for line in ["a :::: b\n", "12:34:56:78 y\n", "x00:00:5e:00:53:01 y\n"] {
         for interactive in [false, true] {
@@ -532,8 +557,8 @@ fn an_address_cut_by_a_read_is_drawn_as_in_one_read() {
     // plain: the `:` before the escapes fails the MAC rule's left guard. A
     // cut that leaves that `:` in an earlier read than the first group colors
     // it, as it did before this change (cuts 2 to 15). No other cut does: the
-    // byte right before `ESC[K` is a letter (the `m` of `ESC[01;31m`), so the
-    // address is not kept back whole.
+    // `:` right before the two escapes keeps the address from being held
+    // whole.
     let grep = "2:\x1b[01;31m\x1b[K00:00:5e:00:53:01\x1b[m\x1b[K up\n";
     for interactive in [false, true] {
         assert_eq!(
@@ -628,11 +653,78 @@ fn a_read_that_ends_inside_an_address_keeps_it_for_the_next_read() {
             );
         }
     }
+    // A `%` with no blank after it ends no prompt, so on a terminal too the
+    // scoped address is held, not written as a prompt and its command.
     let line = format!("x {zone}");
-    assert_eq!(writes_without_rules(false, &[&line]), ["x ", &zone]);
-    // On a terminal a partial line with `%` in it is taken for a prompt and
-    // its command, and written at once.
-    assert_eq!(writes_without_rules(true, &[&line]), [&line, ""]);
+    for interactive in [false, true] {
+        assert_eq!(
+            writes_without_rules(interactive, &[&line]),
+            ["x ", &zone],
+            "interactive {interactive}"
+        );
+    }
+}
+
+// Escapes are no text. One read sees the byte before the escapes that end
+// where an address starts right left of the address; an address held for
+// the next read would not have it there. So the address is held only when
+// that byte is no address byte, also when the last escape ends in a byte
+// that is none (`ESC[2~`, an OSC 8 link) and when two escapes come in a row
+// (`ESC[0mESC[K`, which grep writes before every match).
+#[test]
+fn an_address_after_escapes_is_held_only_when_one_read_would_color_it() {
+    let generic = ["generic"].as_slice();
+    // Built from parts: the privacy scan refuses these address literals.
+    let link_mac = concat!(
+        "x:\x1b]8;;http://h\x1b\\",
+        "00:00:5e:00:53:01",
+        "\x1b]8;;\x1b\\ y\n"
+    );
+    let key_v6 = concat!("x:\x1b[2~", "2001:db8::1 y\n");
+    let two_escapes = concat!("x \x1b[0m\x1b[K", "2001:db8::1 y\n");
+    let key_after_reset = concat!("x \x1b[0m\x1b[2~", "2001:db8::1 y\n");
+    // One read draws these addresses plain: a `:` comes before the escapes.
+    // Only a cut that leaves that `:` in an earlier read colors them, as
+    // the token split did before addresses were held.
+    for (line, cuts) in [
+        ("x:\x1b[2~00:00:5e:00:53:01 y\n", 2..=8),
+        (link_mac, 2..=19),
+        (key_v6, 2..=14),
+    ] {
+        for interactive in [false, true] {
+            assert_eq!(
+                cuts_that_add_a_color(generic, interactive, line),
+                cuts.clone().collect::<Vec<_>>(),
+                "{line:?}, interactive {interactive}"
+            );
+        }
+    }
+    // A blank before the escapes, however many they are: the address is held
+    // whole and drawn as in one read, except at the cut right after its
+    // first colon.
+    for line in [two_escapes, key_after_reset] {
+        for interactive in [false, true] {
+            assert_eq!(
+                cuts_that_change_the_drawing(generic, interactive, line),
+                [line.find(':').expect("an address") + 1],
+                "{line:?}, interactive {interactive}"
+            );
+        }
+    }
+    // One read colors an address after `/`, `-` or `%`: the address rules
+    // let those three come before one. So after them the address is held
+    // too. (`x%` at the end of a read is a prompt on a terminal, so the `%`
+    // stands after a blank here.)
+    for before in ["x/", "x-", "a %"] {
+        let line = format!("{before}\x1b[2~{} y\n", "2001:db8::1");
+        for interactive in [false, true] {
+            assert_eq!(
+                cuts_that_change_the_drawing(generic, interactive, &line),
+                [format!("{before}\x1b[2~2001:").len()],
+                "{line:?}, interactive {interactive}"
+            );
+        }
+    }
 }
 
 // The end of input draws a held address whole, in its color.
@@ -2962,6 +3054,262 @@ fn interactive_streaming_highlights_complete_lf_lines_with_prompt_like_prefixes(
     );
     assert!(lf_output.contains("m%LINK-3-UPDOWN"), "{lf_output:?}");
     assert!(lf_output.contains("m192.0.2.1"), "{lf_output:?}");
+}
+
+// A read can end anywhere in a line. On a terminal, what is already written
+// of the line decides whether a read that goes on it starts a prompt and a
+// typed command: a prompt starts where its line starts. And a `%` ends a
+// prompt only before a blank, or right after a name before a lowercase
+// letter or the end of what is written, and not after a number or an IPv6
+// address. So a syslog tag (`r1 %LINK-3-UPDOWN:`), the zone of a scoped
+// address (`%en0`) and a percentage (`0% packet loss`) keep their colors
+// wherever the reads end: the cuts that draw a line unlike one read are the
+// ones a file gets, inside a colored word. `%C3` in a URL keeps them unless
+// the written text ends right after the `%` (a read that ends there, or in
+// the `C3` held as the start of an address). Text before a `#`, `>` or `$`
+// in the middle of a line, or before a `%` and a lowercase letter, is still
+// taken for a prompt when a read ends after it (the last five lines).
+#[test]
+fn output_that_only_looks_like_a_prompt_keeps_its_colors_wherever_a_read_ends() {
+    let generic = ["generic"].as_slice();
+    // Built from parts: the privacy scan refuses these address literals.
+    let ping = format!(
+        "64 bytes from {}%en0: icmp_seq=0 hlim=64 time=0.123 ms\n",
+        "fe80::1"
+    );
+    let colored_ping = format!(
+        "64 bytes from {}%en0: icmp_seq=0 hlim=64 time=\x1b[33m0.1\x1b[0m ms\n",
+        "fe80::1"
+    );
+    let ifconfig = format!(
+        "\tinet6 {}%en0 prefixlen 64 \x1b[32msecured\x1b[0m\n",
+        "fe80::1"
+    );
+    let check_mark = format!(
+        "\u{2713} inet6 {}%en0 prefixlen 64 \x1b[32msecured\x1b[0m\n",
+        "fe80::1"
+    );
+    for (line, file, terminal) in [
+        (
+            "Dec  6 12:34:56 r1 %LINK-3-UPDOWN: Interface Gi0/1, changed state to down\n",
+            Some(20..=33),
+            Some(20..=33),
+        ),
+        (
+            "2026 Dec  6 12:34:56 N9K %ETHPORT-5-IF_DOWN_LINK_FAILURE: Interface Ethernet1/1 is down (Link failure)\n",
+            Some(26..=56),
+            Some(26..=56),
+        ),
+        (
+            "Dec  6 12:34:56  r1 mib2d[1234]: SNMP_TRAP_LINK_DOWN: ifIndex 512, ifName ge-0/0/0\n",
+            None,
+            None,
+        ),
+        (
+            "date=2026-12-06 time=12:34:56 devname=\"FGT01\" level=\"warning\" msg=\"peer 192.0.2.1 down\"\n",
+            None,
+            None,
+        ),
+        (&ping, Some(19..=19), Some(19..=19)),
+        (&colored_ping, Some(19..=19), Some(19..=19)),
+        (&ifconfig, Some(12..=12), Some(12..=12)),
+        (&check_mark, Some(15..=15), Some(15..=15)),
+        (
+            "5 packets transmitted, 5 received, 0% packet loss, time 4005ms rtt 2001:db8::1 down\n",
+            Some(72..=72),
+            Some(72..=72),
+        ),
+        (
+            "5 packets transmitted, 5 packets received, 0.0% packet loss\n",
+            None,
+            None,
+        ),
+        (
+            "Receiving objects:  45% (450/1000) from 192.0.2.1 done\n",
+            None,
+            None,
+        ),
+        (
+            "GET /caf%C3%A9/menu from 192.0.2.1 down\n",
+            None,
+            Some(9..=11),
+        ),
+        (
+            "avg-cpu:  %user   %nice %system 192.0.2.1 down\n",
+            None,
+            None,
+        ),
+        (
+            "\u{2713} peer 192.0.2.1 # uplink 2001:db8::1 up\n",
+            Some(33..=33),
+            Some(33..=33),
+        ),
+        (
+            "Copying image [##########          ] 50% done 2001:db8::1\n",
+            Some(51..=51),
+            Some(16..=57),
+        ),
+        (
+            "interface Gi0/1 # uplink to 192.0.2.1 is down\n",
+            None,
+            Some(17..=45),
+        ),
+        (
+            "peer 192.0.2.1 down > retry 2001:db8::1 up\n",
+            Some(33..=33),
+            Some(21..=42),
+        ),
+        ("cost down $5 up 192.0.2.1\n", None, Some(11..=25)),
+        (
+            "GET /caf%c3%a9/menu from 192.0.2.1 down\n",
+            None,
+            Some(9..=39),
+        ),
+    ] {
+        for (interactive, expected) in [(false, file), (true, terminal)] {
+            assert_eq!(
+                cuts_that_change_the_drawing(generic, interactive, line),
+                expected.into_iter().flatten().collect::<Vec<_>>(),
+                "{line:?}, interactive {interactive}"
+            );
+        }
+    }
+    // Three reads draw a line unlike one read exactly when one of the two
+    // cuts does so alone. A read that starts after `TAB inet6 ` or after a
+    // check mark goes on a line that is no prompt.
+    for (line, cuts) in [
+        (
+            "Dec  6 12:34:56 r1 %LINK-3-UPDOWN: Interface Gi0/1, changed state to down\n",
+            20..=33,
+        ),
+        (colored_ping.as_str(), 19..=19),
+        (ifconfig.as_str(), 12..=12),
+        (check_mark.as_str(), 15..=15),
+        ("\u{2713} peer 192.0.2.1 # uplink 2001:db8::1 up\n", 33..=33),
+    ] {
+        let expected: Vec<(usize, usize)> = (1..line.len())
+            .flat_map(|first| (first + 1..line.len()).map(move |second| (first, second)))
+            .filter(|(first, second)| cuts.contains(first) || cuts.contains(second))
+            .collect();
+        assert_eq!(
+            cut_pairs_that_change_the_drawing(generic, true, line),
+            expected,
+            "{line:?}"
+        );
+    }
+}
+
+// Program colors are the program's: with no rules, a terminal gets every
+// byte as it came, wherever the reads end. A read that ended after
+// `fe80::1%` made the rest of the line look like a command typed at a
+// prompt, and its yellow `ESC[33m` was taken off.
+#[test]
+fn without_rules_a_terminal_gets_program_output_as_it_came_wherever_reads_end() {
+    // Built from parts: the privacy scan refuses these address literals.
+    let ping_head = format!("64 bytes from {}%en0: icmp_seq=0 hlim=64 time=", "fe80::1");
+    let colored_ping = format!("{ping_head}\x1b[33m0.1\x1b[0m ms\n");
+    assert_eq!(
+        writes_without_rules(true, &[&format!("{ping_head}\x1b[33m"), "0.1\x1b[0m ms\n"]).concat(),
+        colored_ping
+    );
+    let ifconfig = format!(
+        "\tinet6 {}%en0 prefixlen 64 \x1b[32msecured\x1b[0m\n",
+        "fe80::1"
+    );
+    let check_mark = format!(
+        "\u{2713} inet6 {}%en0 prefixlen 64 \x1b[32msecured\x1b[0m\n",
+        "fe80::1"
+    );
+    let highlighter =
+        Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+    for line in [
+        colored_ping.as_str(),
+        &ifconfig,
+        &check_mark,
+        "\x1b[0m\x1b[01;34mdir\x1b[0m  file.txt  \x1b[01;32mrun.sh\x1b[0m\n",
+        "Dec  6 12:34:56 r1 %LINK-3-UPDOWN: Interface Gi0/1, \x1b[31mdown\x1b[0m\n",
+    ] {
+        let bytes = line.as_bytes();
+        for interactive in [false, true] {
+            for first in 1..bytes.len() {
+                for second in first + 1..=bytes.len() {
+                    let reads = [&bytes[..first], &bytes[first..second], &bytes[second..]];
+                    assert_eq!(
+                        String::from_utf8_lossy(&streamed(&highlighter, interactive, &reads)),
+                        line,
+                        "cuts {first} and {second}, interactive {interactive}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+// A prompt starts where its line starts, also for the color a program set
+// on the command typed at it. The first read ends inside the first line, so
+// the second read starts inside `r1# up`, which is output, and the prompt
+// comes only after the line end: `r1`, three columns back, `% `. The color on
+// `ls` is taken off as in one read, whether the line ends in CR LF or LF.
+#[test]
+fn a_prompt_on_the_line_after_a_cut_line_is_read_as_in_one_read() {
+    for line_end in ["\r\n", "\n"] {
+        let reads = ["\tr", &format!("1# up{line_end}r1\x1b[3D% \x1b[33mls")];
+        let whole = writes_without_rules(true, &[&reads.concat()]).concat();
+        assert!(whole.ends_with("% \x1b[39mls"), "{whole:?}");
+        assert_eq!(
+            writes_without_rules(true, &reads).concat(),
+            whole,
+            "{line_end:?}"
+        );
+    }
+}
+
+// A `%` ends a prompt when a blank follows it, or right after a name when a
+// lowercase letter or nothing yet follows it: the macOS zsh prompt, csh's
+// `host% ` and `% `, the Junos shell, and prompts with no blank. A command
+// typed at one, also after a read that ends right after the `%`, and a
+// redraw of its line are written at once and as they came, whatever the
+// command starts with.
+#[test]
+fn a_command_typed_at_a_percent_prompt_is_written_at_once() {
+    for prompt in [
+        "user@host src % ",
+        "user@host ~ % ",
+        "host% ",
+        "% ",
+        "root@r1:RE:0% ",
+        "host:2024:% ",
+        "host%",
+        "user@host:~%",
+        "[user@host ~]%",
+    ] {
+        let cut = prompt.find('%').expect("a percent prompt") + 1;
+        for reads in [vec![prompt], vec![&prompt[..cut], &prompt[cut..]]] {
+            for command in [
+                "ping 2001:db8::1 up",
+                "./run 2001:db8::1",
+                "Make 2001:db8::1",
+            ] {
+                let mut streaming = new_interactive_streaming(builtin_highlighter(&["generic"]));
+                let written: String = reads.iter().map(|read| streaming.push_str(read)).collect();
+                assert_eq!(written, prompt, "{reads:?}");
+                for typed in [&command[..1], &command[1..4], &command[4..]] {
+                    assert_eq!(streaming.push_str(typed), typed, "{reads:?} {command:?}");
+                }
+                for redraw in [
+                    format!("\r{prompt}{command}"),
+                    format!("\r\x1b[K{prompt}{command}"),
+                    format!(
+                        "\r\x1b[K{prompt}\x1b[32m{}\x1b[39m{}",
+                        &command[..4],
+                        &command[4..]
+                    ),
+                ] {
+                    assert_eq!(streaming.push_str(&redraw), redraw, "{reads:?} {command:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
