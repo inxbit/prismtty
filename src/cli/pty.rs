@@ -2457,11 +2457,6 @@ fn run_session(
     } else {
         None
     };
-    let idle_fd = pty_fd_owned.as_ref().map(AsRawFd::as_raw_fd);
-    // Without a terminal on stdin nothing reaches the child through prismtty,
-    // so there is no echo to wait for, and the highlight color must close
-    // before each wait as in stdin mode (see `flush_before_wait`).
-    let pty_fd = idle_fd.filter(|_| interactive);
 
     // Records bytes forwarded to the child so the highlight loop can recognise
     // their echo: it surfaces a buffered trailing token on idle only when the
@@ -2507,6 +2502,7 @@ fn run_session(
         master_reader(&*pair.master, child_exit.as_ref()),
         &mut child,
     )?;
+    let master_fd = pair.master.as_raw_fd();
     let mut resize_watcher =
         cleanup_child_on_err(PtyResizeWatcher::start(pair.master), &mut child)?;
     let mut reader = end_reads_at_child_exit(reader, reader_fd, child_exit, &mut prepared);
@@ -2514,6 +2510,32 @@ fn run_session(
     // command have every file they need, so a tight limit disables reload
     // instead of preventing the command from starting.
     let reload_watcher = register_for_reload();
+    // Off the terminal the read loop polls a dup of the master too, to draw a
+    // held tail once the output is quiet. It is taken last, so that under a
+    // tight limit it never displaces the optional descriptors above; without
+    // it a held tail waits for more output. The resize watcher's thread owns
+    // the master by now and keeps it open while it runs, which is the whole
+    // session unless it fails.
+    let late_fd = if live_output {
+        None
+    } else {
+        master_fd.and_then(|fd| {
+            // SAFETY: F_DUPFD_CLOEXEC only reads `fd` and returns a fresh
+            // close-on-exec descriptor, or fails if `fd` is closed.
+            let duped = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+            // SAFETY: `duped` is a newly-created descriptor that nothing else
+            // owns.
+            (duped >= 0).then(|| unsafe { OwnedFd::from_raw_fd(duped) })
+        })
+    };
+    let idle_fd = pty_fd_owned
+        .as_ref()
+        .or(late_fd.as_ref())
+        .map(AsRawFd::as_raw_fd);
+    // Without a terminal on stdin nothing reaches the child through prismtty,
+    // so there is no echo to wait for, and the highlight color must close
+    // before each wait as in stdin mode (see `flush_before_wait`).
+    let pty_fd = idle_fd.filter(|_| interactive);
 
     let mut stdout = WaitWhenWouldBlock {
         inner: io::stdout(),
@@ -2529,6 +2551,7 @@ fn run_session(
             idle_fd,
             recent_input: Some(recent_input),
             terminal: idle_fd
+                .filter(|_| live_output)
                 .zip(
                     child
                         .process_id()

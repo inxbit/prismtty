@@ -326,6 +326,122 @@ fn stdin_mode_waits_for_input_on_a_nonblocking_stdin() {
     assert_eq!(String::from_utf8_lossy(&output.stdout), "late input\n");
 }
 
+/// Runs `program` with `args` in a scratch home, stdin and stdout pipes,
+/// writes `input` and waits up to 10 s for `prompt` on its output, as a
+/// program that drives a device through PrismTTY would. Then it writes
+/// `answer`, closes stdin, and returns whether the prompt came in time and
+/// everything written, without colors.
+fn prompt_seen_through_pipes(
+    program: &str,
+    args: &[&str],
+    input: &[u8],
+    prompt: &[u8],
+    answer: &[u8],
+) -> (bool, Vec<u8>) {
+    use std::io::Read;
+    use std::time::Instant;
+
+    let home = tempfile::tempdir().expect("scratch home");
+    let config = home.path().join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin(program))
+        .env("HOME", home.path())
+        .env("XDG_CONFIG_HOME", home.path().join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", home.path().join("runtime"))
+        .arg("--config")
+        .arg(&config)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("prismtty starts");
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    stdin.write_all(input).expect("input writes");
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let (chunks, received) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut buffer = [0_u8; 4096];
+        while let Ok(read @ 1..) = stdout.read(&mut buffer) {
+            if chunks.send(buffer[..read].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    let shown = |output: &[u8]| {
+        prismtty::highlight::strip_ansi(output)
+            .windows(prompt.len())
+            .any(|window| window == prompt)
+    };
+    // The prompt is due 250 ms after it was written; without the quiet
+    // release it never comes before the answer, however long this waits.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut output = Vec::new();
+    while !shown(&output) {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        match received.recv_timeout(left) {
+            Ok(chunk) => output.extend(chunk),
+            Err(_) => break,
+        }
+    }
+    let seen = shown(&output);
+    stdin.write_all(answer).expect("answer writes");
+    drop(stdin);
+    output.extend(received.iter().flatten());
+    reader.join().expect("reader ends");
+    assert!(child.wait().expect("prismtty exits").success());
+    (seen, prismtty::highlight::strip_ansi(&output))
+}
+
+// A program that reads PrismTTY's output through a pipe and answers a
+// prompt only once it sees it gets a prompt that ends in a word: PrismTTY
+// holds that word back for a read that may complete it, and draws it once
+// its input has been quiet for a while.
+#[test]
+fn stdin_mode_draws_a_held_prompt_word_on_a_pipe_once_input_is_quiet() {
+    let (seen, output) = prompt_seen_through_pipes(
+        "prismtty",
+        &["--profile", "generic"],
+        b"login as",
+        b"login as",
+        b"\nok\n",
+    );
+    assert!(
+        seen,
+        "the prompt waited for the answer: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(output, b"login as\nok\n");
+}
+
+// The same for a wrapped command whose input and output are pipes, with a
+// prompt that ends like an address.
+#[test]
+fn wrapped_command_draws_a_held_prompt_on_a_pipe_once_its_output_is_quiet() {
+    let (seen, output) = prompt_seen_through_pipes(
+        "ptty",
+        &[
+            "--profile",
+            "generic",
+            "--",
+            "sh",
+            "-c",
+            "printf 'Choice 1:2:'; read line; printf '\\n%s\\n' \"$line\"",
+        ],
+        b"",
+        b"Choice 1:2:",
+        b"x\n",
+    );
+    assert!(
+        seen,
+        "the prompt waited for the answer: {:?}",
+        String::from_utf8_lossy(&output)
+    );
+    assert_eq!(output, b"Choice 1:2:\nx\n");
+}
+
 #[test]
 fn wrapped_command_can_trace_pty_output_bytes() {
     let trace = tempfile::NamedTempFile::new().expect("trace file");

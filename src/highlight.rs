@@ -1653,6 +1653,26 @@ impl StreamingHighlighter {
         output
     }
 
+    /// Draws the tail that a noninteractive stream holds back for a word or an
+    /// address the next read may complete, except a control or character cut
+    /// off at its end. The read loop calls it once the source has been quiet
+    /// for a while, so output the program has already sent does not wait for
+    /// its next write. Interactive streams have [`Self::flush_buffered_echo`]
+    /// and get nothing here.
+    pub(crate) fn flush_held_tail(&mut self) -> Vec<u8> {
+        if !self.holds_tail() {
+            return Vec::new();
+        }
+        let mut flushed = std::mem::take(&mut self.pending);
+        self.pending = flushed.split_off(flushable_pending_len(&flushed));
+        self.highlight_output_chunk(&AnsiChunk::new(flushed))
+    }
+
+    /// Whether [`Self::flush_held_tail`] would draw anything now.
+    pub(crate) fn holds_tail(&self) -> bool {
+        !self.passthrough_single_byte_chunks && flushable_pending_len(&self.pending) > 0
+    }
+
     /// The raw bytes that [`Self::flush_buffered_echo`] would surface right now:
     /// the buffered trailing token, minus any incomplete trailing escape. Empty
     /// when nothing would flush. The read loop matches these against recently
