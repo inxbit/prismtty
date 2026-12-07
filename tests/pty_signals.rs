@@ -3562,6 +3562,14 @@ fn reload_works_at_the_lowest_descriptor_limit_that_registers_it() {
         if contains_bytes(&stderr, b"live reload disabled") {
             continue;
         }
+        // A descriptor taken before live reload registers moves this limit
+        // up, so it is pinned where it was measured.
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            limit,
+            TIGHT_DESCRIPTOR_LIMIT + 4,
+            "the lowest limit that registers live reload moved: {report}"
+        );
         assert_ne!(
             limit, TIGHT_DESCRIPTOR_LIMIT,
             "live reload was not disabled at the tight limit, so this is not the lowest limit \
