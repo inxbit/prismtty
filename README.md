@@ -648,6 +648,15 @@ recorded, either its own registration time or the time of the last request it
 acted on; a new directory on another file system, or a clock that was set back,
 can give the request an older time. Asking again after the session has recovered
 works as usual.
+A session notes the reload marker before it reads its config, and takes a
+request made after that at its next output chunk. It misses a request made
+while it starts if the runtime directory did not exist yet, could not be used
+yet, or was replaced by another directory, and keeps the config it read until
+the next request. This is on purpose. Such a marker can be older than the
+session: one that a directory moved into place brings along, or, in a
+directory the session could not use yet, one that was already there when it
+started. Only the marker's time could tell, which a clock set back makes
+wrong.
 On Linux, detection requires the removed open directory to report a link count
 of zero. A file system that keeps the count above zero is not covered.
 PrismTTY owns `pids.d` and `reload` in that directory: it creates `pids.d` if
