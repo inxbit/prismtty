@@ -1309,6 +1309,181 @@ fn reads_ending_in_runs_of_cut_off_characters_do_not_hide_their_text() {
     }
 }
 
+/// `prismtty` in stdin mode with `input` read from a regular file, in blocks
+/// of 8192 bytes, a scratch home and runtime directory, an empty config and
+/// the locale given.
+fn stdin_mode_output(input: &[u8], args: &[&str], locale: &str) -> Vec<u8> {
+    let home = tempfile::tempdir().expect("home directory");
+    let config = home.path().join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    let path = home.path().join("input");
+    fs::write(&path, input).expect("input writes");
+    let output = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home.path())
+        .env("PRISMTTY_RUNTIME_DIR", home.path().join("runtime"))
+        .env("LC_ALL", locale)
+        .args(args)
+        .args(["--profile", "generic", "--config"])
+        .arg(&config)
+        .stdin(fs::File::open(&path).expect("open input"))
+        .output()
+        .expect("prismtty runs");
+    assert!(output.status.success(), "{args:?} {locale}: {output:?}");
+    output.stdout
+}
+
+/// Whether `output` is `front`, then whole copies of `unit`, then `end`.
+fn is_front_units_end(output: &[u8], front: &[u8], unit: &[u8], end: &[u8]) -> bool {
+    output.len() >= front.len() + end.len()
+        && output.starts_with(front)
+        && output.ends_with(end)
+        && output[front.len()..output.len() - end.len()]
+            .chunks(unit.len())
+            .all(|chunk| chunk == unit)
+}
+
+// A cut-off control is one the next ESC cancels before it ends, such as
+// `ESC [ 1 ;` in front of another ESC; a terminal shows nothing for it. A
+// run of them carried across reads past 16 KiB is dropped up to its last
+// control, which is kept whole. Before, the carry was dropped whole and the
+// rest of the control it had cut was written as text: `A` and 8,000
+// `ESC [ 1 ;` gave `A; RED`, and a closing SGR cut there lost its start and
+// showed its tail.
+//
+// Blocks of 8192 bytes carry the run from its first control and take the
+// carry past 16 KiB at the third block, which ends at byte 24,576. What is
+// kept is the control that block cuts, or the last whole one when it ends
+// between two, and everything after it.
+#[test]
+fn a_long_run_of_cut_off_controls_leaks_no_part_of_a_control() {
+    let unit = b"\x1b[1;";
+    // Text in front, units in the run, units written in default mode and
+    // with `--sanitize`.
+    let cases: [(&[u8], usize, usize); 8] = [
+        // Units 6,143 to 7,999 are left: the third block cuts unit 6,143
+        // after one, two or three bytes. With `ABCD` it ends between units
+        // 6,142 and 6,143, and unit 6,142 is kept.
+        (b"A", 8000, 1857),
+        (b"AB", 8000, 1857),
+        (b"ABC", 8000, 1857),
+        (b"ABCD", 8000, 1858),
+        // The third block ends inside the closing `ESC [ 0 m`, after
+        // `ESC [ 0`, `ESC [` or `ESC`: the device's SGR is applied whole.
+        (b"A", 6143, 0),
+        (b"AB", 6143, 0),
+        (b"ABC", 6143, 0),
+        // Or right in front of it: the last unit is kept.
+        (b"ABCD", 6143, 1),
+    ];
+    for locale in ["en_US.UTF-8", "C"] {
+        for (front, units, kept) in cases {
+            let input = [front, &unit.repeat(units), b"\x1b[0m RED\n"].concat();
+            let shown = [front, b" RED\n"].concat();
+            let written = [front, &unit.repeat(kept), b"\x1b[0m RED\n"].concat();
+            let case = format!("{locale}, {front:?} and {units} units");
+            let stripped = stdin_mode_output(&input, &["--strip-ansi"], locale);
+            assert_eq!(
+                String::from_utf8_lossy(&stripped),
+                String::from_utf8_lossy(&shown),
+                "{case}, --strip-ansi"
+            );
+            for args in [&[][..], &["--sanitize"]] {
+                let output = stdin_mode_output(&input, args, locale);
+                assert!(
+                    output == written,
+                    "{case}, {args:?}: {} bytes, starting {:?}",
+                    output.len(),
+                    String::from_utf8_lossy(&output[..output.len().min(16)])
+                );
+            }
+        }
+    }
+}
+
+// Each kind of cut-off control, wherever the blocks cut it: the text in
+// front shifts every block end by one byte.
+#[test]
+fn a_long_run_of_any_kind_of_cut_off_control_leaks_no_part_of_one() {
+    let kinds: [(&[u8], &[u8], &str); 8] = [
+        (b"\x1b", b"\x1b[0m", "en_US.UTF-8"),
+        (b"\x1b[", b"\x1b[0m", "en_US.UTF-8"),
+        (b"\x1b[1;", b"\x1b[0m", "en_US.UTF-8"),
+        (b"\x1b[?25", b"\x1b[0m", "en_US.UTF-8"),
+        (b"\x1b(", b"\x1b[0m", "en_US.UTF-8"),
+        (b"\x1b[\x01", b"\x1b[0m", "en_US.UTF-8"),
+        (b"\x1b[38;5;", b"\x1b[0m", "en_US.UTF-8"),
+        // A raw `9B` opens a CSI only outside a UTF-8 locale.
+        (b"\x9b1;", b"\x9b0m", "C"),
+    ];
+    for (unit, close, locale) in kinds {
+        for front_len in 0..unit.len() {
+            let front = &b"PPPPPPP"[..front_len];
+            let input = [front, &unit.repeat(32_000 / unit.len()), close, b" RED\n"].concat();
+            let end = [close, b" RED\n"].concat();
+            let case = format!("{locale}, {front_len} bytes in front of {unit:02x?}");
+            let stripped = stdin_mode_output(&input, &["--strip-ansi"], locale);
+            assert_eq!(
+                String::from_utf8_lossy(&stripped),
+                String::from_utf8_lossy(&[front, b" RED\n"].concat()),
+                "{case}, --strip-ansi"
+            );
+            for args in [&[][..], &["--sanitize"]] {
+                let output = stdin_mode_output(&input, args, locale);
+                assert!(
+                    is_front_units_end(&output, front, unit, &end),
+                    "{case}, {args:?}: {} bytes, starting {:02x?}",
+                    output.len(),
+                    &output[..output.len().min(16)]
+                );
+            }
+        }
+    }
+}
+
+// The same through a PTY, whose reads end wherever the kernel's buffer does,
+// at most 1 KiB apart on macOS.
+#[test]
+fn a_long_run_of_cut_off_controls_through_a_pty_leaks_no_part_of_a_control() {
+    let home = tempfile::tempdir().expect("home directory");
+    let config = home.path().join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    let path = home.path().join("input");
+    let input = [b"A".as_slice(), &b"\x1b[1;".repeat(8000), b"\x1b[0m RED\n"].concat();
+    fs::write(&path, &input).expect("input writes");
+    let ptty = |args: &[&str]| {
+        let output = StdCommand::new(assert_cmd::cargo::cargo_bin("ptty"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("PRISMTTY_RUNTIME_DIR", home.path().join("runtime"))
+            .env("LC_ALL", "en_US.UTF-8")
+            .args(args)
+            .args(["--profile", "generic", "--config"])
+            .arg(&config)
+            .arg("--")
+            .arg("/bin/cat")
+            .arg(&path)
+            .stdin(Stdio::null())
+            .output()
+            .expect("ptty runs");
+        assert!(output.status.success(), "{args:?}: {output:?}");
+        output.stdout
+    };
+
+    assert_eq!(String::from_utf8_lossy(&ptty(&["--strip-ansi"])), "A RED\n");
+    for args in [&[][..], &["--sanitize"]] {
+        let output = ptty(args);
+        assert!(
+            is_front_units_end(&output, b"A", b"\x1b[1;", b"\x1b[0m RED\n"),
+            "{args:?}: {} bytes, starting {:02x?}",
+            output.len(),
+            &output[..output.len().min(16)]
+        );
+    }
+}
+
 // A terminal ends a string control at an ESC that does not start ST, so a
 // stray OSC introducer must not hold back or discard the output after it.
 #[test]

@@ -6238,6 +6238,17 @@ fn incomplete_top_level_escape_start(bytes: &[u8]) -> Option<usize> {
     resume_top_level_escape_scan(bytes, TopLevelScanStop::default(), &mut |_| {})
 }
 
+/// Where the control still open at the end of `bytes` starts: the last
+/// control of a cancellation chain, where `incomplete_top_level_escape_start`
+/// gives the first.
+pub(crate) fn open_control_start(bytes: &[u8]) -> Option<usize> {
+    let mut from = 0;
+    resume_top_level_escape_scan(bytes, TopLevelScanStop::default(), &mut |stop| {
+        from = stop.idx;
+    })?;
+    next_stateful_control_start(bytes, from)
+}
+
 /// Where the top-level escape scan stops between two controls: the offset it
 /// reads on from, the first control of the cancellation chain it is in and
 /// the start of the control it has just read.

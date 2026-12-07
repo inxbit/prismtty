@@ -150,8 +150,23 @@ examples that preserve only the token shape needed to reproduce the issue.
   through as they are, within limits. A string control (OSC, DCS, SOS, PM or
   APC) that is still open after 16 KiB is dropped from its introducer through
   its terminator, even when it does end later, so a large sixel or inline
-  image does not reach the terminal. When working against untrusted remote
-  devices, `--sanitize` strips string-type
+  image does not reach the terminal. A run of cut-off controls, each one
+  cancelled by the start of the next before it ends, such as `ESC [ 1 ;` over
+  and over, is carried from one read to the next while it lasts; once that
+  carry passes 16 KiB, in every mode, the run is dropped up to its last
+  control, which is kept whole for the next read to end; a string control
+  open there is dropped through its terminator instead, as above, so by
+  default a short string right after such a run reaches the terminal or not
+  depending on where a read ends. A terminal shows
+  nothing for a cancelled control, but a C0 control inside one, such as a
+  line feed after `ESC [`, is dropped with it, and so are the bytes of an
+  unfinished character in the run. When the output ends inside such a run,
+  the default mode and `--sanitize` write every ESC still carried of it as
+  `^`, not only that of the last control: written as they are, the controls
+  in front of it would be finished by that `^`. The library's
+  `StreamingHighlighter` drops nothing: it writes part of such a run as text,
+  with `^` for each ESC. When working against
+  untrusted remote devices, `--sanitize` strips string-type
   escapes (window title, OSC 52 clipboard, DCS/SOS/PM/APC payloads) from
   program output while leaving colors and cursor control intact. That
   includes the title string of GNU screen and tmux, `ESC k title ESC \`,

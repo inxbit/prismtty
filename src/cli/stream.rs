@@ -13,8 +13,8 @@ use nix::libc;
 use crate::highlight::{
     AnsiChunk, BenchmarkReport, Highlighter, MAX_INCOMPLETE_ESCAPE_BYTES,
     OversizedStringControlFilter, RuleIdentityRegistry, StreamingHighlighter,
-    incomplete_sanitize_start, is_incomplete_utf8_prefix, read_screen_titles_as_apc, strip_ansi,
-    strip_string_escapes,
+    incomplete_sanitize_start, is_incomplete_utf8_prefix, open_control_start,
+    read_screen_titles_as_apc, strip_ansi, strip_string_escapes,
 };
 use crate::profile_runtime::{Foreground, GroupState, ProfileRuntime, TerminalProbe};
 use crate::profiles::ProfileStore;
@@ -1542,11 +1542,19 @@ fn prepare_chunk(
     let split = incomplete_sanitize_start(&combined).unwrap_or(combined.len());
     state.carry.extend_from_slice(&combined[split..]);
     if state.carry.len() > MAX_INCOMPLETE_ESCAPE_BYTES {
-        state.carry.clear();
         // A string still open at the end of the carry can be under its own
         // limit when other controls are carried in front of it. Its start is
         // gone now, so the rest of it must not be read as new output.
         state.oversized_string_controls.discard_tracked_string();
+        // Any other control still open at the end is kept: the next read
+        // may finish it, and would otherwise start in the middle of it and
+        // write its rest as text. Only the run in front of it is dropped.
+        let keep = if state.oversized_string_controls.is_discarding() {
+            None
+        } else {
+            open_control_start(&state.carry)
+        };
+        state.carry.drain(..keep.unwrap_or(state.carry.len()));
     }
     if strip_existing_ansi {
         AnsiChunk::new(strip_ansi(&combined[..split]))
@@ -4619,6 +4627,183 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Controls that the next ESC cancels before they end.
+    const CUT_OFF_CONTROLS: [&[u8]; 7] = [
+        b"\x1b",
+        b"\x1b[",
+        b"\x1b[1;",
+        b"\x1b[?25",
+        b"\x1b(",
+        b"\x1b[\x01",
+        b"\x1b[38;5;",
+    ];
+
+    // A run of cut-off controls carried past 16 KiB is dropped up to its
+    // last control, which is kept whole, whatever the size of the reads and
+    // wherever they cut the run or the SGR that closes it. A terminal shows
+    // only the text around the run: `--strip-ansi` writes exactly that, and
+    // the other modes write the text, whole controls of the run and the SGR.
+    #[test]
+    fn a_long_run_of_cut_off_controls_is_dropped_only_in_whole_controls() {
+        let mut cases = Vec::new();
+        for size in [1024, 8192] {
+            // Reads of `size` bytes carry the run from its first control, so
+            // the read that ends here takes the carry past 16 KiB.
+            let overflow = (super::MAX_INCOMPLETE_ESCAPE_BYTES / size + 1) * size;
+            for unit in CUT_OFF_CONTROLS {
+                // Every place a read can end in a unit of a long run.
+                for front in 0..unit.len() {
+                    cases.push((size, unit, front, 40_000 / unit.len()));
+                }
+                // That read ending after one, two or three bytes of the SGR.
+                for cut in 1..=3 {
+                    let front = (overflow - cut) % unit.len();
+                    cases.push((size, unit, front, (overflow - cut - front) / unit.len()));
+                }
+            }
+        }
+        for (size, unit, front, units) in cases {
+            let front = &b"PPPPPPP"[..front];
+            let input = [front, &unit.repeat(units), b"\x1b[0m RED\r\n"].concat();
+            let chunks: Vec<&[u8]> = input.chunks(size).collect();
+            let case = format!("{size}-byte reads of {front:?} and {units} x {unit:02x?}");
+            assert_eq!(
+                run_chunk_pipeline(&chunks, ChunkPipeline::Strip),
+                [front, b" RED\r\n"].concat(),
+                "{case}"
+            );
+            for pipeline in [ChunkPipeline::Preserve, ChunkPipeline::Sanitize] {
+                let output = run_chunk_pipeline(&chunks, pipeline);
+                let kept = output
+                    .strip_prefix(front)
+                    .and_then(|rest| rest.strip_suffix(b"\x1b[0m RED\r\n"));
+                assert!(
+                    kept.is_some_and(|kept| kept.chunks(unit.len()).all(|chunk| chunk == unit)),
+                    "{case}, {pipeline:?}: {} bytes, starting {:02x?}",
+                    output.len(),
+                    &output[..output.len().min(16)]
+                );
+            }
+        }
+    }
+
+    // However long the run, the carry stays within its limit.
+    #[test]
+    fn an_endless_run_of_cut_off_controls_keeps_the_carry_within_its_limit() {
+        for unit in CUT_OFF_CONTROLS {
+            let input = unit.repeat(200_000 / unit.len());
+            for size in [1024, 8192] {
+                for (strip_existing_ansi, sanitize) in
+                    [(false, false), (false, true), (true, false)]
+                {
+                    let mut state = super::ChunkFilterState::default();
+                    for read in input.chunks(size) {
+                        let _ =
+                            super::prepare_chunk(read, strip_existing_ansi, sanitize, &mut state);
+                        assert!(
+                            state.carry.len() <= super::MAX_INCOMPLETE_ESCAPE_BYTES,
+                            "{size}-byte reads of {unit:02x?} carried {}",
+                            state.carry.len()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A string behind such a run is written whole or dropped to its end, as
+    // before, and the carry stays within its limit while it lasts. A string
+    // whose ESC is the last byte of the read that takes the carry over its
+    // limit is kept whole like any other control.
+    #[test]
+    fn a_string_behind_a_long_run_of_cut_off_controls_is_whole_or_gone() {
+        let pipelines = [
+            (ChunkPipeline::Preserve, false, false),
+            (ChunkPipeline::Sanitize, false, true),
+            (ChunkPipeline::Strip, true, false),
+        ];
+        let run = b"\x1b[1;".repeat(8000);
+        for reads_utf8 in [false, true] {
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(reads_utf8)));
+            let c1_osc: &[u8] = if reads_utf8 { b"\xc2\x9d0;" } else { b"\x9d0;" };
+            let kinds: [(&[u8], &[u8]); 3] = [
+                (b"\x1b]0;", b"\x07"),
+                (b"\x1bP", b"\x1b\\"),
+                (c1_osc, b"\x07"),
+            ];
+            for (introducer, terminator) in kinds {
+                for payload in [100, 14_000, 200_000] {
+                    let string = [introducer, &b"Q".repeat(payload), terminator].concat();
+                    let input = [run.as_slice(), &string, b"after\r\n"].concat();
+                    for size in [1024, 8192] {
+                        let chunks: Vec<&[u8]> = input.chunks(size).collect();
+                        for (pipeline, strip_existing_ansi, sanitize) in pipelines {
+                            let case = format!(
+                                "UTF-8 {reads_utf8}, {size}-byte reads, {pipeline:?}, \
+                                 {introducer:02x?} with {payload} bytes"
+                            );
+                            let mut state = super::ChunkFilterState::default();
+                            for read in &chunks {
+                                let _ = super::prepare_chunk(
+                                    read,
+                                    strip_existing_ansi,
+                                    sanitize,
+                                    &mut state,
+                                );
+                                assert!(
+                                    state.carry.len() <= super::MAX_INCOMPLETE_ESCAPE_BYTES,
+                                    "{case}: carried {}",
+                                    state.carry.len()
+                                );
+                            }
+                            let output = run_chunk_pipeline(&chunks, pipeline);
+                            let rest = output.strip_suffix(b"after\r\n");
+                            let rest = match pipeline {
+                                ChunkPipeline::Preserve => {
+                                    rest.map(|rest| rest.strip_suffix(&string[..]).unwrap_or(rest))
+                                }
+                                _ => rest,
+                            };
+                            assert!(
+                                rest.is_some_and(|units| {
+                                    units.chunks(4).all(|unit| unit == b"\x1b[1;")
+                                        && (units.is_empty()
+                                            || !matches!(pipeline, ChunkPipeline::Strip))
+                                }),
+                                "{case}: {} bytes, {} payload bytes, ending {:02x?}",
+                                output.len(),
+                                output.iter().filter(|byte| **byte == b'Q').count(),
+                                &output[output.len().saturating_sub(16)..]
+                            );
+                        }
+                    }
+                }
+            }
+            for size in [1024, 8192] {
+                // The read that takes the carry over its limit ends after the
+                // ESC of the string.
+                let overflow = (super::MAX_INCOMPLETE_ESCAPE_BYTES / size + 1) * size;
+                let front = &b"PPP"[..(overflow - 1) % 4];
+                let units = (overflow - 1 - front.len()) / 4;
+                let input = [front, &b"\x1b[1;".repeat(units), b"\x1b]0;t\x07after\r\n"].concat();
+                let chunks: Vec<&[u8]> = input.chunks(size).collect();
+                for (pipeline, written) in [
+                    (ChunkPipeline::Preserve, &b"\x1b]0;t\x07after\r\n"[..]),
+                    (ChunkPipeline::Sanitize, b"after\r\n"),
+                    (ChunkPipeline::Strip, b"after\r\n"),
+                ] {
+                    assert_eq!(
+                        run_chunk_pipeline(&chunks, pipeline),
+                        [front, written].concat(),
+                        "UTF-8 {reads_utf8}, {size}-byte reads, {pipeline:?}"
+                    );
+                }
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
     // A single shift waits for its character past any C0 controls. Checking
