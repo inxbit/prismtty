@@ -6786,9 +6786,30 @@ mod tests {
         let mut slave = Some(pair.slave);
         let mut output = Vec::new();
         let mut buffer = [0; 1024];
+        // The parent of the probe that calls this allows it 5 s, so a hang
+        // fails here first, with what the command printed.
+        let limit = Duration::from_secs(2);
+        let until = Instant::now() + limit;
+        let master_fd = pair.master.as_raw_fd().expect("PTY master fd");
         loop {
             if slave.is_some() && reported(&output) {
                 drop(slave.take());
+            }
+            let mut poll_fd = libc::pollfd {
+                fd: master_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            let left = until.saturating_duration_since(Instant::now());
+            // SAFETY: `poll_fd` is a valid, exclusively borrowed pollfd and the count matches.
+            let ready = unsafe { libc::poll(&mut poll_fd, 1, left.as_millis() as libc::c_int) };
+            if ready < 0
+                && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+            {
+                continue;
+            }
+            if ready <= 0 {
+                break;
             }
             match reader.read(&mut buffer) {
                 Ok(0) => break,
@@ -6797,30 +6818,60 @@ mod tests {
                 Err(_) => break,
             }
         }
-        let _ = child.wait();
+        while child
+            .try_wait()
+            .expect("poll the wrapped command")
+            .is_none()
+        {
+            if Instant::now() >= until {
+                // SAFETY: the target is the exact command started above, not
+                // yet reaped. The probe ends with the panic below, and the
+                // killed command with it.
+                unsafe {
+                    libc::kill(
+                        child.process_id().expect("command pid") as libc::pid_t,
+                        libc::SIGKILL,
+                    );
+                }
+                panic!(
+                    "the wrapped command did not end within {limit:?}; it printed {:?}",
+                    String::from_utf8_lossy(&output)
+                );
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         String::from_utf8_lossy(&output).into_owned()
     }
 
     /// Runs a real session, with SIGCONT ignored as a caller can leave it,
     /// whose command is this test binary running `sigcont_exec_action_probe`.
-    /// The session passes on what the command prints.
+    /// The session passes on what the command prints. Its stdin is /dev/null,
+    /// or for the state "terminal" a PTY this probe opens, which makes the
+    /// session interactive.
     #[cfg(target_os = "macos")]
     #[test]
     fn sigcont_ignored_session_probe() {
         use std::os::fd::AsRawFd;
 
-        if probe_state("sigcont_ignored_session_probe").is_none() {
+        let Some(state) = probe_state("sigcont_ignored_session_probe") else {
             return;
-        }
+        };
         let scratch = tempfile::tempdir().expect("probe scratch directory");
         let config = scratch.path().join("config.yml");
         std::fs::write(&config, "rules: []\n").expect("empty config");
-        let null = std::fs::File::open("/dev/null").expect("open /dev/null");
-        // SAFETY: this isolated probe replaces its own stdin, ignores SIGCONT
-        // as a caller can, and sets the variables before any thread reads
-        // them. The session registers in its own runtime directory.
+        let outer_pty = if state == "terminal" {
+            Some(setup_thread_failure_terminal().0)
+        } else {
+            let null = std::fs::File::open("/dev/null").expect("open /dev/null");
+            // SAFETY: this isolated probe replaces its own stdin.
+            let replaced = unsafe { libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO) };
+            assert_eq!(replaced, 0);
+            None
+        };
+        // SAFETY: this isolated probe ignores SIGCONT as a caller can, and
+        // sets the variables before any thread reads them. The session
+        // registers in its own runtime directory.
         unsafe {
-            assert_eq!(libc::dup2(null.as_raw_fd(), libc::STDIN_FILENO), 0);
             libc::signal(libc::SIGCONT, libc::SIG_IGN);
             std::env::set_var(PROBE, "sigcont_exec_action_probe:inherited");
             std::env::set_var("PRISMTTY_RUNTIME_DIR", scratch.path().join("runtime"));
@@ -6846,6 +6897,9 @@ mod tests {
             true,
         );
         println!("session_ok={}", result.is_ok());
+        // Closing the master would hang up this probe's controlling terminal
+        // before the test harness can report success.
+        std::mem::forget(outer_pty);
     }
 
     #[cfg(target_os = "macos")]
@@ -6854,6 +6908,23 @@ mod tests {
         let (status, printed, timed_out) = run_ending_probe_within(
             "sigcont_ignored_session_probe",
             "ignored",
+            Duration::from_secs(10),
+        );
+        assert!(!timed_out && status.success(), "{status:?} {printed}");
+        assert!(
+            printed.contains("exec ignored=true") && printed.contains("session_ok=true"),
+            "{printed}"
+        );
+    }
+
+    /// As above for an interactive session: stdin is a terminal, so the
+    /// command is started on the interactive path.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_ignored_sigcont_reaches_the_command_of_a_session_on_a_terminal() {
+        let (status, printed, timed_out) = run_ending_probe_within(
+            "sigcont_ignored_session_probe",
+            "terminal",
             Duration::from_secs(10),
         );
         assert!(!timed_out && status.success(), "{status:?} {printed}");

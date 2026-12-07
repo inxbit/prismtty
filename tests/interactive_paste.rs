@@ -664,6 +664,7 @@ fn pasted_line_is_fully_visible_without_extra_input() {
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("sh");
@@ -756,6 +757,7 @@ fn split_program_output_token_keeps_single_highlight_span() {
         .expect("openpty");
 
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("-p");
@@ -825,6 +827,7 @@ fn echo_off_split_stream_while_typing(typed: &'static [u8]) -> Vec<u8> {
         .expect("openpty");
 
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", gate_dir.path().join("runtime"));
     builder.arg("-p");
     builder.arg("cisco");
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -914,6 +917,7 @@ fn raw_mode_paste_line_is_visible_without_extra_input() {
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("sh");
@@ -974,6 +978,7 @@ fn raw_mode_typed_chars_are_visible_without_extra_input() {
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("sh");
@@ -1047,6 +1052,7 @@ fn history_recall_redraw_tail_is_visible_without_extra_input() {
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -1115,6 +1121,7 @@ fn split_history_recall_redraw_tail_is_visible_without_extra_input() {
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -1183,6 +1190,7 @@ fn csi_history_recall_redraw_tail_is_visible_without_extra_input() {
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -1250,6 +1258,7 @@ fn shown_while_program_output_is_quiet(
         .expect("openpty");
 
     let mut builder = CommandBuilder::new(program);
+    builder.env("PRISMTTY_RUNTIME_DIR", gate_dir.path().join("runtime"));
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
     builder.args(args);
     let child = pair.slave.spawn_command(builder).expect("spawn child");

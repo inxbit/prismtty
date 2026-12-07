@@ -693,6 +693,7 @@ fn marker_backed_pid_guard_cleans_an_unrecorded_wrapped_group() {
 
 #[test]
 fn interactive_termination_reaps_a_signal_immune_child_group() {
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let marker = tempfile::NamedTempFile::new().expect("pid marker");
     let marker_path = marker.path().to_path_buf();
     std::fs::remove_file(&marker_path).ok();
@@ -701,6 +702,7 @@ fn interactive_termination_reaps_a_signal_immune_child_group() {
         .openpty(PtySize::default())
         .expect("openpty");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.env("PRISMTTY_PID_MARKER", &marker_path);
     builder.arg("sh");
     builder.arg("-c");
@@ -746,12 +748,14 @@ fn interactive_termination_reaps_a_signal_immune_child_group() {
 fn noninteractive_termination_reaps_a_signal_immune_child_group() {
     use std::process::{Command, Stdio};
 
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let marker = tempfile::NamedTempFile::new().expect("pid marker");
     let marker_path = marker.path().to_path_buf();
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
+        .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -856,6 +860,7 @@ fn inherited_ignored_signals_do_not_terminate_the_wrapped_job() {
     let mut wrapped_guard = PidGuard::from_marker(&pid_path);
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
+        .env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"))
         .env("PRISMTTY_PID_MARKER", &pid_path)
         .env("PRISMTTY_DONE_MARKER", &done_path)
         .arg("sh")
@@ -909,6 +914,7 @@ fn session_leader_without_controlling_terminal_runs_the_command() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::{Command, Stdio};
 
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
@@ -921,6 +927,7 @@ fn session_leader_without_controlling_terminal_runs_the_command() {
     let capture = CaptureTask::from_master(&*pair.master);
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
+        .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
         .args(["sh", "-c", "echo CHILD-RAN"])
         .stdin(Stdio::from(tty.try_clone().expect("stdin tty")))
         .stdout(Stdio::from(tty.try_clone().expect("stdout tty")))
@@ -1562,6 +1569,7 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     let original = tcgetattr(&tty).expect("original tty attrs");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.env("PRISMTTY_HEARTBEAT", &heartbeat_path);
     builder.env("PRISMTTY_RESUMED", &resume_path);
@@ -1768,10 +1776,12 @@ fn job_control_signals_restore_stop_and_resume_wrapper_and_child() {
 /// not this timing sample, pin the macOS give-back behavior.
 #[test]
 fn foreground_stop_near_teardown_does_not_strand_the_wrapper() {
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.arg("sh");
     builder.arg("-c");
     builder.arg("echo READY; sleep 0.03");
@@ -1830,6 +1840,7 @@ fn ordinary_true_sessions_exit_zero_under_two_sigcont_floods() {
             .openpty(PtySize::default())
             .expect("openpty");
         let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+        builder.env("PRISMTTY_RUNTIME_DIR", config_dir.path().join("runtime"));
         builder.arg("-c");
         builder.arg(&config);
         builder.arg("/usr/bin/true");
@@ -1930,6 +1941,7 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
     let size_path = marker_dir.path().join("size");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.env("PRISMTTY_CONTINUED", &continue_path);
     builder.env("PRISMTTY_PROGRESS", &progress_path);
@@ -2080,6 +2092,7 @@ impl JobControlShell {
             .openpty(PtySize::default())
             .expect("openpty");
         let mut builder = CommandBuilder::new(JOB_CONTROL_SHELL);
+        builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
         builder.env("PTTY", env!("CARGO_BIN_EXE_ptty"));
         builder.env("PRISMTTY_WRAPPER_PID", &wrapper_pid_path);
         builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
@@ -2347,6 +2360,7 @@ fn resize_while_stopped_reaches_the_wrapped_pty_after_fg() {
 /// child's process group instead of orphaning it.
 #[test]
 fn external_signal_is_forwarded_to_wrapped_child() {
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let marker = tempfile::NamedTempFile::new().expect("marker file");
     let marker_path = marker.path().to_path_buf();
     let pid_marker = tempfile::NamedTempFile::new().expect("pid marker");
@@ -2366,6 +2380,7 @@ fn external_signal_is_forwarded_to_wrapped_child() {
         .expect("openpty");
 
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.env("PRISMTTY_SIGNAL_MARKER", marker_path.as_os_str());
     builder.env("PRISMTTY_PID_MARKER", pid_marker_path.as_os_str());
     builder.arg("sh");
@@ -2447,6 +2462,7 @@ fn signal_after_pty_eof_still_terminates_wrapped_child() {
         })
         .expect("openpty");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_PID_MARKER", pid_path.as_os_str());
     builder.env("PRISMTTY_CLOSED_MARKER", closed_path.as_os_str());
     builder.arg("sh");
@@ -2624,12 +2640,14 @@ fn output_tail_is_flushed_while_revoked_child_lives() {
 fn stream_error_terminates_sighup_immune_child() {
     use std::process::{Command, Stdio};
 
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let marker = tempfile::NamedTempFile::new().expect("marker file");
     let marker_path = marker.path().to_path_buf();
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
 
     let ptty = Command::new(env!("CARGO_BIN_EXE_ptty"))
+        .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -2692,12 +2710,14 @@ fn stream_error_terminates_sighup_immune_child() {
 fn stream_error_kills_immune_descendant_after_group_leader_exits() {
     use std::process::{Command, Stdio};
 
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let marker = tempfile::NamedTempFile::new().expect("marker file");
     let marker_path = marker.path().to_path_buf();
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
 
     let ptty = Command::new(env!("CARGO_BIN_EXE_ptty"))
+        .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -2744,10 +2764,12 @@ fn stream_error_kills_immune_descendant_after_group_leader_exits() {
 /// input failure: the child's own exit code must be reported, not an I/O error.
 #[test]
 fn input_after_child_exit_preserves_wrapped_exit_code() {
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.arg("sh");
     builder.arg("-c");
     // No output before `read`: the echoed line is the wrapper's first chunk,
@@ -3600,6 +3622,7 @@ fn assert_hangup_exits_cleanly(script: &str, pending_input: usize) {
         .openpty(PtySize::default())
         .expect("openpty");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.arg("sh");
     builder.arg("-c");
@@ -3704,10 +3727,11 @@ fn open_nonblocking_terminal(master: &dyn portable_pty::MasterPty) -> File {
 /// Runs `ptty sh -c <script>` as the session leader of the PTY that `master`
 /// belongs to, on a terminal file description with O_NONBLOCK set. The
 /// wrapper's stdin, stdout and stderr all share that description, as they do
-/// when it is started from a shell.
+/// when it is started from a shell. It registers for reload in `runtime`.
 fn spawn_ptty_on_nonblocking_terminal(
     master: &dyn portable_pty::MasterPty,
     script: &str,
+    runtime: &std::path::Path,
 ) -> ProcessGuard {
     use std::os::unix::process::CommandExt;
     use std::process::{Command, Stdio};
@@ -3715,6 +3739,7 @@ fn spawn_ptty_on_nonblocking_terminal(
     let tty = open_nonblocking_terminal(master);
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
+        .env("PRISMTTY_RUNTIME_DIR", runtime)
         .args(["sh", "-c", script])
         .stdin(Stdio::from(tty.try_clone().expect("stdin tty")))
         .stdout(Stdio::from(tty.try_clone().expect("stdout tty")))
@@ -3739,12 +3764,16 @@ fn spawn_ptty_on_nonblocking_terminal(
 fn nonblocking_terminal_stdin_does_not_kill_the_session() {
     use std::os::unix::process::ExitStatusExt;
 
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
     let capture = CaptureTask::from_master(&*pair.master);
-    let mut ptty =
-        spawn_ptty_on_nonblocking_terminal(&*pair.master, "echo READY; read x; echo got=$x");
+    let mut ptty = spawn_ptty_on_nonblocking_terminal(
+        &*pair.master,
+        "echo READY; read x; echo got=$x",
+        &runtime.path().join("runtime"),
+    );
 
     let ready = capture.wait_until(Duration::from_secs(10), |out| contains_bytes(out, b"READY"));
     assert!(
@@ -3788,12 +3817,14 @@ fn nonblocking_terminal_stdin_does_not_kill_the_session() {
 /// EAGAIN. The wrapper must wait for room instead of ending the session.
 #[test]
 fn nonblocking_terminal_output_does_not_kill_the_session() {
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
     let mut ptty = spawn_ptty_on_nonblocking_terminal(
         &*pair.master,
         "i=0; while [ $i -lt 2000 ]; do echo \"burst line $i\"; i=$((i+1)); done; echo BURSTEND",
+        &runtime.path().join("runtime"),
     );
     // Read nothing yet, so the burst fills the terminal's output queue.
     thread::sleep(Duration::from_millis(500));
@@ -3831,6 +3862,7 @@ fn nonblocking_terminal_output_does_not_end_stdin_mode() {
     std::fs::write(&input, burst).expect("write burst");
     let mut ptty = ProcessGuard::new(
         Command::new(env!("CARGO_BIN_EXE_ptty"))
+            .env("PRISMTTY_RUNTIME_DIR", work.path().join("runtime"))
             .stdin(File::open(&input).expect("open burst"))
             .stdout(Stdio::from(tty.try_clone().expect("stdout tty")))
             .stderr(Stdio::from(tty))
