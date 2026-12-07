@@ -27,7 +27,7 @@ use portable_pty::{CommandBuilder, PtySize, SlavePty, native_pty_system};
 use super::CliError;
 use super::args::Options;
 use super::profile_selection::dynamic_profile_enabled;
-use super::runtime::{register_for_reload, unregister_before_exit};
+use super::runtime::{register_for_reload, reload_baseline, unregister_before_exit};
 use super::stream::{InputSource, PreparedSession, PtyProbe, highlight_stream, prepare_session};
 #[cfg(any(target_os = "macos", test))]
 use super::stream::{PROGRAM_OUTPUT_HOLDBACK, provisional_eof_idle};
@@ -2356,6 +2356,9 @@ fn run_session(
     let output_on_terminal = io::stdout().is_terminal();
     let live_output = interactive || output_on_terminal;
     let plain_output = output_is_saved_as_written(interactive, output_on_terminal);
+    // Taken before the config is read, so a reload asked for while it is read
+    // or while the command starts is still taken.
+    let reload_baseline = reload_baseline();
     // Configuration validation runs before the child exists, so a typo in a
     // flag or a broken config never runs part of the command.
     let mut prepared = prepare_session(&options, live_output)?;
@@ -2491,7 +2494,7 @@ fn run_session(
     // Live reload is optional. Register only after the session and wrapped
     // command have every file they need, so a tight limit disables reload
     // instead of preventing the command from starting.
-    let reload_watcher = register_for_reload();
+    let reload_watcher = register_for_reload(reload_baseline);
     // Off the terminal the read loop polls the descriptor it reads, so that
     // drawing a held tail once the output is quiet costs no descriptor.
     let idle_fd = Some(pty_fd_owned.as_ref().map_or(reader_fd, AsRawFd::as_raw_fd));

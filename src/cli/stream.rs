@@ -5485,7 +5485,9 @@ mod tests {
             holdback,
         };
         let reload_watcher = (mode == "read")
-            .then(super::super::runtime::register_for_reload)
+            .then(|| {
+                super::super::runtime::register_for_reload(super::super::runtime::reload_baseline())
+            })
             .flatten();
 
         if mode == "color" {
