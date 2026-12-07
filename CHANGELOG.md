@@ -2,6 +2,35 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- A long run of cut-off escape sequences, each one cancelled by the start of
+  the next before it ends, such as `ESC [ 1 ;` over and over, left the rest of
+  one sequence on the screen as text. PrismTTY carries such a run from one
+  read to the next and drops it once that carry passes 16 KiB; the next read
+  then started in the middle of the sequence the last read had cut, and wrote
+  its rest as text. `A`, 8,000 `ESC [ 1 ;`, `ESC [ 0 m` and ` RED` came out as
+  `A; RED` instead of `A RED`, with `--strip-ansi`, with `--sanitize` and
+  without either, from a file, a pipe or a wrapped command. Where the cut fell
+  in a closing SGR such as `ESC [ 0 m`, the program's color change was lost
+  and its tail, such as `0m`, was shown; where it fell right after the ESC
+  that opens a string control, such as a window title, the rest of the string
+  was written as text, also with `--sanitize`. PrismTTY now drops such a run
+  only up to its last sequence, which it keeps whole for the next read: no
+  part of a sequence is shown, and a closing SGR is applied. A string control
+  still open there is dropped through its terminator instead, as before, so by
+  default a short string right after such a run reaches the terminal or not
+  depending on where a read ends; it is never written in part. Only crafted
+  output builds such a run. A C0 control inside a dropped sequence, such as a
+  line feed after `ESC [`, is still dropped with it; `SECURITY.md` now states
+  this limit, and that when the output ends inside such a run, every ESC still
+  carried of it is written as `^`, as before. Versions 1.2.5 to 1.6.10 have
+  the bug (1.2.5, 1.3.0, 1.3.10, 1.5.2, 1.6.9 and 1.6.10 run, the others read
+  from their code); versions back to 1.0.12 drop the carry the same way and
+  were not run.
+
 ## 1.6.10 - 2026-12-07
 
 ### Fixed
