@@ -199,7 +199,7 @@ fn lines_that_share_a_read_with_a_prompt_redraw_are_colored() {
 
 #[test]
 fn device_prompts_redrawn_with_a_column_move_keep_the_output_colored() {
-    let cases: [(&str, &[u8]); 5] = [
+    let cases: [(&str, &[u8]); 7] = [
         (
             "router",
             b"interface is down error\r\nline error\r\n\x1b[1G\x1b[0Krouter# ",
@@ -211,6 +211,13 @@ fn device_prompts_redrawn_with_a_column_move_keep_the_output_colored() {
         ),
         ("arista", b"link error\r\n\x1b[1G\x1b[0Kswitch# "),
         ("fortios", b"error\r\n\x1b[1G\x1b[0KFGT # "),
+        // A `%` prompt with nothing written after it yet, also one whose
+        // last word is no name.
+        ("no blank", b"link error\r\n\x1b[1G\x1b[0Khost:/%"),
+        (
+            "zsh, cut before its blank",
+            b"error\r\n\x1b[1G\x1b[0Kuser@host ~ %",
+        ),
     ];
     for (name, read) in cases {
         let lines = read.iter().filter(|byte| **byte == b'\n').count();

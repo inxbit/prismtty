@@ -1464,8 +1464,10 @@ impl StreamingHighlighter {
         if self.passthrough_single_byte_chunks
             && !alternate_screen_chunk
             && !self.prompt_echo_passthrough
-            && (contains_prompt_echo_before_lf_visible(combined.visible_bytes())
-                || prompt_echo_has_active_source_sgr(combined.bytes(), &self.visible_line_tail))
+            && (contains_prompt_echo_before_lf_visible(
+                &self.visible_line_tail,
+                combined.visible_bytes(),
+            ) || prompt_echo_has_active_source_sgr(combined.bytes(), &self.visible_line_tail))
         {
             let Some(prefix_len) =
                 prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
@@ -2322,7 +2324,15 @@ fn prompt_echo_source_sgr_plan_and_controls(
                 || contains_prompt_echo_in_visible_line(previous_visible_tail));
 
         if line_start < line_end {
+            // The first line goes on what is already written of its line: a
+            // prompt starts where that line starts.
+            let written = if line_start == 0 && !first_line_continues_prompt {
+                previous_visible_tail
+            } else {
+                &[]
+            };
             line.clear();
+            line.extend_from_slice(written);
             line.extend(
                 visible[line_start..line_end]
                     .iter()
@@ -2335,14 +2345,16 @@ fn prompt_echo_source_sgr_plan_and_controls(
                     .get(line_end)
                     .map(|mapped| mapped.raw)
                     .unwrap_or(input.len());
-                let sgr_start_raw = if first_line_continues_prompt {
-                    0
-                } else {
-                    visible[line_start + sgr_start_visible - 1]
-                        .raw
-                        .saturating_add(1)
-                };
-                let command_start_raw = visible[line_start + command_start_visible].raw;
+                let sgr_start_raw =
+                    if first_line_continues_prompt || sgr_start_visible <= written.len() {
+                        0
+                    } else {
+                        visible[line_start + sgr_start_visible - written.len() - 1]
+                            .raw
+                            .saturating_add(1)
+                    };
+                let command_start_raw =
+                    visible[line_start + command_start_visible - written.len()].raw;
                 let ranges_for_line = ansi_ranges
                     .iter()
                     .copied()
@@ -2453,7 +2465,7 @@ fn prompt_echo_sgr_bounds(
         if !is_prompt_tail_candidate_end(&line[..prompt_end]) {
             continue;
         }
-        if !looks_like_prompt_echo_prefix(&line[..prompt_end]) {
+        if !looks_like_prompt_echo_prefix(&line[..prompt_end], &line[prompt_end..]) {
             continue;
         }
         let Some(command_offset) = line[prompt_end..]
@@ -2469,6 +2481,13 @@ fn prompt_echo_sgr_bounds(
 }
 
 fn looks_like_prompt_tail(line: &[u8]) -> bool {
+    prompt_tail_before(line, &[])
+}
+
+/// Whether `line` reads as a prompt with `after` written right after it on
+/// its line. Only a `%` at its end looks at `after`; see
+/// [`percent_ends_prompt`].
+fn prompt_tail_before(line: &[u8], after: &[u8]) -> bool {
     let trimmed = trim_ascii_whitespace_end(line);
     if trimmed.is_empty() || trimmed.len() > MAX_PROMPT_TAIL_BYTES {
         return false;
@@ -2480,6 +2499,9 @@ fn looks_like_prompt_tail(line: &[u8]) -> bool {
         return false;
     }
     if matches!(last, b'>' | b'#' | b'$' | b'%') {
+        if *last == b'%' && !percent_ends_prompt(line, trimmed.len(), after) {
+            return false;
+        }
         let has_prompt_body = if trimmed.len() == 1 {
             matches!(last, b'$' | b'%')
         } else {
@@ -2494,6 +2516,48 @@ fn looks_like_prompt_tail(line: &[u8]) -> bool {
     }
 
     looks_like_unicode_prompt_tail(trimmed)
+}
+
+/// Whether the `%` that ends at `end` in `line`, with `after` written after
+/// `line`, can end a prompt. What follows it decides: a blank (`host% `,
+/// csh's `% `) ends one. Right after a name, a lowercase letter (a command
+/// typed at `host%`) or nothing yet (a read that ends at the prompt) ends one
+/// too. An uppercase letter, a digit or a mark after it is output, such as a
+/// syslog tag (`r1 %LINK-3-UPDOWN`) or `%2F` in a URL; after a blank, as in
+/// `r1 %`, the line is judged again when the next byte comes. A `%` after a
+/// number is a percentage (`0% packet loss`), and one after an IPv6 address
+/// starts the address's zone.
+fn percent_ends_prompt(line: &[u8], end: usize, after: &[u8]) -> bool {
+    let before = &line[..end - 1];
+    let word = &before[before
+        .iter()
+        .rposition(u8::is_ascii_whitespace)
+        .map_or(0, |idx| idx + 1)..];
+    let number = word.iter().any(u8::is_ascii_digit)
+        && word
+            .iter()
+            .all(|byte| byte.is_ascii_digit() || *byte == b'.');
+    // Hex digits, colons and dots with two colons or more.
+    let address = before
+        .iter()
+        .rev()
+        .take_while(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
+        .filter(|byte| **byte == b':')
+        .count()
+        >= 2;
+    if number || address {
+        return false;
+    }
+    // A name ends in a letter, a digit, `~` or `]` and has no `%` in it.
+    let name = !word.contains(&b'%')
+        && word
+            .last()
+            .is_some_and(|last| last.is_ascii_alphanumeric() || matches!(last, b'~' | b']'));
+    match line.get(end).or(after.first()) {
+        Some(byte) if byte.is_ascii_whitespace() => true,
+        Some(byte) => name && byte.is_ascii_lowercase(),
+        None => name,
+    }
 }
 
 fn looks_like_unicode_prompt_tail(trimmed: &[u8]) -> bool {
@@ -2590,12 +2654,14 @@ fn prompt_echo_cr_prefix_len(bytes: &[u8], previous_visible_tail: &[u8]) -> Opti
         || looks_like_prompt_tail(previous_visible_tail);
     let mut before_cr_line = Vec::new();
     let mut after_cr_line = Vec::new();
+    let mut first_line = true;
 
     for (visible_idx, mapped) in visible.iter().enumerate() {
         match mapped.byte {
             b'\r' => {}
             b'\n' => {
                 before_cr_line.clear();
+                first_line = false;
                 continue;
             }
             byte => {
@@ -2604,9 +2670,15 @@ fn prompt_echo_cr_prefix_len(bytes: &[u8], previous_visible_tail: &[u8]) -> Opti
             }
         }
 
+        let line_has_prompt_echo = if first_line {
+            first_line_has_prompt_echo(previous_visible_tail, &before_cr_line)
+        } else {
+            contains_prompt_echo_in_visible_line(&before_cr_line)
+        };
+        first_line = false;
         let idx = mapped.raw;
         if bytes.get(idx + 1) == Some(&b'\n') {
-            if contains_prompt_echo_in_visible_line(&before_cr_line) {
+            if line_has_prompt_echo {
                 return Some(idx + 2);
             }
             before_cr_line.clear();
@@ -2620,7 +2692,7 @@ fn prompt_echo_cr_prefix_len(bytes: &[u8], previous_visible_tail: &[u8]) -> Opti
         let has_echo_before_cr = before_cr_line
             .iter()
             .any(|byte| !byte.is_ascii_whitespace())
-            && (contains_prompt_echo_in_visible_line(&before_cr_line) || previous_continues_prompt);
+            && (line_has_prompt_echo || previous_continues_prompt);
         if has_echo_before_cr {
             after_cr_line.clear();
             after_cr_line.extend(
@@ -2650,10 +2722,6 @@ fn prompt_echo_lf_prefix_len(bytes: &[u8], previous_visible_tail: &[u8]) -> Opti
             .position(|mapped| matches!(mapped.byte, b'\r' | b'\n'))
             .map(|idx| line_start + idx)
             .unwrap_or(visible.len());
-        let first_line_continues_prompt = line_start == 0
-            && (looks_like_prompt_tail(previous_visible_tail)
-                || contains_prompt_echo_in_visible_line(previous_visible_tail));
-
         let line_has_prompt_echo = if line_start < line_end {
             line.clear();
             line.extend(
@@ -2661,9 +2729,11 @@ fn prompt_echo_lf_prefix_len(bytes: &[u8], previous_visible_tail: &[u8]) -> Opti
                     .iter()
                     .map(|mapped| mapped.byte),
             );
-            contains_prompt_echo_in_visible_line(&line)
-                || (first_line_continues_prompt
-                    && line.iter().any(|byte| !byte.is_ascii_whitespace()))
+            if line_start == 0 {
+                first_line_has_prompt_echo(previous_visible_tail, &line)
+            } else {
+                contains_prompt_echo_in_visible_line(&line)
+            }
         } else {
             false
         };
@@ -2692,19 +2762,30 @@ fn prompt_echo_lf_prefix_len(bytes: &[u8], previous_visible_tail: &[u8]) -> Opti
     None
 }
 
-fn contains_prompt_echo_before_lf_visible(visible: &[u8]) -> bool {
+fn contains_prompt_echo_before_lf_visible(line_tail: &[u8], visible: &[u8]) -> bool {
     // A line this chunk already ended with LF is finished output, not a command
     // line still being echoed. A CRLF line already has nothing after its CR to
     // match below; a bare LF or LF-CR ending must not match either.
     if visible.contains(&b'\n') {
         return false;
     }
-    let start = visible
-        .iter()
-        .rposition(|byte| *byte == b'\r')
-        .map(|idx| idx + 1)
-        .unwrap_or(0);
-    contains_prompt_echo_in_visible_line(&visible[start..])
+    match visible.iter().rposition(|byte| *byte == b'\r') {
+        Some(cr) => contains_prompt_echo_in_visible_line(&visible[cr + 1..]),
+        None => first_line_has_prompt_echo(line_tail, visible),
+    }
+}
+
+/// Whether `line`, the part of a read up to its first CR or LF, reads as a
+/// prompt and a typed command together with `line_tail`, what is already
+/// written of the line it goes on. A prompt starts where its line starts,
+/// not wherever a read starts: after `TAB inet6 ` was written, a read that
+/// starts `host# up` is output.
+fn first_line_has_prompt_echo(line_tail: &[u8], line: &[u8]) -> bool {
+    if line_tail.is_empty() {
+        return contains_prompt_echo_in_visible_line(line);
+    }
+    line.iter().any(|byte| !byte.is_ascii_whitespace())
+        && contains_prompt_echo_in_visible_line(&[line_tail, line].concat())
 }
 
 /// Reports whether an escape sequence moves back over, or deletes within, text
@@ -2725,7 +2806,7 @@ fn contains_prompt_echo_in_visible_line(line: &[u8]) -> bool {
         if !is_prompt_tail_candidate_end(&line[..prompt_end]) {
             continue;
         }
-        if !looks_like_prompt_echo_prefix(&line[..prompt_end]) {
+        if !looks_like_prompt_echo_prefix(&line[..prompt_end], &line[prompt_end..]) {
             continue;
         }
         if line[prompt_end..]
@@ -2739,8 +2820,8 @@ fn contains_prompt_echo_in_visible_line(line: &[u8]) -> bool {
     false
 }
 
-fn looks_like_prompt_echo_prefix(line: &[u8]) -> bool {
-    if !looks_like_prompt_tail(line) {
+fn looks_like_prompt_echo_prefix(line: &[u8], after: &[u8]) -> bool {
+    if !prompt_tail_before(line, after) {
         return false;
     }
 
@@ -3729,14 +3810,16 @@ impl LastLine {
 }
 
 /// A prompt tail that is not a percentage: `Downloading 50% ` passes
-/// [`looks_like_prompt_tail`] but is a progress display.
+/// [`looks_like_prompt_tail`] but is a progress display. Nothing more is
+/// written right after the stretch, so a `%` at its end counts as one before
+/// a blank (`host%`).
 fn looks_like_prompt_end(stretch: &[u8]) -> bool {
     let trimmed = trim_ascii_whitespace_end(stretch);
     let percentage = trimmed
         .strip_suffix(b"%")
         .and_then(|rest| rest.last())
         .is_some_and(u8::is_ascii_digit);
-    !percentage && looks_like_prompt_tail(stretch)
+    !percentage && prompt_tail_before(stretch, b" ")
 }
 
 /// The number one decimal parameter spells as a terminal reads it, with
@@ -5918,20 +6001,39 @@ fn address_tail_start(chunk: &AnsiChunk) -> Option<usize> {
     let mut start = bytes.len() - run;
     // The last bytes of an escape such as `ESC[0m` are letters or digits, so
     // the run can begin inside one that ends right before the address. Start
-    // after it, unless a member byte comes right before it: one read sees that
-    // byte left of the address, the next read would not.
+    // after it. Escapes are no text: one read sees the byte before the
+    // escapes that end where the address starts (`x:ESC[2~`, or grep's
+    // `ESC[01;31mESC[K`) right left of the address, the next read would not,
+    // so a member byte there keeps the address from being held. One read
+    // colors an address after `/`, `-` or `%`, so those do not.
     let mut offset = 0;
+    let mut escapes_from = None;
     for token in &chunk.tokens {
         let end = offset + token.as_bytes().len();
+        let escape = matches!(token, Token::Ansi(_));
         if end > start {
-            if offset < start && matches!(token, Token::Ansi(_)) {
-                if offset > 0 && member(bytes[offset - 1]) {
-                    return None;
-                }
+            let first = if escape && offset < start {
                 start = end;
+                Some(escapes_from.unwrap_or(offset))
+            } else if offset == start {
+                escapes_from
+            } else {
+                None
+            };
+            if first.is_some_and(|first| {
+                first > 0
+                    && member(bytes[first - 1])
+                    && !matches!(bytes[first - 1], b'/' | b'-' | b'%')
+            }) {
+                return None;
             }
             break;
         }
+        escapes_from = if escape {
+            escapes_from.or(Some(offset))
+        } else {
+            None
+        };
         offset = end;
     }
     let tail = &bytes[start..];

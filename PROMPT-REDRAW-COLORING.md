@@ -27,8 +27,8 @@ The lines are colored only when all of these hold:
   counts too. Without
   its trailing spaces the text must end in `>`, `#`, `$` or `%`, or in a
   Unicode prompt mark such as `❯`, among the other conditions in
-  `looks_like_prompt_tail`. A number followed by `%`, such as `50% `, does
-  not count.
+  `looks_like_prompt_tail`. A `%` does not count after a digit or an IPv6
+  address, so `50% `, `r1% ` and `fe80::1%` do not count.
 - PrismTTY follows the cursor's column on that line, on a terminal of the
   width it read, while the column is certain. A carriage return, or `CSI G`
   with a count it can read, makes it certain, and `CSI C` and `CSI D` keep

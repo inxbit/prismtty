@@ -83,6 +83,23 @@ All notable changes to PrismTTY are documented here.
   prompt-like text too, as they already did on other lines: when
   `--strip-ansi` or `--sanitize` removes the control after it, or a read cuts
   that control, it is written when more output arrives.
+- On a terminal, a line with a `%` followed by more text lost its colors
+  after the `%` wherever a read ended in it, program colors included:
+  PrismTTY took the text before the `%` for a prompt and the rest for a
+  typed command. Syslog tags such as `%LINK-3-UPDOWN`, a link-local
+  address with a zone such as `%en0`, and `0% packet loss` were hit: of
+  5,000 tags in a generated 20,000-line table, 421 were plain on a
+  terminal and 70 in a file; now 66 to 70 are. A `%` now ends a prompt only when no number or
+  IPv6 address comes before it and a blank follows it, or when it
+  follows a name (a word ending in a letter, a digit, `~` or `]`) and a
+  lowercase letter or nothing yet follows it; and a read that starts
+  inside a line is judged with the start of that line. At a prompt such
+  as `2024% ` or `host:/%`, a recalled command can appear 250 ms late,
+  and a recalled or pasted command can get output colors. Text before a
+  `#`, `>` or `$` inside a line, a line that starts with `% `, and a `%`
+  after a name (`cpu%idle`, `/caf%c3%a9`, or `/caf%C3%A9` where a read
+  ends right after the `%`) can still lose their colors where a read
+  ends. Every release has the bug.
 
 ### Documentation
 
