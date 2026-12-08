@@ -989,6 +989,7 @@ fn interactive_script_with_unusable_interpreter_exits_127() {
             .openpty(PtySize::default())
             .expect("openpty");
         let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+        builder.env("PRISMTTY_RUNTIME_DIR", work.path().join("runtime"));
         builder.cwd(work.path());
         builder.arg(format!("./{name}"));
         let child = pair

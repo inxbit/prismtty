@@ -6,6 +6,42 @@ use std::process::{Command as StdCommand, Stdio};
 use std::thread;
 use std::time::Duration;
 
+/// The crate's binary `name` with a runtime folder, a home and a config
+/// folder of its own, removed with the command. Without them a run uses the
+/// default runtime folder of whoever runs the tests, which their live sessions
+/// share, and reads their config files.
+fn bin(name: &str) -> BinCommand {
+    let scratch = tempfile::tempdir().expect("scratch folder");
+    let mut command = Command::cargo_bin(name).expect("binary exists");
+    command
+        .env("PRISMTTY_RUNTIME_DIR", scratch.path().join("runtime"))
+        .env("HOME", scratch.path().join("home"))
+        .env("XDG_CONFIG_HOME", scratch.path().join("config"));
+    BinCommand {
+        command,
+        _scratch: scratch,
+    }
+}
+
+struct BinCommand {
+    command: Command,
+    _scratch: tempfile::TempDir,
+}
+
+impl std::ops::Deref for BinCommand {
+    type Target = Command;
+
+    fn deref(&self) -> &Command {
+        &self.command
+    }
+}
+
+impl std::ops::DerefMut for BinCommand {
+    fn deref_mut(&mut self) -> &mut Command {
+        &mut self.command
+    }
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn wait_with_max_rss(child: &mut std::process::Child) -> (i32, u64) {
     let mut status = 0;
@@ -41,7 +77,7 @@ fn wait_with_max_rss(child: &mut std::process::Child) -> (i32, u64) {
 
 #[test]
 fn generated_help_lists_core_flags_and_profile_commands() {
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("--help");
 
     cmd.assert()
@@ -98,11 +134,7 @@ fn cli_usage_errors_include_context_without_pinning_clap_wording() {
     let expected_words = ["value", "required", "expected", "unexpected", "unknown"];
 
     for (args, context) in cases {
-        let output = Command::cargo_bin("prismtty")
-            .expect("binary exists")
-            .args(*args)
-            .output()
-            .expect("command runs");
+        let output = bin("prismtty").args(*args).output().expect("command runs");
         assert!(
             !output.status.success(),
             "expected {args:?} to fail, stdout: {:?}, stderr: {:?}",
@@ -151,11 +183,7 @@ fn profiles_subcommands_reject_surplus_arguments() {
     ];
 
     for (args, surplus) in cases {
-        let output = Command::cargo_bin("prismtty")
-            .expect("binary exists")
-            .args(*args)
-            .output()
-            .expect("command runs");
+        let output = bin("prismtty").args(*args).output().expect("command runs");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
             !output.status.success(),
@@ -171,8 +199,7 @@ fn profiles_subcommands_reject_surplus_arguments() {
 
 #[test]
 fn cli_usage_errors_preserve_lines_and_prefix_untrusted_continuations() {
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .arg("--not-a-real-flag\nforged diagnostic")
         .output()
         .expect("command runs");
@@ -199,7 +226,7 @@ fn cli_usage_errors_preserve_lines_and_prefix_untrusted_continuations() {
 
 #[test]
 fn stdin_mode_highlights_with_forced_profile() {
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("--profile")
         .arg("generic")
         .write_stdin("192.0.2.1 down\n");
@@ -300,8 +327,10 @@ fn stdin_mode_waits_for_input_on_a_nonblocking_stdin() {
     };
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
+    let runtime = tempfile::tempdir().expect("runtime directory");
 
     let child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+        .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
         .args(["--profile", "generic", "--config"])
         .arg(empty_config.path())
         .stdin(Stdio::from(read_end))
@@ -593,7 +622,7 @@ fn stdin_mode_colors_an_address_and_a_port_that_a_full_read_cuts() {
 fn wrapped_command_can_trace_pty_output_bytes() {
     let trace = tempfile::NamedTempFile::new().expect("trace file");
 
-    let mut cmd = Command::cargo_bin("ptty").expect("ptty binary exists");
+    let mut cmd = bin("ptty");
     cmd.arg("--trace-io")
         .arg(trace.path())
         .arg("printf")
@@ -619,7 +648,7 @@ fn wrapped_command_can_trace_pty_output_bytes() {
 #[test]
 #[cfg(unix)]
 fn wrapped_child_killed_by_signal_reports_128_plus_signal() {
-    let mut cmd = Command::cargo_bin("ptty").expect("ptty binary exists");
+    let mut cmd = bin("ptty");
     cmd.arg("sh").arg("-c").arg("kill -TERM $$");
     cmd.assert().code(143);
 }
@@ -628,7 +657,7 @@ fn wrapped_child_killed_by_signal_reports_128_plus_signal() {
 #[test]
 #[cfg(unix)]
 fn wrapped_child_nonzero_exit_code_is_preserved() {
-    let mut cmd = Command::cargo_bin("ptty").expect("ptty binary exists");
+    let mut cmd = bin("ptty");
     cmd.arg("sh").arg("-c").arg("exit 7");
     cmd.assert().code(7);
 }
@@ -640,8 +669,12 @@ fn wrapped_child_nonzero_exit_code_is_preserved() {
 fn wrapped_exit_code_survives_an_inherited_ignored_sigchld() {
     use std::os::unix::process::CommandExt;
 
+    let runtime = tempfile::tempdir().expect("runtime directory");
     let mut command = StdCommand::new(assert_cmd::cargo::cargo_bin("ptty"));
-    command.args(["sh", "-c", "exit 3"]).stdin(Stdio::null());
+    command
+        .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
+        .args(["sh", "-c", "exit 3"])
+        .stdin(Stdio::null());
     // SAFETY: signal is async-signal-safe and runs in the forked child before exec.
     unsafe {
         command.pre_exec(|| {
@@ -682,8 +715,7 @@ fn wrapped_command_spawn_failures_use_shell_exit_codes() {
         ("./subdir", 126, "is a directory"),
     ];
     for (program, code, message) in cases {
-        let output = Command::cargo_bin("ptty")
-            .expect("ptty binary exists")
+        let output = bin("ptty")
             .current_dir(work.path())
             .env("PATH", work.path())
             .arg(program)
@@ -742,8 +774,7 @@ fn wrapped_script_with_unusable_interpreter_uses_shell_exit_codes() {
         ("./ok.sh", 0),
     ];
     for (program, code) in cases {
-        let output = Command::cargo_bin("ptty")
-            .expect("ptty binary exists")
+        let output = bin("ptty")
             .current_dir(work.path())
             .env("PATH", work.path())
             .arg(program)
@@ -784,8 +815,7 @@ fn wrapped_script_with_unusable_interpreter_uses_shell_exit_codes() {
 #[test]
 #[cfg(unix)]
 fn wrapped_command_gets_end_of_input_when_stdin_is_not_a_terminal() {
-    Command::cargo_bin("ptty")
-        .expect("ptty binary exists")
+    bin("ptty")
         .args([
             "sh",
             "-c",
@@ -797,8 +827,7 @@ fn wrapped_command_gets_end_of_input_when_stdin_is_not_a_terminal() {
         .success()
         .stdout(predicate::str::contains("stdin-eof"));
 
-    let output = Command::cargo_bin("ptty")
-        .expect("ptty binary exists")
+    let output = bin("ptty")
         .arg("cat")
         .write_stdin("")
         .timeout(Duration::from_secs(10))
@@ -821,8 +850,7 @@ fn wrapped_command_gets_end_of_input_when_stdin_is_not_a_terminal() {
 #[test]
 #[cfg(unix)]
 fn wrapped_command_sees_end_of_input_on_every_read_when_stdin_is_not_a_terminal() {
-    let output = Command::cargo_bin("ptty")
-        .expect("ptty binary exists")
+    let output = bin("ptty")
         .args([
             "sh",
             "-c",
@@ -848,8 +876,7 @@ fn wrapped_command_sees_end_of_input_on_every_read_when_stdin_is_not_a_terminal(
 #[test]
 #[cfg(unix)]
 fn wrapped_command_in_raw_mode_reads_no_fabricated_input_when_stdin_is_not_a_terminal() {
-    let output = Command::cargo_bin("ptty")
-        .expect("ptty binary exists")
+    let output = bin("ptty")
         .args([
             "sh",
             "-c",
@@ -875,8 +902,7 @@ fn wrapped_command_in_raw_mode_reads_no_fabricated_input_when_stdin_is_not_a_ter
 #[test]
 #[cfg(unix)]
 fn wrapped_command_reads_piped_stdin() {
-    let output = Command::cargo_bin("ptty")
-        .expect("ptty binary exists")
+    let output = bin("ptty")
         .args([
             "sh",
             "-c",
@@ -915,8 +941,7 @@ fn wrapped_command_exec_failure_after_the_fork_uses_shell_exit_codes() {
     fs::write(&outer, format!("#!{}\necho ran\n", inner.display())).expect("write outer");
     fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).expect("outer is executable");
 
-    let output = Command::cargo_bin("ptty")
-        .expect("ptty binary exists")
+    let output = bin("ptty")
         .current_dir(work.path())
         .arg("./outer.sh")
         .write_stdin("")
@@ -1106,8 +1131,7 @@ fn wrapped_command_runs_in_callers_working_directory() {
         &["bin/probe.sh"],
     ];
     for command in commands {
-        let output = Command::cargo_bin("ptty")
-            .expect("ptty binary exists")
+        let output = bin("ptty")
             .current_dir(&work_path)
             .env("HOME", home.path())
             .args(command)
@@ -1153,6 +1177,7 @@ fn wrapped_command_in_deleted_directory_does_not_run_in_home() {
             .arg(&ptty)
             .args(command)
             .env("HOME", &home)
+            .env("PRISMTTY_RUNTIME_DIR", base.path().join("runtime"))
             .stdin(Stdio::null())
             .output()
             .expect("ptty runs")
@@ -1217,6 +1242,7 @@ fn wrapped_command_starts_when_the_working_directory_cannot_be_searched() {
         .arg(&locked)
         .arg(assert_cmd::cargo::cargo_bin("ptty"))
         .env("HOME", home.path())
+        .env("PRISMTTY_RUNTIME_DIR", base.path().join("runtime"))
         .stdin(Stdio::null())
         .output()
         .expect("ptty runs");
@@ -1274,6 +1300,7 @@ fn wrapped_command_reports_a_home_fallback_it_cannot_enter() {
         .arg(&locked)
         .arg(assert_cmd::cargo::cargo_bin("ptty"))
         .env("HOME", &missing_home)
+        .env("PRISMTTY_RUNTIME_DIR", base.path().join("runtime"))
         .stdin(Stdio::null())
         .output()
         .expect("ptty runs");
@@ -1301,8 +1328,7 @@ rules:
     )
     .expect("write temp config");
 
-    let mut cmd = Command::cargo_bin("ct")
-        .unwrap_or_else(|_| Command::cargo_bin("prismtty").expect("binary exists"));
+    let mut cmd = bin("ct");
     cmd.arg("-R")
         .arg("--pcre")
         .arg("-c")
@@ -1317,7 +1343,7 @@ rules:
 
 #[test]
 fn sanitize_preserves_trailing_partial_utf8_as_binary_output() {
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("--sanitize").write_stdin(vec![b'a', 0xe2]);
 
     let output = cmd.output().expect("command runs");
@@ -1337,7 +1363,7 @@ fn filtered_modes_preserve_invalid_binary_and_all_partial_utf8_prefixes_at_eof()
 
     for mode in ["--sanitize", "--strip-ansi"] {
         for input in &inputs {
-            let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+            let mut cmd = bin("prismtty");
             cmd.arg(mode)
                 .arg("--config")
                 .arg(empty_config.path())
@@ -1385,7 +1411,7 @@ fn raw_c1_filtering_contract_matches_strip_and_sanitize_modes() {
             input.as_slice(),
         ),
     ] {
-        let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+        let mut cmd = bin("prismtty");
         cmd.args(&args)
             .arg("--config")
             .arg(empty_config.path())
@@ -1427,9 +1453,11 @@ fn reads_ending_in_runs_of_cut_off_characters_do_not_hide_their_text() {
     input.extend_from_slice(b"tail line\n");
     let mut file = tempfile::NamedTempFile::new().expect("input file");
     file.write_all(&input).expect("write input");
+    let runtime = tempfile::tempdir().expect("runtime directory");
 
     for mode in [None, Some("--sanitize"), Some("--strip-ansi")] {
         let output = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+            .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
             .args(mode)
             .args(["--profile", "generic", "--config"])
             .arg(empty_config.path())
@@ -1649,7 +1677,7 @@ fn escape_ended_string_controls_do_not_hide_later_output() {
         (vec![], input.as_slice()),
         (vec!["--sanitize"], sanitized.as_slice()),
     ] {
-        let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+        let mut cmd = bin("prismtty");
         cmd.args(&args)
             .arg("--config")
             .arg(empty_config.path())
@@ -1685,8 +1713,7 @@ fn sanitize_drops_escapes_that_latin1_characters_would_complete() {
         // A character cut off by the end of the input stays whole.
         (b"a\x1b\xe2\x9d", b"a\xe2\x9d"),
     ] {
-        let mut cmd = Command::cargo_bin("ct")
-            .unwrap_or_else(|_| Command::cargo_bin("prismtty").expect("binary exists"));
+        let mut cmd = bin("ct");
         cmd.arg("--sanitize")
             .arg("--config")
             .arg(empty_config.path())
@@ -1698,8 +1725,7 @@ fn sanitize_drops_escapes_that_latin1_characters_would_complete() {
     }
 
     // The same holds for a command's output read from its PTY.
-    let output = Command::cargo_bin("ptty")
-        .expect("ptty binary exists")
+    let output = bin("ptty")
         .arg("--sanitize")
         .arg("--config")
         .arg(empty_config.path())
@@ -1754,8 +1780,7 @@ fn sanitize_drops_escapes_that_c1_controls_follow() {
         ("C", b"a\x1b[1\x1b\xc2\x9b\x1b]0;t\x07", b"a"),
         ("en_US.UTF-8", b"a\x1b[1\x1b\xc2\x9b\x1b]0;t\x07", b"a"),
     ] {
-        let mut cmd = Command::cargo_bin("ct")
-            .unwrap_or_else(|_| Command::cargo_bin("prismtty").expect("binary exists"));
+        let mut cmd = bin("ct");
         cmd.arg("--sanitize")
             .arg("--config")
             .arg(empty_config.path())
@@ -1781,8 +1806,7 @@ fn sanitize_drops_docs_sequences() {
     let expected = "a\u{201d}0;title\x07bcde\u{c0}f\n";
 
     for (sanitize, expected) in [(true, expected), (false, input)] {
-        let mut cmd = Command::cargo_bin("ct")
-            .unwrap_or_else(|_| Command::cargo_bin("prismtty").expect("binary exists"));
+        let mut cmd = bin("ct");
         if sanitize {
             cmd.arg("--sanitize");
         }
@@ -1822,8 +1846,7 @@ fn sanitize_drops_csis_that_could_switch_xterm_out_of_utf8() {
         ("en_US.UTF-8", true, in_utf8.as_slice()),
         ("en_US.UTF-8", false, input.as_slice()),
     ] {
-        let mut cmd = Command::cargo_bin("ct")
-            .unwrap_or_else(|_| Command::cargo_bin("prismtty").expect("binary exists"));
+        let mut cmd = bin("ct");
         if sanitize {
             cmd.arg("--sanitize");
         }
@@ -1842,7 +1865,7 @@ fn sanitize_drops_csis_that_could_switch_xterm_out_of_utf8() {
 
 #[test]
 fn profiles_list_includes_v1_builtin_profiles() {
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("profiles").arg("list");
 
     cmd.assert()
@@ -1859,7 +1882,7 @@ fn profiles_list_includes_v1_builtin_profiles() {
 
 #[test]
 fn profiles_show_describes_a_builtin_profile() {
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("profiles").arg("show").arg("cisco");
 
     cmd.assert()
@@ -1892,7 +1915,7 @@ rules:
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
 
-    let mut list = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut list = bin("prismtty");
     list.env("XDG_CONFIG_HOME", xdg.path())
         .arg("profiles")
         .arg("list");
@@ -1900,7 +1923,7 @@ rules:
         .success()
         .stdout(predicate::str::contains("custom-router"));
 
-    let mut show = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut show = bin("prismtty");
     show.env("XDG_CONFIG_HOME", xdg.path())
         .arg("profiles")
         .arg("show")
@@ -1911,7 +1934,7 @@ rules:
         .stdout(predicate::str::contains("inherits: generic"))
         .stdout(predicate::str::contains("custom-router interface"));
 
-    let mut forced = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut forced = bin("prismtty");
     forced
         .env("XDG_CONFIG_HOME", xdg.path())
         .arg("-R")
@@ -1925,7 +1948,7 @@ rules:
         .success()
         .stdout(predicate::str::contains("\u{1b}[1;38;2;255;0;255mcust1/2"));
 
-    let mut detected = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut detected = bin("prismtty");
     detected
         .env("XDG_CONFIG_HOME", xdg.path())
         .arg("-R")
@@ -1971,7 +1994,7 @@ rules:
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.env("XDG_CONFIG_HOME", xdg.path())
         .arg("-R")
         .arg("--profile")
@@ -2009,7 +2032,7 @@ rules:
     )
     .expect("write temp profile");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("profiles").arg("validate").arg(file.path());
 
     cmd.assert()
@@ -2027,7 +2050,7 @@ fn profiles_validate_rejects_one_detection_hint_over_the_metadata_limit() {
     }
     writeln!(file, "rules: []").expect("write profile rules");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("profiles").arg("validate").arg(file.path());
 
     cmd.assert().failure().stderr(predicate::str::contains(
@@ -2052,7 +2075,7 @@ rules:
     )
     .expect("write temp profile");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("profiles").arg("validate").arg(file.path());
 
     cmd.assert().failure().stderr(predicate::str::contains(
@@ -2093,7 +2116,7 @@ rules:
     )
     .expect("write child profile");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.env("XDG_CONFIG_HOME", xdg.path())
         .arg("profiles")
         .arg("validate")
@@ -2109,7 +2132,7 @@ fn profiles_test_highlights_a_fixture_file() {
     let mut file = tempfile::NamedTempFile::new().expect("temp file");
     writeln!(file, "Gi0/1 is down 192.0.2.1").expect("write fixture");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("profiles")
         .arg("test")
         .arg("cisco")
@@ -2127,8 +2150,7 @@ fn profiles_test_neutralizes_partial_terminal_control_at_eof() {
     let fixture = tempfile::NamedTempFile::new().expect("temp fixture");
     fs::write(fixture.path(), b"safe\x1b[31").expect("fixture writes");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .arg("profiles")
         .arg("test")
         .arg("generic")
@@ -2153,7 +2175,7 @@ fn profiles_test_rejects_oversized_fixture_files() {
         .set_len(16 * 1024 * 1024 + 1)
         .expect("sparse fixture size sets");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("profiles")
         .arg("test")
         .arg("generic")
@@ -2187,7 +2209,7 @@ rules:
     input.push(b'b');
     fs::write(fixture.path(), input).expect("write fixture");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.env("XDG_CONFIG_HOME", xdg.path())
         .arg("profiles")
         .arg("test")
@@ -2230,8 +2252,7 @@ rules:
     input.push(b'a');
     fs::write(fixture.path(), &input).expect("write fixture");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .env("XDG_CONFIG_HOME", xdg.path())
         .args(["profiles", "test", "pathological"])
         .arg(fixture.path())
@@ -2264,7 +2285,7 @@ rules:
 
 #[test]
 fn ptty_alias_supports_stdin_mode() {
-    let mut cmd = Command::cargo_bin("ptty").expect("ptty binary exists");
+    let mut cmd = bin("ptty");
     cmd.arg("--profile")
         .arg("generic")
         .write_stdin("198.51.100.7 up\n");
@@ -2277,7 +2298,7 @@ fn ptty_alias_supports_stdin_mode() {
 
 #[test]
 fn no_dynamic_profile_flag_is_accepted() {
-    let mut cmd = Command::cargo_bin("ptty").expect("ptty binary exists");
+    let mut cmd = bin("ptty");
     cmd.arg("--no-dynamic-profile")
         .arg("--profile")
         .arg("generic")
@@ -2294,7 +2315,7 @@ fn benchmark_reports_per_rule_timings() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("--benchmark")
         .arg("--profile")
         .arg("generic")
@@ -2318,7 +2339,7 @@ fn benchmark_reports_raw_bytes_read_before_sanitization() {
     writeln!(empty_config, "rules: []").expect("write empty config");
     let input = b"safe\x1b]0;hidden-title\x07after\n";
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("--benchmark")
         .arg("--sanitize")
         .arg("--profile")
@@ -2340,8 +2361,7 @@ fn show_profile_reports_selected_profiles_to_stderr() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
 
-    let mut cmd = Command::cargo_bin("ptty")
-        .unwrap_or_else(|_| Command::cargo_bin("prismtty").expect("binary exists"));
+    let mut cmd = bin("ptty");
     cmd.arg("--show-profile")
         .arg("--config")
         .arg(empty_config.path())
@@ -2363,8 +2383,7 @@ fn profiles_test_applies_sanitize_and_strip_ansi_to_the_fixture() {
         .expect("write fixture");
 
     let run = |flag: &str| {
-        let output = Command::cargo_bin("prismtty")
-            .expect("binary exists")
+        let output = bin("prismtty")
             .arg(flag)
             .args(["profiles", "test", "generic"])
             .arg(fixture.path())
@@ -2396,8 +2415,7 @@ fn empty_input_still_reports_the_profile_and_the_benchmark() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .args(["--show-profile", "--benchmark", "--profile", "generic"])
         .arg("--config")
         .arg(empty_config.path())
@@ -2426,8 +2444,7 @@ fn strong_signals_match_only_where_they_begin_a_word() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
     let selected = |line: &str| {
-        let output = Command::cargo_bin("prismtty")
-            .expect("binary exists")
+        let output = bin("prismtty")
             .arg("--show-profile")
             .arg("--config")
             .arg(empty_config.path())
@@ -2483,7 +2500,7 @@ fn filter_with_locale(
     locale: &[(&str, &str)],
     input: &[u8],
 ) -> Vec<u8> {
-    let mut command = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut command = bin("prismtty");
     command
         .args(["--rgb", "--no-auto-detect", "--config"])
         .arg(config)
@@ -2610,7 +2627,7 @@ fn prismtty_in_locale(
     locale: &[(&str, &str)],
     input: &[u8],
 ) -> std::process::Output {
-    let mut command = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut command = bin("prismtty");
     command
         .args(args)
         .env_remove("LC_ALL")
@@ -3100,7 +3117,7 @@ fn raw_c1_string_payload_is_not_used_for_profile_detection() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.arg("--show-profile")
         .arg("--config")
         .arg(empty_config.path())
@@ -3142,8 +3159,7 @@ fn show_profile_reports_linux_cisco_and_fortinet_detections() {
             "prismtty: profiles selected: generic, fortinet",
         ),
     ] {
-        let mut cmd = Command::cargo_bin("ptty")
-            .unwrap_or_else(|_| Command::cargo_bin("prismtty").expect("binary exists"));
+        let mut cmd = bin("ptty");
         cmd.arg("--show-profile")
             .arg("--config")
             .arg(empty_config.path())
@@ -3159,8 +3175,10 @@ fn show_profile_reports_linux_cisco_and_fortinet_detections() {
 fn show_profile_promotes_after_delayed_nexus_banner() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
+    let runtime = tempfile::tempdir().expect("runtime directory");
 
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("ptty"))
+        .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
         .arg("--show-profile")
         .arg("--config")
         .arg(empty_config.path())
@@ -3286,7 +3304,7 @@ fn reload_flag_requests_reload_without_reading_stdin() {
 
 #[test]
 fn wrapped_command_output_is_highlighted() {
-    let mut cmd = Command::cargo_bin("ptty").expect("ptty binary exists");
+    let mut cmd = bin("ptty");
     cmd.arg("--profile")
         .arg("generic")
         .arg("printf")
@@ -3301,7 +3319,7 @@ fn wrapped_command_output_is_highlighted() {
 
 #[test]
 fn wrapped_command_preserves_utf8_terminal_glyphs() {
-    let mut cmd = Command::cargo_bin("ptty").expect("binary exists");
+    let mut cmd = bin("ptty");
     cmd.arg("printf").arg("CPU: ━━━━━━━ ã é 🚀 \n");
 
     cmd.assert()
@@ -3321,7 +3339,7 @@ fn profiles_d_override_of_a_builtin_warns_on_stderr() {
     )
     .expect("write shadowing profile");
 
-    let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
+    let mut cmd = bin("prismtty");
     cmd.env("XDG_CONFIG_HOME", xdg.path())
         .write_stdin("router up\n");
 
@@ -4073,8 +4091,7 @@ fn a_utf_rule_that_can_match_nothing_survives_multibyte_text() {
     )
     .expect("write config");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .args(["--rgb", "--no-auto-detect", "--config"])
         .arg(config.path())
         .write_stdin("caf\u{e9}xx \u{4e2d}\u{6587}x\n")
@@ -4102,8 +4119,7 @@ fn a_utf_rule_is_not_reported_for_output_that_is_not_utf8() {
     )
     .expect("write config");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .args(["--rgb", "--no-auto-detect", "--config"])
         .arg(config.path())
         .write_stdin(b"\xc3\xb6 caf\xe9 \xc3\xa4\nnoise \xff\n\xc3\xbc\n".as_slice())
@@ -4129,8 +4145,7 @@ fn benchmark_counts_no_match_error_for_output_that_is_not_utf8() {
     )
     .expect("write config");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .args(["--benchmark", "--no-auto-detect", "--config"])
         .arg(config.path())
         .write_stdin(b"caf\xe9 \xc3\xa4\nnoise \xff\n\xc3\xbc\n".as_slice())
@@ -4155,8 +4170,7 @@ fn a_rule_compile_error_reports_the_offset_in_the_rule_as_written() {
     )
     .expect("write config");
 
-    Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    bin("prismtty")
         .args(["--no-auto-detect", "--config"])
         .arg(config.path())
         .write_stdin("x\n")
@@ -4221,8 +4235,7 @@ fn profiles_test_names_the_fixture_it_cannot_read() {
     let temp = tempfile::tempdir().expect("tempdir");
     let missing = temp.path().join("missing-fixture.txt");
 
-    Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    bin("prismtty")
         .args(["profiles", "test", "generic"])
         .arg(&missing)
         .assert()
@@ -4242,8 +4255,7 @@ fn a_byte_mode_rule_still_matches_inside_a_character_after_an_empty_match() {
     )
     .expect("write config");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .args(["--rgb", "--no-auto-detect", "--config"])
         .arg(config.path())
         .write_stdin("a\u{e9}\n")
@@ -4269,8 +4281,7 @@ fn profiles_test_colors_a_phrase_that_spans_the_64k_chunk_boundary() {
     let mut file = tempfile::NamedTempFile::new().expect("temp file");
     file.write_all(&fixture).expect("write fixture");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .args(["--rgb", "profiles", "test", "generic"])
         .arg(file.path())
         .output()
@@ -4312,8 +4323,7 @@ fn profiles_test_drops_the_title_string_with_both_flags() {
         .write_all(b"one \x1bktitle\x1b\\two\n")
         .expect("write fixture");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .args(["--sanitize", "--strip-ansi", "profiles", "test", "generic"])
         .arg(fixture.path())
         .output()
@@ -4834,8 +4844,7 @@ fn the_selected_profile_notice_and_the_benchmark_report_cut_a_long_value() {
     )
     .expect("write the config");
 
-    let output = Command::cargo_bin("prismtty")
-        .expect("binary exists")
+    let output = bin("prismtty")
         .env("XDG_CONFIG_HOME", xdg.path())
         .args(["--show-profile", "--benchmark", "--config"])
         .arg(&config)

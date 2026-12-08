@@ -1803,7 +1803,13 @@ mod tests {
             }
         }
 
-        let options = crate::cli::args::Options::default();
+        // An empty config of its own: without one the session reads the
+        // config files of whoever runs the tests.
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
         let input = super::InputSource {
             interactive: false,
             pty_fd: None,
