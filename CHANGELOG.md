@@ -4,6 +4,26 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- A relative `PRISMTTY_RUNTIME_DIR`, such as `rt`, was looked up from the
+  current directory of each process. A session started in one directory
+  registered in its `rt`, and `prismtty --reload` typed in another directory
+  created a second `rt` there, found no session, and printed
+  `Processes reloaded: 0` with exit code 0. With `PRISMTTY_RUNTIME_DIR` unset,
+  a `TMPDIR` that is empty or relative did the same with `prismtty-<uid>`.
+  Such a path is now refused like an empty `PRISMTTY_RUNTIME_DIR`, and nothing
+  is created under the current directory: a session prints
+  `prismtty: live reload disabled for this session:` with the reason,
+  `PRISMTTY_RUNTIME_DIR is not an absolute path (unset it or set it to an
+  absolute path)` or `TMPDIR is not an absolute path (set TMPDIR or
+  PRISMTTY_RUNTIME_DIR to an absolute path)`, and highlights its output as
+  before; `--reload` prints the same reason and exits with 1. A relative
+  path that worked because every command ran in the same directory now turns
+  live reload off as well: set an absolute path. Both READMEs now say the
+  path must be absolute. 1.6.11 has the bug (run on macOS); older versions
+  were not run.
+
 ### Documentation
 
 - The README now says what `prismtty profiles test` does and does not do: it

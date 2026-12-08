@@ -737,6 +737,22 @@ fn open_runtime_dir(dir: &Path, origin: DirOrigin) -> io::Result<Directory> {
             "PRISMTTY_RUNTIME_DIR is set but empty (unset it or set it to a directory)",
         ));
     }
+    if !dir.is_absolute() {
+        // A relative path is looked up from the current directory of each
+        // process, so a reload request typed in another directory would not
+        // reach the session, and each would create a directory where it runs.
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            match origin {
+                DirOrigin::Override => {
+                    "PRISMTTY_RUNTIME_DIR is not an absolute path (unset it or set it to an absolute path)"
+                }
+                DirOrigin::Default => {
+                    "TMPDIR is not an absolute path (set TMPDIR or PRISMTTY_RUNTIME_DIR to an absolute path)"
+                }
+            },
+        ));
+    }
 
     let (file, tighten) = match origin {
         DirOrigin::Default => {
@@ -1974,6 +1990,63 @@ mod tests {
         let error = super::request_reload_in_dir("".as_ref(), super::DirOrigin::Override, |_| true)
             .expect_err("an empty path is refused");
         assert_eq!(error.to_string(), expected);
+    }
+
+    // A relative override was looked up from the current directory of each
+    // process: a session and a reload request typed in another directory used
+    // two directories, and each created one where it ran.
+    #[cfg(unix)]
+    #[test]
+    fn relative_user_supplied_runtime_dir_is_refused_by_name() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = relative_path_to(&temp.path().join("runtime"));
+        let expected =
+            "PRISMTTY_RUNTIME_DIR is not an absolute path (unset it or set it to an absolute path)";
+
+        let error = super::register_pid_file(&runtime, super::DirOrigin::Override, 42)
+            .expect_err("a relative path is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), expected);
+        let error = super::request_reload_in_dir(&runtime, super::DirOrigin::Override, |_| true)
+            .expect_err("a relative path is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), expected);
+        assert!(!temp.path().join("runtime").exists());
+    }
+
+    // An empty or relative TMPDIR made the default runtime directory relative
+    // the same way.
+    #[cfg(unix)]
+    #[test]
+    fn relative_default_runtime_dir_is_refused_naming_tmpdir() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = relative_path_to(&temp.path().join("runtime"));
+        let expected = "TMPDIR is not an absolute path (set TMPDIR or PRISMTTY_RUNTIME_DIR to an absolute path)";
+
+        let error = super::register_pid_file(&runtime, super::DirOrigin::Default, 42)
+            .expect_err("a relative path is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), expected);
+        let error = super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect_err("a relative path is refused");
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+        assert_eq!(error.to_string(), expected);
+        assert!(!temp.path().join("runtime").exists());
+    }
+
+    /// A relative path to `path`: up from the current directory to the root,
+    /// then down. A build that still takes it creates nothing outside `path`.
+    #[cfg(unix)]
+    fn relative_path_to(path: &std::path::Path) -> std::path::PathBuf {
+        let mut relative: std::path::PathBuf = std::env::current_dir()
+            .expect("current directory reads")
+            .components()
+            .skip(1)
+            .map(|_| std::path::Component::ParentDir)
+            .collect();
+        relative.push(path.strip_prefix("/").expect("path is absolute"));
+        assert!(relative.is_relative());
+        relative
     }
 
     // An unusable TMPDIR used to surface as a bare "Permission denied" with
