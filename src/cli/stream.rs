@@ -8449,12 +8449,17 @@ if mode == "stopped":
         os._exit(0)
     os.waitpid(other, os.WUNTRACED)
 elif mode == "grouped":
+    # The child alone sets its group and says so: on macOS a parent that
+    # sets it too, as a shell does, can be refused (EPERM) while the child
+    # sets it, and this helper would end before it says "ready".
+    r, w = os.pipe()
     other = os.fork()
     if other == 0:
         os.setpgid(0, 0)
+        os.write(w, b"x")
         time.sleep(60)
         os._exit(0)
-    os.setpgid(other, other)
+    os.read(r, 1)
 elif mode == "zombie":
     other = os.fork()
     if other == 0:
