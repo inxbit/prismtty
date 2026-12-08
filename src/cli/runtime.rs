@@ -1293,10 +1293,11 @@ fn runtime_not_regular_file(path: &Path) -> io::Error {
 }
 
 /// One look at the marker through the directory this session checked, with
-/// no open: every chunk of output asks.
+/// no open: every chunk of output asks. An empty marker is no marker:
+/// `--reload` creates it empty and then writes the text, one request.
 fn reload_marker(runtime_dir: &Directory) -> Option<ReloadMarker> {
     let metadata = stat_at(runtime_dir, RELOAD_CSTR).ok()?;
-    if !stat_is_regular(&metadata) || metadata.st_uid != current_uid() {
+    if !stat_is_regular(&metadata) || metadata.st_uid != current_uid() || metadata.st_size == 0 {
         return None;
     }
     Some(ReloadMarker {
@@ -1528,6 +1529,69 @@ mod tests {
 
         assert!(watcher.reload_requested());
         assert!(!watcher.reload_requested());
+    }
+
+    /// Creates the marker empty, as `--reload` does before it writes the
+    /// text, and returns its time.
+    #[cfg(unix)]
+    fn create_empty_marker(marker: &std::path::Path) -> std::time::SystemTime {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(marker)
+            .expect("empty marker creates")
+            .metadata()
+            .expect("empty marker stats")
+            .modified()
+            .expect("empty marker has a time")
+    }
+
+    const MARKER_TEXT: &[u8] = b"SystemTime { tv_sec: 1765000000, tv_nsec: 1 }\n";
+
+    // A session can look at the marker after `--reload` created it and
+    // before it wrote the text. That one request is taken once, at the full
+    // marker, even when the text lands in the same tick of the file clock.
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_takes_a_request_seen_half_written_once() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let marker = runtime.join("reload");
+        let mut watcher = watcher_for_runtime(&runtime);
+        let created = create_empty_marker(&marker);
+        let first = watcher.reload_requested();
+        rewrite_marker_keeping_its_stat(&marker, MARKER_TEXT, created);
+        let second = watcher.reload_requested();
+        let third = watcher.reload_requested();
+
+        assert_eq!((first, second, third), (false, true, false));
+    }
+
+    // An empty marker present when the session starts is noted as no marker,
+    // and the text written into it is one request. The count was one before
+    // the empty marker was ignored too: what this guards is the noted value.
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_takes_a_request_half_written_when_the_session_starts_once() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let marker = runtime.join("reload");
+        open_default_runtime(&runtime);
+        let created = create_empty_marker(&marker);
+        let baseline = super::reload_baseline_in(&runtime, super::DirOrigin::Default);
+        let noted_none = baseline.marker.is_none();
+        let mut watcher = watcher_with_baseline(&runtime, Some(baseline));
+        let first = watcher.reload_requested();
+        rewrite_marker_keeping_its_stat(&marker, MARKER_TEXT, created);
+        let second = watcher.reload_requested();
+        let third = watcher.reload_requested();
+
+        assert_eq!(
+            (noted_none, first, second, third),
+            (true, false, true, false)
+        );
     }
 
     // Each marker is one byte longer than the one it replaces, up to a limit
