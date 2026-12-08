@@ -602,7 +602,10 @@ creates missing parent directories with the permissions allowed by the process
 umask, then creates the final directory and sets it to mode 0700. An existing
 directory keeps its mode. A symbolic link, or a directory that your group or
 other users can write to, is refused, which only turns off live reload for that
-session. PrismTTY makes its own default directory private to you (mode 0700)
+session. The path must be absolute: a relative one, which each process would
+look up from its own current directory, is refused the same way, and so is a
+`TMPDIR` that is empty or not absolute while `PRISMTTY_RUNTIME_DIR` is unset.
+PrismTTY makes its own default directory private to you (mode 0700)
 before it is used.
 On macOS, an access control list (ACL) counts as well: an existing directory is
 also refused when an ACL entry lets someone other than its owner add or delete
