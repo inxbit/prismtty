@@ -10419,6 +10419,9 @@ mod tests {
         let module = module_path!()
             .split_once("::")
             .map_or(module_path!(), |(_, path)| path);
+        // A probe that gets as far as live reload must not register in the
+        // caller's runtime directory.
+        let runtime = tempfile::tempdir().expect("probe runtime directory");
         let mut child = std::process::Command::new(std::env::current_exe().expect("test binary"))
             .args([
                 "--exact",
@@ -10427,6 +10430,7 @@ mod tests {
                 "--test-threads=1",
             ])
             .env(PROBE, format!("{probe}:{state}"))
+            .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
             .spawn()
