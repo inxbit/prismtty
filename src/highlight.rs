@@ -7060,11 +7060,18 @@ fn is_token_continuation(byte: u8) -> bool {
 /// control would join the lines around an escape cut short at a line end.
 /// Inside a string control they are payload and go with it.
 pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
-    let mut stripped = Vec::new();
+    strip_ansi_after(&mut FilteredReads::default(), input)
+}
+
+/// [`strip_ansi`] for one read of a stream, after the reads `reads` has seen.
+pub(crate) fn strip_ansi_after(reads: &mut FilteredReads, input: &[u8]) -> Vec<u8> {
+    let mut stripped = reads.begin(input);
     let mut offset = 0;
     for token in tokenize_ansi(input) {
         let start = offset;
         offset += token.as_bytes().len();
+        let removes_last_byte =
+            matches!(&token, Token::Ansi(bytes) if !matches!(bytes.last(), Some(0x08..=0x0d)));
         match token {
             Token::Text(_) => extend_without_lone_c2(&mut stripped, input, start..offset),
             Token::Ansi(bytes) if StringControlKind::at(&bytes, 0).is_none() => stripped.extend(
@@ -7075,8 +7082,11 @@ pub fn strip_ansi(input: &[u8]) -> Vec<u8> {
             ),
             Token::Ansi(_) => {}
         }
+        if removes_last_byte {
+            reads.after_removal = question_mark_after_removal(&mut stripped, input, offset);
+        }
     }
-    stripped
+    reads.end(stripped)
 }
 
 /// Rewrites each `ESC k` as `ESC _`, in place. GNU screen and tmux read
@@ -7120,6 +7130,12 @@ fn screen_title_final_from(bytes: &[u8], mut from: usize) -> Option<usize> {
 /// string of GNU screen and tmux, `ESC k title ST`, is removed as a string
 /// too.
 pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
+    strip_string_escapes_after(&mut FilteredReads::default(), input)
+}
+
+/// [`strip_string_escapes`] for one read of a stream, after the reads `reads`
+/// has seen.
+pub(crate) fn strip_string_escapes_after(reads: &mut FilteredReads, input: &[u8]) -> Vec<u8> {
     let with_titles_as_strings;
     let input = if screen_title_final_from(input, 0).is_some() {
         let mut rewritten = input.to_vec();
@@ -7129,7 +7145,7 @@ pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
     } else {
         input
     };
-    let mut sanitized = Vec::with_capacity(input.len());
+    let mut sanitized = reads.begin(input);
     let mut idx = 0;
     while idx < input.len() {
         if input[idx] == 0x1b || c1_control_at(input, idx).is_some() {
@@ -7142,6 +7158,7 @@ pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
                 if let Some((kind, _payload_start)) = StringControlKind::at(input, current) {
                     sanitized.truncate(chain_start);
                     idx = kind.sequence_end(input, current);
+                    reads.after_removal = question_mark_after_removal(&mut sanitized, input, idx);
                     break;
                 }
                 // xterm reads a character of U+00FF or below after ESC from
@@ -7176,6 +7193,8 @@ pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
                         next
                     };
                     push_escape_run_controls(&mut sanitized, input, copied, current, end);
+                    reads.after_removal =
+                        question_mark_after_removal(&mut sanitized, input, current + 1);
                     idx = end;
                     break;
                 }
@@ -7196,6 +7215,8 @@ pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
                     EscapeScan::Complete(end) | EscapeScan::Restart(end) if docs => {
                         sanitized.truncate(chain_start);
                         idx = end;
+                        reads.after_removal =
+                            question_mark_after_removal(&mut sanitized, input, idx);
                         break;
                     }
                     // In UTF-8 mode xterm ignores a C1 control inside a CSI
@@ -7230,6 +7251,8 @@ pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
                     {
                         sanitized.truncate(chain_start);
                         idx = end;
+                        reads.after_removal =
+                            question_mark_after_removal(&mut sanitized, input, idx);
                         break;
                     }
                     EscapeScan::Complete(end) => {
@@ -7251,6 +7274,8 @@ pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
                             current,
                             input.len(),
                         );
+                        reads.after_removal =
+                            question_mark_after_removal(&mut sanitized, input, current + 1);
                         idx = input.len();
                         break;
                     }
@@ -7271,7 +7296,7 @@ pub fn strip_string_escapes(input: &[u8]) -> Vec<u8> {
         extend_without_lone_c2(&mut sanitized, input, idx..idx + 1);
         idx += 1;
     }
-    sanitized
+    reads.end(sanitized)
 }
 
 /// True when the ESC at `start`, past its escape-state controls, is followed
@@ -7393,6 +7418,63 @@ fn valid_utf8_char_width_at(input: &[u8], idx: usize) -> Option<usize> {
         Some(width)
     } else {
         None
+    }
+}
+
+/// What `--sanitize` and `--strip-ansi` keep from one read of a stream for
+/// the next, so that where the reads fall does not change what they write.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct FilteredReads {
+    /// The last bytes written, as many as a character cut short can have.
+    tail: Vec<u8>,
+    /// The last read ended right after bytes the filter removed, with a
+    /// character cut short in front of them.
+    after_removal: bool,
+}
+
+impl FilteredReads {
+    /// The output of a read starts with the bytes written before it, which
+    /// [`Self::end`] takes off again. When the read before ended right after
+    /// a removal, the first byte of this one is the byte after it.
+    fn begin(&mut self, input: &[u8]) -> Vec<u8> {
+        let mut output = Vec::with_capacity(self.tail.len() + input.len());
+        output.extend_from_slice(&self.tail);
+        if self.after_removal && !input.is_empty() {
+            self.after_removal = question_mark_after_removal(&mut output, input, 0);
+        }
+        output
+    }
+
+    /// Keeps the last bytes written for the next read.
+    fn end(&mut self, mut output: Vec<u8>) -> Vec<u8> {
+        let written_before = self.tail.len();
+        self.tail = output[output.len().saturating_sub(3)..].to_vec();
+        output.drain(..written_before);
+        output
+    }
+}
+
+/// Writes `?` when `output` ends in a character cut short and `input[end]`,
+/// the byte right after bytes a filter removed, is one from 80 to BF, on a
+/// terminal that reads UTF-8. There the removed control ended the character,
+/// and such a byte after it is a byte of no character; with the control gone
+/// the two would make one character the device never sent, `E2 80` and `AE`
+/// the right-to-left override U+202E, `C3` and `A9` U+00E9. The `?` goes in
+/// front of that byte. Returns whether `end` is the end of `input` while such
+/// a character is in front, so the byte comes with the next read.
+fn question_mark_after_removal(output: &mut Vec<u8>, input: &[u8], end: usize) -> bool {
+    if !terminal_reads_utf8()
+        || incomplete_utf8_start(&output[output.len().saturating_sub(3)..]).is_none()
+    {
+        return false;
+    }
+    match input.get(end) {
+        Some(0x80..=0xbf) => {
+            output.push(b'?');
+            false
+        }
+        Some(_) => false,
+        None => true,
     }
 }
 

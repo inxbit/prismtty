@@ -11,10 +11,11 @@ use std::time::{Duration, Instant};
 use nix::libc;
 
 use crate::highlight::{
-    AnsiChunk, BenchmarkReport, Highlighter, MAX_INCOMPLETE_ESCAPE_BYTES,
+    AnsiChunk, BenchmarkReport, FilteredReads, Highlighter, MAX_INCOMPLETE_ESCAPE_BYTES,
     OversizedStringControlFilter, RuleIdentityRegistry, StreamingHighlighter,
     incomplete_sanitize_start, is_incomplete_utf8_prefix, open_control_start,
-    read_screen_titles_as_apc, strip_ansi, strip_string_escapes,
+    read_screen_titles_as_apc, strip_ansi, strip_ansi_after, strip_string_escapes,
+    strip_string_escapes_after,
 };
 use crate::profile_runtime::{Foreground, GroupState, ProfileRuntime, TerminalProbe};
 use crate::profiles::ProfileStore;
@@ -39,6 +40,7 @@ const AUTO_DETECT_BYTE_INTERVAL: usize = 4096;
 struct ChunkFilterState {
     carry: Vec<u8>,
     oversized_string_controls: OversizedStringControlFilter,
+    filtered_reads: FilteredReads,
 }
 
 /// Cumulative per-rule matching time after which the session warns once that a
@@ -1562,9 +1564,15 @@ fn prepare_chunk(
         state.carry.drain(..keep.unwrap_or(state.carry.len()));
     }
     if strip_existing_ansi {
-        AnsiChunk::new(strip_ansi(&combined[..split]))
+        AnsiChunk::new(strip_ansi_after(
+            &mut state.filtered_reads,
+            &combined[..split],
+        ))
     } else if sanitize {
-        AnsiChunk::new(strip_string_escapes(&combined[..split]))
+        AnsiChunk::new(strip_string_escapes_after(
+            &mut state.filtered_reads,
+            &combined[..split],
+        ))
     } else {
         AnsiChunk::from_slice(&combined[..split])
     }
@@ -5579,6 +5587,196 @@ mod tests {
                     }
                 }
             }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    /// `input` through the sanitize and the strip pipelines, in one read, a
+    /// byte a read and cut in two at every byte, against the bytes each must
+    /// give.
+    fn assert_filtered_however_the_reads_fall(input: &[u8], sanitized: &[u8], stripped: &[u8]) {
+        let mut chunkings: Vec<Vec<&[u8]>> = vec![vec![input], input.chunks(1).collect()];
+        for cut in 0..=input.len() {
+            chunkings.push(vec![&input[..cut], &input[cut..]]);
+        }
+        for (pipeline, expected) in [
+            (ChunkPipeline::Sanitize, sanitized),
+            (ChunkPipeline::Strip, stripped),
+        ] {
+            for chunks in &chunkings {
+                let output = run_chunk_pipeline(chunks, pipeline);
+                assert!(
+                    output == expected,
+                    "{pipeline:?}, {} reads of {input:02x?}:\n{output:02x?}\n{expected:02x?}",
+                    chunks.len()
+                );
+            }
+        }
+    }
+
+    // On a terminal that reads UTF-8 a control ends a character cut short in
+    // front of it, and a byte from 80 to BF after the control stands alone.
+    // A filter that removes the control would make one character of the two,
+    // one the device never sent: `E2 80` and `AE` are U+202E, which turns the
+    // rest of the line right to left. Where a filter removes a control right
+    // after such a character it writes `?` in its place, however the reads
+    // fall. A lone `C2` is still dropped, and dropping it brings no character
+    // together either.
+    #[test]
+    fn filters_keep_a_character_cut_short_apart_from_the_bytes_after_a_removed_control() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+
+        for (input, sanitized, stripped) in [
+            (
+                b"ab\xe2\x80\x1b]0;t\x07\xaecd\n".as_slice(),
+                b"ab\xe2\x80?\xaecd\n".as_slice(),
+                b"ab\xe2\x80?\xaecd\n".as_slice(),
+            ),
+            (
+                b"a\xe2\x80\xc2\x1b]0;t\x07\xaeb\n",
+                b"a\xe2\x80?\xaeb\n",
+                b"a\xe2\x80?\xaeb\n",
+            ),
+            // `--sanitize` keeps the SGR, which ends the character itself.
+            (
+                b"% \xe2\x80\x1b[4m\xaeabc\n",
+                b"% \xe2\x80\x1b[4m\xaeabc\n",
+                b"% \xe2\x80?\xaeabc\n",
+            ),
+            // Both drop an ESC in front of a byte from 80 up.
+            (
+                b"ab\xe2\x80\x1b\xaecd\n",
+                b"ab\xe2\x80?\xaecd\n",
+                b"ab\xe2\x80?\xaecd\n",
+            ),
+            (
+                b"x\xe2\x1b\x80\xaey\n",
+                b"x\xe2?\x80\xaey\n",
+                b"x\xe2?\x80\xaey\n",
+            ),
+            // A string reached through controls that each cut off the one
+            // before is dropped with all of them.
+            (
+                b"x\xe2\x80\x1b[1;\x1b[1;\x1b]0;t\x07\xaey\n",
+                b"x\xe2\x80?\xaey\n",
+                b"x\xe2\x80?\xaey\n",
+            ),
+        ] {
+            assert_filtered_however_the_reads_fall(input, sanitized, stripped);
+        }
+
+        // Every kind of lead byte, cut after each of its bytes, and every
+        // string control in its 7-bit and its UTF-8 form, with each
+        // terminator.
+        for (cut, rest) in [
+            (b"\xdf".as_slice(), b"\xbf".as_slice()),
+            (b"\xe2\x80", b"\xae"),
+            (b"\xe2", b"\x80\xae"),
+            (b"\xe0\xa0", b"\x80"),
+            (b"\xe0", b"\xa0\x80"),
+            (b"\xed\x9f", b"\xbf"),
+            (b"\xf0\x9f\x98", b"\x80"),
+            (b"\xf0\x9f", b"\x98\x80"),
+            (b"\xf0", b"\x9f\x98\x80"),
+            (b"\xf4\x8f\xbf", b"\xbf"),
+            (b"\xf4\x8f", b"\xbf\xbf"),
+            (b"\xf4", b"\x8f\xbf\xbf"),
+        ] {
+            for control in [
+                b"\x1b]0;t\x07".as_slice(),
+                b"\x1b]0;t\x1b\\",
+                b"\x1bPq\x1b\\",
+                b"\x1bXs\x1b\\",
+                b"\x1b^p\x1b\\",
+                b"\x1b_a\x1b\\",
+                b"\xc2\x9d0;t\x07",
+                b"\xc2\x9d0;t\xc2\x9c",
+                b"\xc2\x90q\xc2\x9c",
+                b"\xc2\x98s\xc2\x9c",
+                b"\xc2\x9ep\xc2\x9c",
+                b"\xc2\x9fa\xc2\x9c",
+            ] {
+                let input = [b"x".as_slice(), cut, control, rest, b"y\n"].concat();
+                let expected = [b"x".as_slice(), cut, b"?", rest, b"y\n"].concat();
+                assert_filtered_however_the_reads_fall(&input, &expected, &expected);
+            }
+            let sgr = [b"x".as_slice(), cut, b"\x1b[31m", rest, b"y\n"].concat();
+            let stripped = [b"x".as_slice(), cut, b"?", rest, b"y\n"].concat();
+            assert_filtered_however_the_reads_fall(&sgr, &sgr, &stripped);
+        }
+
+        // A `C2` in front of a control is dropped as before, and nothing
+        // takes its place.
+        assert_filtered_however_the_reads_fall(
+            b"x\xc2\x1b]0;t\x07\x9dy\n",
+            b"x\x9dy\n",
+            b"x\x9dy\n",
+        );
+
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // Whole characters next to a control, one split by a read with nothing
+    // removed between, a character cut short with no byte after the control
+    // that could go on with it, and such a byte with no character cut short
+    // in front keep their bytes; where the terminal reads 8-bit bytes nothing
+    // changes. The bytes are 1.6.10's.
+    #[test]
+    fn filters_leave_whole_characters_and_the_8_bit_locale_as_they_were() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        for (input, sanitized, stripped) in [
+            (
+                b"ab\xe2\x80\xaecd\x1b]0;t\x07\n".as_slice(),
+                b"ab\xe2\x80\xaecd\n".as_slice(),
+                b"ab\xe2\x80\xaecd\n".as_slice(),
+            ),
+            (
+                b"\x1b]0;t\x07\xe2\x80\xae\x1b[1m\xf0\x9f\x98\x80\n",
+                b"\xe2\x80\xae\x1b[1m\xf0\x9f\x98\x80\n",
+                b"\xe2\x80\xae\xf0\x9f\x98\x80\n",
+            ),
+            (
+                b"ab\x1b\xe2\x82\xaccd\n",
+                b"ab\xe2\x82\xaccd\n",
+                b"ab\xe2\x82\xaccd\n",
+            ),
+            (b"a\xc3\x1b]0;t\x07b\n", b"a\xc3b\n", b"a\xc3b\n"),
+            (
+                b"a\xc3\x1b]0;t\x07\xe2\x82\xac\n",
+                b"a\xc3\xe2\x82\xac\n",
+                b"a\xc3\xe2\x82\xac\n",
+            ),
+            (b"a\x1b]0;t\x07\xa9b\n", b"a\xa9b\n", b"a\xa9b\n"),
+        ] {
+            assert_filtered_however_the_reads_fall(input, sanitized, stripped);
+        }
+
+        // There the `80` after `E2` is the C1 control PAD, which
+        // `--strip-ansi` removes as it removes every control.
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        for (input, sanitized, stripped) in [
+            (
+                b"ab\xe2\x80\x1b]0;t\x07\xaecd\n".as_slice(),
+                b"ab\xe2\x80\xaecd\n".as_slice(),
+                b"ab\xe2\xaecd\n".as_slice(),
+            ),
+            (
+                b"a\xe2\x80\xc2\x1b]0;t\x07\xaeb\n",
+                b"a\xe2\x80\xc2\xaeb\n",
+                b"a\xe2\xc2\xaeb\n",
+            ),
+            (
+                b"% \xe2\x80\x1b[4m\xaeabc\n",
+                b"% \xe2\x80\x1b[4m\xaeabc\n",
+                b"% \xe2\xaeabc\n",
+            ),
+            (
+                b"ab\xe2\x80\x1b\xaecd\n",
+                b"ab\xe2\x80\xaecd\n",
+                b"ab\xe2\xaecd\n",
+            ),
+        ] {
+            assert_filtered_however_the_reads_fall(input, sanitized, stripped);
         }
         crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }

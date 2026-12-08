@@ -1765,6 +1765,37 @@ fn pty_strings_are_judged_as_a_utf8_terminal_reads_them_review_82() {
     }
 }
 
+/// Where the terminal reads UTF-8, a control that `--sanitize` or
+/// `--strip-ansi` removes right after a character cut short leaves a `?`, in
+/// one read or two: `E2 80` and the `AE` after the control would be the
+/// right-to-left override U+202E. Where it reads 8-bit bytes the bytes are
+/// 1.6.10's; there the `80` is the C1 control PAD, which `--strip-ansi`
+/// removes.
+#[test]
+fn pty_a_control_removed_after_a_cut_character_leaves_a_question_mark() {
+    let line: &[u8] = b"ab\xe2\x80\x1b]0;t\x07\xaecd\r\n";
+    for (flag, in_eight_bit) in [
+        ("--sanitize", b"ab\xe2\x80\xaecd\r\n".as_slice()),
+        ("--strip-ansi", b"ab\xe2\xaecd\r\n"),
+    ] {
+        for reads in [&[line][..], &[b"ab\xe2\x80\x1b]0;t", b"\x07\xaecd\r\n"]] {
+            for (lang, expected) in [
+                ("en_US.UTF-8", b"ab\xe2\x80?\xaecd\r\n".as_slice()),
+                ("C", in_eight_bit),
+            ] {
+                let run = pty_reads_in(lang, 5, 40, &[flag], reads);
+                assert_eq!(
+                    run.renders,
+                    expected,
+                    "{flag} {lang} {} reads: {:?}",
+                    reads.len(),
+                    String::from_utf8_lossy(&run.renders)
+                );
+            }
+        }
+    }
+}
+
 /// A stray raw C1 byte earlier in the session keeps a later read that would
 /// be promoted on the bypass, in either locale: in an 8-bit one the byte is
 /// a control off the table, in a UTF-8 one it is text that is not UTF-8.

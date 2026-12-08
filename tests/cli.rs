@@ -2816,6 +2816,78 @@ fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {
     }
 }
 
+// On a terminal that reads UTF-8 a control ends a character cut short in
+// front of it, and a byte from 80 to BF after the control stands alone. The
+// filters remove controls, and the bytes on the two sides of a removed one
+// would make a character the device never sent: `E2 80` and `AE` are the
+// right-to-left override U+202E. In a UTF-8 locale a `?` takes the place of
+// such a control; outside one the bytes are 1.6.10's, where `--strip-ansi`
+// also removes the `80`, the C1 control PAD there.
+#[test]
+fn filters_write_a_question_mark_where_a_removal_would_join_a_character() {
+    let config = config_that_paints_up_green();
+    let osc = b"ab\xe2\x80\x1b]0;t\x07\xaecd\n".as_slice();
+    let lone_c2 = b"a\xe2\x80\xc2\x1b]0;t\x07\xaeb\n".as_slice();
+    let sgr = b"% \xe2\x80\x1b[4m\xaeabc\n".as_slice();
+    let esc = b"ab\xe2\x80\x1b\xaecd\n".as_slice();
+    // Input, flags, output in a UTF-8 locale, output outside one.
+    for (input, flags, in_utf8, in_eight_bit) in [
+        (
+            osc,
+            "--sanitize",
+            b"ab\xe2\x80?\xaecd\n".as_slice(),
+            b"ab\xe2\x80\xaecd\n".as_slice(),
+        ),
+        (
+            osc,
+            "--strip-ansi",
+            b"ab\xe2\x80?\xaecd\n",
+            b"ab\xe2\xaecd\n",
+        ),
+        (
+            lone_c2,
+            "--sanitize",
+            b"a\xe2\x80?\xaeb\n",
+            b"a\xe2\x80\xc2\xaeb\n",
+        ),
+        (
+            lone_c2,
+            "--strip-ansi",
+            b"a\xe2\x80?\xaeb\n",
+            b"a\xe2\xc2\xaeb\n",
+        ),
+        (sgr, "--sanitize", sgr, sgr),
+        (
+            sgr,
+            "--strip-ansi",
+            b"% \xe2\x80?\xaeabc\n",
+            b"% \xe2\xaeabc\n",
+        ),
+        (
+            esc,
+            "--sanitize",
+            b"ab\xe2\x80?\xaecd\n",
+            b"ab\xe2\x80\xaecd\n",
+        ),
+        (
+            esc,
+            "--strip-ansi",
+            b"ab\xe2\x80?\xaecd\n",
+            b"ab\xe2\xaecd\n",
+        ),
+    ] {
+        for (locales, expected) in [(UTF8_LOCALES, in_utf8), (EIGHT_BIT_LOCALES, in_eight_bit)] {
+            for locale in locales {
+                let output = filter_with_locale(config.path(), &[flags], locale, input);
+                assert!(
+                    output == expected,
+                    "{input:02x?} {flags} {locale:?}:\n  got {output:02x?}\n want {expected:02x?}"
+                );
+            }
+        }
+    }
+}
+
 // Profile detection reads the text the terminal shows: in a UTF-8 locale the
 // bytes after a raw `9B` or `9D` are text, so JUNOS there selects the juniper
 // profile; outside one they are inside a control and select nothing.
