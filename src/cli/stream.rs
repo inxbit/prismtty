@@ -620,7 +620,9 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         );
     }
     prepare_layout_state(&mut session, &chunk_filter, &first_chunk);
-    session.streaming.set_output_waits(output_waits(waiting_fd));
+    session
+        .streaming
+        .set_output_waits(output_waits_after(waiting_fd, read));
     session.push(writer, &trace, &first_chunk)?;
     if let Some(reason) = should_flush_input_echo(
         input.interactive,
@@ -755,7 +757,9 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             }
         }
         prepare_layout_state(&mut session, &chunk_filter, &chunk);
-        session.streaming.set_output_waits(output_waits(waiting_fd));
+        session
+            .streaming
+            .set_output_waits(output_waits_after(waiting_fd, read));
         session.push(writer, &trace, &chunk)?;
         if let Some(reason) = should_flush_input_echo(
             input.interactive,
@@ -1732,6 +1736,56 @@ fn output_waits(fd: Option<RawFd>) -> bool {
     // `fd`/`events` and writes `revents`. The zero timeout makes it nonblocking.
     let ready = unsafe { libc::poll(&mut poll_fd, 1, 0) };
     ready > 0 && poll_fd.revents & libc::POLLIN != 0
+}
+
+/// A read from a terminal on macOS returns at most this many bytes.
+#[cfg(any(target_os = "macos", test))]
+const FULL_TERMINAL_READ: usize = 1024;
+
+/// How long the check after a full read from a terminal waits for the rest
+/// of a burst, which macOS has often not queued yet when that read returns.
+#[cfg(any(target_os = "macos", test))]
+const FULL_READ_WAIT: Duration = Duration::from_millis(2);
+
+/// [`output_waits`] after a read of `read` bytes. On macOS a read from a
+/// terminal that is full has often come before the rest of a burst is
+/// queued, so the check waits [`wait_after_read`] for it: a line the read
+/// cut is then not drawn as if the program had stopped there. Any other
+/// read is asked without waiting.
+#[cfg(target_os = "macos")]
+fn output_waits_after(fd: Option<RawFd>, read: usize) -> bool {
+    match fd.map(|fd| wait_after_read(fd, read)) {
+        Some(wait) if !wait.is_zero() => output_waits_within(fd, wait),
+        _ => output_waits(fd),
+    }
+}
+
+// Always inlined, so the read loop compiles as with a direct `output_waits`.
+#[cfg(not(target_os = "macos"))]
+#[inline(always)]
+fn output_waits_after(fd: Option<RawFd>, _read: usize) -> bool {
+    output_waits(fd)
+}
+
+/// How long the check after a read of `read` bytes from `fd` waits for more
+/// output: [`FULL_READ_WAIT`] after a full read from a terminal, no time
+/// after any other read or a read from a pipe.
+#[cfg(any(target_os = "macos", test))]
+fn wait_after_read(fd: RawFd, read: usize) -> Duration {
+    // SAFETY: `isatty` only inspects the descriptor it is given.
+    if read == FULL_TERMINAL_READ && unsafe { libc::isatty(fd) } == 1 {
+        FULL_READ_WAIT
+    } else {
+        Duration::ZERO
+    }
+}
+
+/// [`output_waits`], waiting up to `timeout` for output to arrive. The wait
+/// is [`wait_idle`]'s, so a signal does not end it; a wait that ends early
+/// (output, a hangup or an error) is answered by [`output_waits`].
+#[cfg(any(target_os = "macos", test))]
+fn output_waits_within(fd: Option<RawFd>, timeout: Duration) -> bool {
+    !wait_idle(fd, timeout) && output_waits(fd)
 }
 
 fn is_regular_file(fd: RawFd) -> bool {
@@ -2983,6 +3037,320 @@ mod tests {
             .expect("tcsetattr");
         nix::unistd::write(&pty.master, b"key").expect("write to the master");
         assert!(!super::output_waits(master), "typed keys are not output");
+    }
+
+    // On macOS a read from a terminal returns at most 1024 bytes, and right
+    // after such a full read the rest of a burst is often not queued yet.
+    // Only that read waits for more; a shorter or longer read, or a read
+    // from a pipe, is asked without waiting.
+    #[test]
+    fn only_a_full_read_from_a_terminal_waits_for_more_output() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let (pipe_read, pipe_write) = nix::unistd::pipe().expect("pipe");
+        for fd in [
+            pty.master.as_raw_fd(),
+            pty.slave.as_raw_fd(),
+            pipe_read.as_raw_fd(),
+            pipe_write.as_raw_fd(),
+        ] {
+            // SAFETY: `fd` is an open descriptor this test owns.
+            let flagged =
+                unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+            assert_eq!(flagged, 0, "FD_CLOEXEC");
+        }
+        let master = pty.master.as_raw_fd();
+        assert_eq!(
+            super::wait_after_read(master, 1024),
+            Duration::from_millis(2),
+            "a full read from a terminal"
+        );
+        for read in [1, 1023, 1025, 8192] {
+            assert_eq!(
+                super::wait_after_read(master, read),
+                Duration::ZERO,
+                "a read of {read} bytes from a terminal"
+            );
+        }
+        assert_eq!(
+            super::wait_after_read(pipe_read.as_raw_fd(), 1024),
+            Duration::ZERO,
+            "a full read from a pipe"
+        );
+
+        // The check the stream makes waits after a full read on macOS only,
+        // and answers as before.
+        let waits = if cfg!(target_os = "macos") {
+            Duration::from_millis(2)
+        } else {
+            Duration::ZERO
+        };
+        let started = Instant::now();
+        assert!(
+            !super::output_waits_after(Some(master), 1024),
+            "nothing was written yet"
+        );
+        let waited = started.elapsed();
+        assert!(waited >= waits, "a full read waited {waited:?}");
+        nix::unistd::write(&pty.slave, b"output").expect("write to the slave");
+        assert!(
+            super::output_waits_after(Some(master), 1024),
+            "after a full read"
+        );
+        assert!(
+            super::output_waits_after(Some(master), 6),
+            "after a short read"
+        );
+        let mut drained = [0; 64];
+        nix::unistd::read(&pty.master, &mut drained).expect("read the output");
+        let mut modes = nix::sys::termios::tcgetattr(&pty.slave).expect("tcgetattr");
+        nix::sys::termios::cfmakeraw(&mut modes);
+        nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &modes)
+            .expect("tcsetattr");
+        nix::unistd::write(&pty.master, b"key").expect("write to the master");
+        assert!(
+            !super::output_waits_after(Some(master), 1024),
+            "typed keys are not output"
+        );
+    }
+
+    // Output written while the check waits is seen as waiting, a wait with
+    // nothing written ends at its bound, and typed keys are not output.
+    #[test]
+    fn output_written_during_the_wait_is_seen_and_typed_keys_are_not() {
+        use std::os::fd::AsRawFd;
+        use std::time::{Duration, Instant};
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+            // SAFETY: `fd` is an open descriptor this test owns.
+            let flagged =
+                unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+            assert_eq!(flagged, 0, "FD_CLOEXEC");
+        }
+        let mut modes = nix::sys::termios::tcgetattr(&pty.slave).expect("tcgetattr");
+        nix::sys::termios::cfmakeraw(&mut modes);
+        nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &modes)
+            .expect("tcsetattr");
+        let master = Some(pty.master.as_raw_fd());
+
+        let started = Instant::now();
+        assert!(
+            !super::output_waits_within(master, Duration::from_millis(50)),
+            "nothing was written"
+        );
+        assert!(
+            started.elapsed() >= Duration::from_millis(50),
+            "the wait ended after {:?}",
+            started.elapsed()
+        );
+
+        std::thread::scope(|scope| {
+            let started = Instant::now();
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(100));
+                nix::unistd::write(&pty.slave, b"output").expect("write to the slave");
+            });
+            assert!(
+                super::output_waits_within(master, Duration::from_secs(30)),
+                "output written during the wait"
+            );
+            assert!(
+                started.elapsed() >= Duration::from_millis(100),
+                "seen after {:?}, before it was written",
+                started.elapsed()
+            );
+        });
+        let mut drained = [0; 64];
+        nix::unistd::read(&pty.master, &mut drained).expect("read the output");
+
+        nix::unistd::write(&pty.master, b"key").expect("write to the master");
+        assert!(
+            !super::output_waits_within(master, Duration::from_millis(50)),
+            "typed keys are not output"
+        );
+        assert!(
+            !super::output_waits_within(None, Duration::from_secs(30)),
+            "no descriptor"
+        );
+    }
+
+    // A signal that interrupts the wait does not end it: the check answers
+    // as if no signal had come, within the same bound.
+    #[test]
+    fn a_signal_during_the_wait_changes_neither_the_answer_nor_the_bound() {
+        use nix::sys::signal::{SaFlags, SigAction, SigHandler, SigSet, Signal, sigaction};
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::mpsc;
+        use std::time::{Duration, Instant};
+
+        static DELIVERED: AtomicUsize = AtomicUsize::new(0);
+        extern "C" fn count(_: nix::libc::c_int) {
+            DELIVERED.fetch_add(1, Ordering::SeqCst);
+        }
+        // No other test uses SIGURG, and the handler stays: it is never set
+        // back while a signal may be on its way. Without SA_RESTART an
+        // interrupted poll fails with EINTR.
+        let action = SigAction::new(
+            SigHandler::Handler(count),
+            SaFlags::empty(),
+            SigSet::empty(),
+        );
+        // SAFETY: the handler only adds to an atomic counter.
+        unsafe { sigaction(Signal::SIGURG, &action) }.expect("sigaction");
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+            // SAFETY: `fd` is an open descriptor this test owns.
+            let flagged =
+                unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+            assert_eq!(flagged, 0, "FD_CLOEXEC");
+        }
+        let master = Some(pty.master.as_raw_fd());
+        let interrupt = |waiter: nix::libc::pthread_t| {
+            for _ in 0..10 {
+                std::thread::sleep(Duration::from_millis(10));
+                // SAFETY: `waiter` is a thread of this scope, not yet joined.
+                unsafe { nix::libc::pthread_kill(waiter, nix::libc::SIGURG) };
+            }
+        };
+
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let waiter = scope.spawn(move || {
+                // SAFETY: `pthread_self` has no preconditions.
+                sender
+                    .send(unsafe { nix::libc::pthread_self() })
+                    .expect("send");
+                let started = Instant::now();
+                let waits = super::output_waits_within(master, Duration::from_millis(300));
+                (waits, started.elapsed())
+            });
+            interrupt(receiver.recv().expect("waiting thread"));
+            let (waits, waited) = waiter.join().expect("join");
+            assert!(!waits, "nothing was written");
+            assert!(
+                waited >= Duration::from_millis(300),
+                "the wait ended after {waited:?}"
+            );
+        });
+        assert!(DELIVERED.load(Ordering::SeqCst) > 0, "no signal came");
+
+        std::thread::scope(|scope| {
+            let (sender, receiver) = mpsc::channel();
+            let waiter = scope.spawn(move || {
+                // SAFETY: `pthread_self` has no preconditions.
+                sender
+                    .send(unsafe { nix::libc::pthread_self() })
+                    .expect("send");
+                super::output_waits_within(master, Duration::from_secs(30))
+            });
+            interrupt(receiver.recv().expect("waiting thread"));
+            nix::unistd::write(&pty.slave, b"output").expect("write to the slave");
+            assert!(
+                waiter.join().expect("join"),
+                "output written after the signals"
+            );
+        });
+    }
+
+    // The read loop makes that check after its first read and after each
+    // later one, with the size of that read: on macOS a full read from a
+    // terminal waits before the next read is asked for. Only a lower bound
+    // is checked, so a busy machine cannot fail it.
+    #[test]
+    fn the_read_loop_waits_after_a_full_read_from_a_terminal() {
+        use std::cell::RefCell;
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::rc::Rc;
+        use std::time::{Duration, Instant};
+
+        struct TimedReads(Vec<Vec<u8>>, Rc<RefCell<Vec<Instant>>>);
+        impl Read for TimedReads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.1.borrow_mut().push(Instant::now());
+                if self.0.is_empty() {
+                    return Ok(0);
+                }
+                let read = self.0.remove(0);
+                buf[..read.len()].copy_from_slice(&read);
+                Ok(read.len())
+            }
+        }
+        struct Discard;
+        impl Write for Discard {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        // The time from read call `at` to the next one, over a terminal that
+        // nothing writes to, for reads of `sizes` bytes.
+        let gap_after = |sizes: &[usize], at: usize| {
+            let config = tempfile::NamedTempFile::new().expect("temp config");
+            std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+            let options = crate::cli::args::Options {
+                profiles: vec!["generic".to_string()],
+                no_auto_detect: true,
+                no_dynamic_profile: true,
+                force_rgb: true,
+                config: Some(config.path().to_path_buf()),
+                ..Default::default()
+            };
+            let pty = nix::pty::openpty(None, None).expect("openpty");
+            for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+                // SAFETY: `fd` is an open descriptor this test owns.
+                let flagged =
+                    unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+                assert_eq!(flagged, 0, "FD_CLOEXEC");
+            }
+            let input = super::InputSource {
+                interactive: false,
+                pty_fd: None,
+                idle_fd: Some(pty.master.as_raw_fd()),
+                recent_input: None,
+                terminal: None,
+                holdback: Some(std::sync::Arc::new(|| false)),
+            };
+            let text = b"eth0 is up # peer 192.0.2.1 down\r\n".repeat(64);
+            let mut reads = Vec::new();
+            let mut start = 0;
+            for size in sizes {
+                reads.push(text[start..start + size].to_vec());
+                start += size;
+            }
+            let calls = Rc::new(RefCell::new(Vec::new()));
+            let trace = super::IoTrace::open(None).expect("no-op trace");
+            let prepared = super::prepare_session(&options, false).expect("session prepares");
+            super::highlight_stream(
+                TimedReads(reads, calls.clone()),
+                &mut Discard,
+                prepared,
+                input,
+                None,
+                trace,
+                None,
+            )
+            .expect("highlight_stream succeeds");
+            let calls = calls.borrow();
+            calls[at + 1] - calls[at]
+        };
+        let waits = if cfg!(target_os = "macos") {
+            Duration::from_millis(2)
+        } else {
+            Duration::ZERO
+        };
+        let first = gap_after(&[1024, 100], 0);
+        assert!(first >= waits, "after a full first read: {first:?}");
+        let later = gap_after(&[100, 1024, 100], 1);
+        assert!(later >= waits, "after a full later read: {later:?}");
     }
 
     // A source that reads as waiting when it is only closed (a pipe on macOS)

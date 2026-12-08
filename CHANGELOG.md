@@ -97,6 +97,23 @@ All notable changes to PrismTTY are documented here.
   `ConfigError::CyclicProfileInheritance`, is now cut to its first and last
   100 characters and escaped, as an unknown profile name is. Version 1.6.11
   has this bug and the one above (measured).
+- On macOS, a line that looks like a prompt and a typed command could still
+  lose its colors from where a read ended to its end while the program was in
+  the middle of a burst. A read from a terminal returns at most 1 KiB there,
+  and right after such a full read the rest of the burst is often not queued
+  yet, so the check for more output found nothing. After a full read from a
+  terminal, PrismTTY now waits up to 2 ms for more output before it takes the
+  line for the end of what the program wrote; after any other read it asks
+  without waiting, as before, so a typed key is drawn as fast as before. In a
+  generated table of 2,000 such lines that a program wrote in one write, four
+  sessions at once, 72 sessions each time, 703 lines were plain after the cut
+  before and 1 is now at a load average of 17 to 24, and 760 before and 33
+  now at 72 to 106. The cost: each time a program's output pauses exactly on
+  a 1 KiB boundary, PrismTTY waits those 2 ms before it draws that output
+  (from the program's write to the screen, median 2.92 ms against 0.52 ms and
+  maximum 4.82 ms against 1.32 ms over 30 runs each, at a load average of 14
+  to 18). macOS only: Linux, pipes and files are not changed. 1.6.11 has the
+  bug (run on macOS).
 
 ### Documentation
 
