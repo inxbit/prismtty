@@ -63,9 +63,10 @@ All notable changes to PrismTTY are documented here.
   the profile of the same name from the earlier file, which it names, or the
   built-in profile, whichever it replaces; a long name is cut to its first
   and last 100 characters like other values.
-- A line feed in the name of a directory given with `-c` or `profiles
-  validate`, or of a FIFO given with `--trace-io`, started a second
-  `prismtty:` line, because the message wrote the path as it is; and a
+- A line feed in the name of a file, for example a missing file or a
+  directory given with `-c`, a directory given to `profiles validate` or a
+  FIFO given with `--trace-io`, started a second `prismtty:` line, because
+  the message wrote the path as it is; and a
   profile name that does not exist was repeated whole however long by
   `profiles show`, `profiles test`, `-p` and an `inherits` entry, as was the
   extra argument of `profiles list`, an unknown `profiles` subcommand and the
@@ -75,7 +76,8 @@ All notable changes to PrismTTY are documented here.
   whole unless it is longer than 4096 characters, more than any system
   opens, when it is cut to its first and last 100 characters. In the
   library, the `Display` of `ConfigError::Read` and `ConfigError::YamlFile`
-  now escapes control characters in the path. The profile name, also the one
+  now escapes control characters in the path and cuts one longer than 4096
+  characters in the same way. The profile name, also the one
   the library's `ConfigError::UnknownProfile` holds, the argument, the
   subcommand and the rule description are cut to their first and last 100
   characters and escaped.
@@ -88,6 +90,11 @@ All notable changes to PrismTTY are documented here.
   is now escaped and shown the same way. The notice of a session that cannot
   use its runtime directory escaped the path already; it now also cuts one
   longer than 4096 characters.
+- A line feed in the name of a `profiles.d` profile in an inheritance cycle
+  started a second `prismtty:` line in `cyclic profile inheritance: a -> NAME
+  -> a`. Each name in that message, also in the library's
+  `ConfigError::CyclicProfileInheritance`, is now cut to its first and last
+  100 characters and escaped, as an unknown profile name is.
 
 ### Documentation
 
@@ -111,7 +118,7 @@ All notable changes to PrismTTY are documented here.
   byte is one from 80 to BF. Colors are taken out of a command echoed after a
   prompt in every locale; only keeping a color between the two parts of a cut
   character needs a UTF-8 locale. `--trace-io` stops recording once the file
-  reaches 64 MiB, which `README.crates.md` now says too. Rules match the
+  reaches 64 MiB, which both READMEs now say too. Rules match the
   visible text, not escape sequences. An existing runtime directory that
   others can write to is refused only when `PRISMTTY_RUNTIME_DIR` names it:
   PrismTTY sets its default directory to mode 0700 instead and, on macOS,

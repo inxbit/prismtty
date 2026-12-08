@@ -1129,6 +1129,164 @@ fn a_runtime_directory_that_cannot_be_used_is_named_escaped() {
     }
 }
 
+// The message about an inheritance cycle repeats each profile name cut and
+// escaped, as an unknown profile name is: a line feed in the name of a
+// profiles.d profile starts no second line, and a name of 250 characters (an
+// `inherits` entry in a file can have 256 bytes) is cut. The cycle is found
+// when one profile is selected and when two selected profiles inherit each
+// other.
+#[test]
+fn an_inheritance_cycle_cuts_and_escapes_each_profile_name() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    let forged = "\"n\\e]0;T\\a\\nprismtty: forged\"";
+    let long = format!("L{}Z", "m".repeat(248));
+    for (file, name, parent) in [
+        ("a.yml", "a", forged),
+        ("b.yml", forged, "a"),
+        ("c.yml", "c", long.as_str()),
+        ("l.yml", long.as_str(), "c"),
+    ] {
+        fs::write(
+            profiles.join(file),
+            format!("profile:\n  name: {name}\n  inherits: [{parent}]\nrules: []\n"),
+        )
+        .expect("profile writes");
+    }
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let escaped = "a -> n\\x1b]0;T\\x07\\nprismtty: forged -> a".to_string();
+    let cut = format!("c -> L{}...{}Z -> c", "m".repeat(99), "m".repeat(99));
+
+    for (args, cycle) in [
+        (vec!["-c", "ok.yml", "-p", "a"], escaped.clone()),
+        (
+            vec![
+                "-c",
+                "ok.yml",
+                "-p",
+                "a",
+                "-p",
+                "n\u{1b}]0;T\u{7}\nprismtty: forged",
+            ],
+            escaped,
+        ),
+        (vec!["-c", "ok.yml", "-p", "c"], cut.clone()),
+        (vec!["-c", "ok.yml", "-p", "c", "-p", long.as_str()], cut),
+    ] {
+        assert_eq!(
+            run("prismtty", temp.path(), &args, "hi\n"),
+            (
+                Some(1),
+                format!("prismtty: cyclic profile inheritance: {cycle}\n")
+            ),
+            "{:?}",
+            &args[2..]
+        );
+    }
+}
+
+// An unknown profile name is cut and escaped on each route that looks one
+// up: `-p NAME`, an `inherits` entry of the selected profile, and a second
+// `-p`, which is looked up while the selected profiles are put in order.
+#[test]
+fn an_unknown_profile_name_is_cut_and_escaped_on_every_route() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        profiles_d(temp.path()).join("child.yml"),
+        "profile:\n  name: child\n  inherits: [\"n\\e]0;T\\a\\nprismtty: forged\"]\nrules: []\n",
+    )
+    .expect("profile writes");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let name = "n\u{1b}]0;T\u{7}\nprismtty: forged";
+    let shown = "n\\x1b]0;T\\x07\\nprismtty: forged";
+    // 24 characters of the name, then 76 of the `m`s, are its first 100.
+    let long = format!("{name}{}{}", "m".repeat(100_000), "z".repeat(100));
+    let long_shown = format!("{shown}{}...{}", "m".repeat(76), "z".repeat(100));
+
+    for (route, args, error) in [
+        ("-p", vec!["-c", "ok.yml", "-p", name], shown.to_string()),
+        (
+            "inherits",
+            vec!["-c", "ok.yml", "-p", "child"],
+            shown.to_string(),
+        ),
+        (
+            "second -p",
+            vec!["-c", "ok.yml", "-p", "generic", "-p", long.as_str()],
+            long_shown,
+        ),
+    ] {
+        assert_eq!(
+            run("prismtty", temp.path(), &args, "hi\n"),
+            (Some(1), format!("prismtty: unknown profile '{error}'\n")),
+            "{route}"
+        );
+    }
+}
+
+// The profiles.d directory is named escaped when the configuration directory
+// the environment names holds a line feed.
+#[test]
+fn an_unreadable_profiles_d_directory_under_a_hostile_config_home_is_escaped() {
+    if is_root() {
+        // Root reads the directory whatever its mode.
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let xdg = temp.path().join("n\u{1b}]0;T\u{7}\nprismtty: forged");
+    let profiles = xdg.join("prismtty").join("profiles.d");
+    fs::create_dir_all(&profiles).expect("profiles.d creates");
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o000)).expect("mode sets");
+
+    let output = isolated("prismtty", temp.path())
+        .env("XDG_CONFIG_HOME", &xdg)
+        .args(["profiles", "list"])
+        .output()
+        .expect("prismtty runs");
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o755)).expect("mode sets");
+
+    assert_eq!(
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        ),
+        (
+            Some(1),
+            format!(
+                "prismtty: I/O error: cannot read profiles.d directory {}/n\\x1b]0;T\\x07\\nprismtty: forged/prismtty/profiles.d: {}\n",
+                temp.path().display(),
+                os_error(libc::EACCES)
+            )
+        )
+    );
+}
+
+// A trace file with a second hard link is refused, and named escaped.
+#[test]
+fn a_trace_file_with_a_second_hard_link_is_named_escaped() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let trace = "n\u{1b}]0;T\u{7}\nprismtty: forged.log";
+    fs::write(temp.path().join(trace), "").expect("trace writes");
+    fs::set_permissions(temp.path().join(trace), fs::Permissions::from_mode(0o600))
+        .expect("mode sets");
+    fs::hard_link(temp.path().join(trace), temp.path().join("second.log")).expect("link creates");
+
+    assert_eq!(
+        run(
+            "prismtty",
+            temp.path(),
+            &["-c", "ok.yml", "--trace-io", trace],
+            "hi\n"
+        ),
+        (
+            Some(1),
+            "prismtty: I/O error: trace file has more than one hard link: n\\x1b]0;T\\x07\\nprismtty: forged.log\n"
+                .to_string()
+        )
+    );
+}
+
 // YAML that does not parse names its file as it always has, once.
 #[test]
 fn a_yaml_error_keeps_its_text() {
