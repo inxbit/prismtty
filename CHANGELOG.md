@@ -52,6 +52,15 @@ All notable changes to PrismTTY are documented here.
   others can write to is refused only when `PRISMTTY_RUNTIME_DIR` names it:
   PrismTTY sets its default directory to mode 0700 instead and, on macOS,
   removes its allow entries.
+- `SECURITY.md` now says that in a UTF-8 locale `--sanitize` and
+  `--strip-ansi` pass byte sequences that are not well-formed UTF-8, such as
+  an overlong form, as they are, and that they do not guard a terminal whose
+  decoder accepts such sequences. Both READMEs now say that a command typed
+  ahead or pasted can get the colors of output when the device echoes it in
+  the same burst as its output, and that the last line of a program that has
+  already exited when the line is read is colored by the rules even when it
+  looks like a prompt and a typed command; the notes of 1.6.11 said that only
+  for piped input. No behavior changed (run with 1.6.11 on macOS).
 
 ## 1.6.11 - 2026-12-08
 
