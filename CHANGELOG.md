@@ -15,10 +15,11 @@ All notable changes to PrismTTY are documented here.
   Such a path is now refused like an empty `PRISMTTY_RUNTIME_DIR`, and nothing
   is created under the current directory: a session prints
   `prismtty: live reload disabled for this session:` with the reason,
-  `PRISMTTY_RUNTIME_DIR is not an absolute path (unset it or set it to an
-  absolute path)` or `TMPDIR is not an absolute path (set TMPDIR or
-  PRISMTTY_RUNTIME_DIR to an absolute path)`, and highlights its output as
-  before; `--reload` prints the same reason and exits with 1. A relative
+  `PRISMTTY_RUNTIME_DIR is not an absolute path (unset it or set it to an absolute path)`
+  or
+  `TMPDIR is not an absolute path (set TMPDIR or PRISMTTY_RUNTIME_DIR to an absolute path)`,
+  and highlights its output as before; `--reload` prints the same reason and
+  exits with 1. A relative
   path that worked because every command ran in the same directory now turns
   live reload off as well: set an absolute path. Both READMEs now say the
   path must be absolute. 1.6.11 has the bug (run on macOS); older versions
@@ -29,6 +30,28 @@ All notable changes to PrismTTY are documented here.
 - The README now says what `prismtty profiles test` does and does not do: it
   colors the file from the named profile, always in true color, does not read
   your config file, and ignores session options such as `--benchmark`.
+- `SECURITY.md` now says what the code does in the places where it did not.
+  Each place was checked by a run of 1.6.11; no product behavior changed.
+  When the output ends inside a run of cut-off escape sequences, a run that
+  ends in an open string control is dropped whole, and in the default mode
+  so is one that holds a string control the next sequence cancelled, which
+  `--sanitize` drops through the last such string; the file said every ESC
+  of such a run is written as `^`. The library's `StreamingHighlighter` was
+  said to drop nothing: it ends such a run as the default mode does, drops a
+  string still open after 16 KiB with what it still carries in front of it,
+  and carries a run with no string control only up to 1 KiB before it writes
+  the run as text. Unless the program has called `prismtty::cli::run` in a
+  UTF-8 locale, the library reads output as outside one: its `strip_ansi`
+  and `strip_string_escapes` keep a lone `C2` and write no `?`. After a
+  string dropped for its size, 8-bit text starts with `?` only when its first
+  byte is one from 80 to BF. Colors are taken out of a command echoed after a
+  prompt in every locale; only keeping a color between the two parts of a cut
+  character needs a UTF-8 locale. `--trace-io` stops recording once the file
+  reaches 64 MiB, which `README.crates.md` now says too. Rules match the
+  visible text, not escape sequences. An existing runtime directory that
+  others can write to is refused only when `PRISMTTY_RUNTIME_DIR` names it:
+  PrismTTY sets its default directory to mode 0700 instead and, on macOS,
+  removes its allow entries.
 
 ## 1.6.11 - 2026-12-08
 
