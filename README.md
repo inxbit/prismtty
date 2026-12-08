@@ -556,6 +556,11 @@ prismtty profiles validate ~/.config/prismtty/profiles.d/my-vendor.yml
 prismtty profiles test cisco fixtures/cisco.txt
 ```
 
+`profiles test` colors the file from the named profile, always in true color. It
+does not read your config file and ignores session options such as
+`--benchmark`. To see a profile together with your config, run
+`prismtty --profile cisco < fixtures/cisco.txt`.
+
 ## Configuration
 
 PrismTTY loads built-in profiles first, then user rules. By default it checks:
