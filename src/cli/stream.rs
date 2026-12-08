@@ -1526,7 +1526,7 @@ fn prepare_chunk(
     // filtering or profile observation. Preserve mode returns the completed
     // control byte-for-byte, but it must not expose a later payload fragment as
     // visible banner text to dynamic profile detection.
-    let incoming = if state.oversized_string_controls.is_discarding() {
+    let incoming = if state.oversized_string_controls.takes_next_read() {
         let Some(suffix) = state.oversized_string_controls.consume_discarded(input) else {
             return AnsiChunk::new(Vec::new());
         };
@@ -5704,6 +5704,168 @@ mod tests {
             assert_eq!(output, b"safe after");
             assert!(state.carry.is_empty());
         }
+    }
+
+    // A string over 16 KiB spans several reads, so the character cut short
+    // in front of it leaves with an earlier read than the bytes after its
+    // terminator. A `?` takes the string's place, so the two cannot become
+    // one character on a terminal that reads UTF-8, wherever the reads fall:
+    // 8 KiB as stdin is read, 1 KiB as a command is read on macOS, or cut
+    // near the start, the limit and the end. The filters drop a lone `C2`
+    // themselves.
+    #[test]
+    fn an_oversized_string_after_a_cut_character_is_replaced_however_the_reads_fall() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let payload = vec![b'A'; 17_000];
+
+        for (cut, rest, preserved, filtered) in [
+            (
+                b"\xc2".as_slice(),
+                b"\x9d".as_slice(),
+                b"x\xc2?\x9d52;c;QUJD\x07\n".as_slice(),
+                b"x?\x9d52;c;QUJD\x07\n".as_slice(),
+            ),
+            (
+                b"\xe2\x80",
+                b"\xae",
+                b"x\xe2\x80?\xae52;c;QUJD\x07\n",
+                b"x\xe2\x80?\xae52;c;QUJD\x07\n",
+            ),
+        ] {
+            let input = [
+                b"x".as_slice(),
+                cut,
+                b"\x1b]0;",
+                &payload,
+                b"\x07",
+                rest,
+                b"52;c;QUJD\x07\n",
+            ]
+            .concat();
+            let start = 1 + cut.len();
+            let limit = start + crate::highlight::MAX_INCOMPLETE_ESCAPE_BYTES;
+            let end = start + 4 + payload.len();
+            let mut chunkings: Vec<Vec<&[u8]>> = vec![
+                vec![&input],
+                input.chunks(8192).collect(),
+                input.chunks(1024).collect(),
+                vec![
+                    &input[..start],
+                    &input[start..8_000],
+                    &input[8_000..16_000],
+                    &input[16_000..=end],
+                    &input[end + 1..],
+                ],
+            ];
+            for at in (0..start + 6)
+                .chain(limit - 3..limit + 3)
+                .chain(end - 2..input.len())
+            {
+                chunkings.push(vec![&input[..at], &input[at..]]);
+            }
+            for (pipeline, expected) in [
+                (ChunkPipeline::Preserve, preserved),
+                (ChunkPipeline::Sanitize, filtered),
+                (ChunkPipeline::Strip, filtered),
+            ] {
+                for chunks in &chunkings {
+                    let output = run_chunk_pipeline(chunks, pipeline);
+                    assert!(
+                        output == expected,
+                        "{pipeline:?}, {} reads of {:02x?}:\n{output:02x?}",
+                        chunks.len(),
+                        &input[..start]
+                    );
+                }
+            }
+        }
+
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // A run of controls that each cut off the one before, over 16 KiB of
+    // `ESC [ 1 ;`, with a string still open behind it when the carry passes
+    // its limit: the run is dropped and the string is discarded through its
+    // terminator. The character cut short in front of the run and the byte
+    // from 80 to BF after the string must not meet, wherever the reads fall.
+    #[test]
+    fn a_string_behind_a_dropped_run_after_a_cut_character_is_replaced_however_the_reads_fall() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+
+        // Under the carry's limit until the string starts, and over it
+        // before the string starts.
+        for units in [3_400, 4_200] {
+            let run = b"\x1b[1;".repeat(units);
+            for (cut, rest, preserved, filtered) in [
+                (
+                    b"\xc2".as_slice(),
+                    b"\x9d".as_slice(),
+                    b"x\xc2?\x9d52;c;QUJD\x07\n".as_slice(),
+                    b"x?\x9d52;c;QUJD\x07\n".as_slice(),
+                ),
+                (
+                    b"\xe2\x80",
+                    b"\xae",
+                    b"x\xe2\x80?\xae52;c;QUJD\x07\n",
+                    b"x\xe2\x80?\xae52;c;QUJD\x07\n",
+                ),
+            ] {
+                for (introducer, terminator) in [
+                    (b"\x1b]0;".as_slice(), b"\x07".as_slice()),
+                    (b"\x1bP", b"\x1b\\"),
+                    (b"\xc2\x9d0;", b"\xc2\x9c"),
+                ] {
+                    let input = [
+                        b"x".as_slice(),
+                        cut,
+                        &run,
+                        introducer,
+                        &[b'A'; 10_000],
+                        terminator,
+                        rest,
+                        b"52;c;QUJD\x07\n",
+                    ]
+                    .concat();
+                    let run_start = 1 + cut.len();
+                    let string_end = run_start + run.len() + introducer.len() + 10_000;
+                    let mut chunkings: Vec<Vec<&[u8]>> = vec![
+                        vec![&input],
+                        input.chunks(8192).collect(),
+                        input.chunks(1024).collect(),
+                        vec![
+                            &input[..run_start],
+                            &input[run_start..12_000],
+                            &input[12_000..string_end - 100],
+                            &input[string_end - 100..string_end],
+                            &input[string_end..],
+                        ],
+                    ];
+                    for at in (0..run_start + 3)
+                        .chain([4_096, 8_191, 8_192, 8_193, 16_384, 16_385, 17_000])
+                        .chain(string_end - 2..input.len())
+                    {
+                        chunkings.push(vec![&input[..at], &input[at..]]);
+                    }
+                    for (pipeline, expected) in [
+                        (ChunkPipeline::Preserve, preserved),
+                        (ChunkPipeline::Sanitize, filtered),
+                        (ChunkPipeline::Strip, filtered),
+                    ] {
+                        for chunks in &chunkings {
+                            let output = run_chunk_pipeline(chunks, pipeline);
+                            assert!(
+                                output == expected,
+                                "{pipeline:?}, {units} units, {} reads, first {}, {introducer:02x?} after {cut:02x?}:\n{output:02x?}",
+                                chunks.len(),
+                                chunks[0].len()
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
     #[test]

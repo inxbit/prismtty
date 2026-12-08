@@ -1937,6 +1937,38 @@ fn pty_text_past_ascii_is_judged_by_the_locale_review_84() {
     }
 }
 
+/// A string control over 16 KiB, read 1 KiB at a time on macOS, is dropped
+/// whole. Where the terminal reads UTF-8 its introducer ended the `C2` in
+/// front of it, so a `?` takes its place and the `9D` after it stays a byte
+/// of its own, not the OSC U+009D. Where it reads 8-bit bytes the raw `9D`
+/// is an OSC already, and the bytes are 1.6.10's.
+#[test]
+fn pty_an_oversized_string_after_a_cut_character_leaves_a_question_mark() {
+    let read = [
+        b"x\xc2\x1b]0;".as_slice(),
+        &[b'A'; 17_000],
+        b"\x07\x9d52;c;QUJD\x07\r\n",
+    ]
+    .concat();
+    for (lang, expected) in [
+        ("en_US.UTF-8", b"x\xc2?\x9d52;c;QUJD\x07\r\n".as_slice()),
+        ("C", b"x\xc2\x9d52;c;QUJD\x07\r\n"),
+    ] {
+        let run = run_in_pty_in(lang, 5, 40, &[], &printf_script(&read), |_, _| {});
+        assert!(
+            run.reads.len() > 1,
+            "{lang}: one read of {} bytes",
+            read.len()
+        );
+        assert_eq!(
+            run.renders,
+            expected,
+            "{lang}: {:?}",
+            String::from_utf8_lossy(&run.renders)
+        );
+    }
+}
+
 #[test]
 fn pty_scroll_region_is_judged_against_the_terminal_height() {
     let script = "printf '\\033[1;8r'; sleep 0.3; printf 'error\\r\\n\\033[1Gp$ ' | cat; sleep 0.2";
