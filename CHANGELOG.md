@@ -141,6 +141,28 @@ All notable changes to PrismTTY are documented here.
   `unknown[192.0.2.9]:51000`, is not held: one read leaves that port plain
   too. Input read from a file gives the same output as before. Versions 1.2.5,
   1.3.0, 1.3.10 and 1.6.10 have both (measured); the others were not run.
+- PrismTTY drops a string control (OSC, DCS, SOS, PM or APC) that is still
+  open after 16 KiB, from its introducer through its terminator, and so it
+  does with a string still open behind a run of cut-off controls that it
+  drops. On a terminal that reads UTF-8 the introducer ends a character cut
+  short in front of it, and a byte from 80 to BF after the terminator stands
+  alone; with the string gone, the two became one character the program
+  never sent. A `C2` in front of the string or the run and a `9D` after the
+  string became U+009D, which opens an OSC, so text such as `52;c;QUJD`
+  followed by BEL reached the terminal as an OSC 52 clipboard write, also to
+  a pipe or a file that is shown later; with `--sanitize` and
+  `--strip-ansi`, which drop a lone `C2`, `E2 80` and `AE` still became the
+  right-to-left override U+202E. In a UTF-8 locale PrismTTY now writes `?` in
+  front of a byte from 80 to BF that follows such a string. For a string
+  over 16 KiB that holds wherever the reads fall; a string behind a run is
+  dropped with the run or not depending on where the reads fall, as before,
+  and the `?` is written where it is dropped. So after an image or a title
+  over 16 KiB, 8-bit text such as Latin-1 starts with `?`, where the
+  terminal already showed an invalid byte. The C locale and output with no
+  such byte after a dropped string are unchanged. The library's
+  `StreamingHighlighter` has no locale and drops such a string as before.
+  Versions 1.5.3, 1.6.9 and 1.6.10 have the bug (measured); earlier versions
+  drop such strings the same way and likely have it too (not measured).
 
 ### Documentation
 

@@ -302,6 +302,9 @@ fn terminal_reads_utf8() -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OversizedStringControlFilter {
     mode: OversizedStringControlMode,
+    /// A dropped string ended with the last byte of a read, so the byte
+    /// after it comes with the next; see [`question_mark_after_dropped_string`].
+    dropped_string_ended_read: bool,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -644,6 +647,12 @@ impl OversizedStringControlFilter {
         matches!(self.mode, OversizedStringControlMode::Discarding(_))
     }
 
+    /// Whether the next read goes to [`Self::consume_discarded`]: a string
+    /// is being discarded, or one ended with the last read.
+    pub(crate) fn takes_next_read(&self) -> bool {
+        self.is_discarding() || self.dropped_string_ended_read
+    }
+
     fn drop_unfinished_string(&mut self, bytes: &mut Vec<u8>) {
         let mode = std::mem::take(&mut self.mode);
         if let OversizedStringControlMode::Tracking(mut tracked) = mode {
@@ -665,10 +674,18 @@ impl OversizedStringControlFilter {
         self.mode = OversizedStringControlMode::Discarding(tracked.into_discarded());
     }
 
-    /// Consumes a new input chunk while an already-oversized control is open.
+    /// Consumes a new input chunk while an already-oversized control is open,
+    /// or the chunk after the one that ended such a control.
     /// The caller must pass only newly read bytes here, not a reassembled carry.
     /// A returned suffix begins immediately after the terminator/cancellation.
     pub(crate) fn consume_discarded(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if std::mem::take(&mut self.dropped_string_ended_read) {
+            let mut suffix = Vec::with_capacity(bytes.len() + 1);
+            self.dropped_string_ended_read =
+                question_mark_after_dropped_string(&mut suffix, bytes, 0);
+            suffix.extend_from_slice(bytes);
+            return Some(suffix);
+        }
         let mode = std::mem::take(&mut self.mode);
         let OversizedStringControlMode::Discarding(mut discarded) = mode else {
             self.mode = mode;
@@ -680,6 +697,10 @@ impl OversizedStringControlFilter {
         };
         let mut suffix = Vec::with_capacity(terminator.replay_len + bytes.len() - terminator.end);
         suffix.extend_from_slice(&terminator.replay[..terminator.replay_len]);
+        if terminator.replay_len == 0 {
+            self.dropped_string_ended_read =
+                question_mark_after_dropped_string(&mut suffix, bytes, terminator.end);
+        }
         suffix.extend_from_slice(&bytes[terminator.end..]);
         Some(suffix)
     }
@@ -714,6 +735,13 @@ impl OversizedStringControlFilter {
                             return output;
                         };
                         output.extend_from_slice(&terminator.replay[..terminator.replay_len]);
+                        if terminator.replay_len == 0 {
+                            self.dropped_string_ended_read = question_mark_after_dropped_string(
+                                &mut output,
+                                bytes,
+                                terminator.end,
+                            );
+                        }
                         copy_from = terminator.end;
                         scan_from = terminator.end;
                     }
@@ -776,6 +804,10 @@ impl OversizedStringControlFilter {
                         return output;
                     };
                     output.extend_from_slice(&terminator.replay[..terminator.replay_len]);
+                    if terminator.replay_len == 0 {
+                        self.dropped_string_ended_read =
+                            question_mark_after_dropped_string(&mut output, bytes, terminator.end);
+                    }
                     // The discarded string took its cancelled prefix with it, so
                     // a control right after the terminator starts a new chain.
                     cancellation_root = None;
@@ -787,6 +819,29 @@ impl OversizedStringControlFilter {
 
         output.extend_from_slice(&bytes[copy_from..]);
         output
+    }
+}
+
+/// Writes `?` when `bytes[end]`, the byte right after a string control that
+/// the 16 KiB limit dropped, is one from 80 to BF, on a terminal that reads
+/// UTF-8. There the string's introducer ends a character cut short in front of
+/// it, and such a byte after its terminator is a byte of no character; with the
+/// string gone the two would make one character the device never sent, and
+/// `C2` with `9D` is U+009D, which opens an OSC. The bytes in front have often
+/// gone out with an earlier read, so the `?` goes in front of the byte after
+/// the string, whatever stands before it. Returns whether `end` is the end of
+/// `bytes`, so that byte comes with the next read.
+fn question_mark_after_dropped_string(output: &mut Vec<u8>, bytes: &[u8], end: usize) -> bool {
+    if !terminal_reads_utf8() {
+        return false;
+    }
+    match bytes.get(end) {
+        Some(0x80..=0xbf) => {
+            output.push(b'?');
+            false
+        }
+        Some(_) => false,
+        None => true,
     }
 }
 
@@ -1389,7 +1444,7 @@ impl StreamingHighlighter {
     }
 
     pub(crate) fn push_chunk(&mut self, chunk: &AnsiChunk) -> Vec<u8> {
-        let incoming = if self.oversized_string_controls.is_discarding() {
+        let incoming = if self.oversized_string_controls.takes_next_read() {
             let Some(suffix) = self
                 .oversized_string_controls
                 .consume_discarded(chunk.bytes())
@@ -11079,6 +11134,228 @@ rules:
 
         assert_eq!(output, b"safeafter");
         assert!(!output.windows(3).any(|window| window == b"\x9b2J"));
+    }
+
+    /// Pushes each read to a fresh stream with no rules, interactive or not,
+    /// then finishes it.
+    fn stream_reads(interactive: bool, reads: &[&[u8]]) -> Vec<u8> {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut streaming = if interactive {
+            StreamingHighlighter::new_interactive(highlighter)
+        } else {
+            StreamingHighlighter::new(highlighter)
+        };
+        let mut output = Vec::new();
+        for read in reads {
+            output.extend(streaming.push(read));
+        }
+        output.extend(streaming.finish());
+        output
+    }
+
+    /// A character cut short, the rest of it, and the string kinds with each
+    /// terminator, for the cut-character tests of the 16 KiB limit.
+    const CUT_CHARACTERS: [(&[u8], &[u8]); 13] = [
+        (b"\xc2", b"\x9d"),
+        (b"\xdf", b"\xbf"),
+        (b"\xe2\x80", b"\xae"),
+        (b"\xe2", b"\x80\xae"),
+        (b"\xe0\xa0", b"\x80"),
+        (b"\xe0", b"\xa0\x80"),
+        (b"\xed\x9f", b"\xbf"),
+        (b"\xf0\x9f\x98", b"\x80"),
+        (b"\xf0\x9f", b"\x98\x80"),
+        (b"\xf0", b"\x9f\x98\x80"),
+        (b"\xf4\x8f\xbf", b"\xbf"),
+        (b"\xf4\x8f", b"\xbf\xbf"),
+        (b"\xf4", b"\x8f\xbf\xbf"),
+    ];
+    const STRING_KINDS: [(&[u8], &[u8]); 12] = [
+        (b"\x1b]0;", b"\x07"),
+        (b"\x1b]0;", b"\x1b\\"),
+        (b"\x1bP", b"\x1b\\"),
+        (b"\x1bX", b"\x1b\\"),
+        (b"\x1b^", b"\x1b\\"),
+        (b"\x1b_", b"\x1b\\"),
+        (b"\xc2\x9d0;", b"\x07"),
+        (b"\xc2\x9d0;", b"\xc2\x9c"),
+        (b"\xc2\x90", b"\xc2\x9c"),
+        (b"\xc2\x98", b"\xc2\x9c"),
+        (b"\xc2\x9e", b"\xc2\x9c"),
+        (b"\xc2\x9f", b"\xc2\x9c"),
+    ];
+
+    // On a terminal that reads UTF-8 the introducer of a string control ends
+    // a character cut short in front of it, and a byte from 80 to BF after
+    // the terminator stands alone. When the 16 KiB limit drops the string
+    // the two would meet and make a character the device never sent: `C2`
+    // and `9D` are U+009D, which opens an OSC, so the text after it became
+    // an OSC 52 clipboard write. A `?` goes in front of the byte after the
+    // string, wherever the reads fall.
+    #[test]
+    fn an_oversized_string_after_a_cut_character_is_replaced_by_a_question_mark() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let payload = vec![b'A'; 17_000];
+
+        let input = [
+            b"x\xc2\x1b]0;".as_slice(),
+            &payload,
+            b"\x07\x9d52;c;QUJD\x07\n",
+        ]
+        .concat();
+        let expected = b"x\xc2?\x9d52;c;QUJD\x07\n";
+        for interactive in [false, true] {
+            assert_eq!(stream_reads(interactive, &[&input]), expected);
+            // The lead byte goes out with the first read; the string, three
+            // reads long, and the byte after it come later.
+            let reads = [
+                &input[..2],
+                &input[2..8_000],
+                &input[8_000..16_000],
+                &input[16_000..17_007],
+                &input[17_007..],
+            ];
+            assert_eq!(stream_reads(interactive, &reads), expected);
+            // Two reads, cut at each byte near the start, the limit and the
+            // end.
+            let near_limit = 2 + super::MAX_INCOMPLETE_ESCAPE_BYTES;
+            for cut in (0..12)
+                .chain(near_limit - 4..near_limit + 4)
+                .chain(input.len() - 16..input.len())
+            {
+                let output = stream_reads(interactive, &[&input[..cut], &input[cut..]]);
+                assert_eq!(output, expected, "{interactive} cut at {cut}");
+            }
+        }
+
+        for (cut, rest) in CUT_CHARACTERS {
+            for (introducer, terminator) in STRING_KINDS {
+                let input = [
+                    b"x".as_slice(),
+                    cut,
+                    introducer,
+                    &payload,
+                    terminator,
+                    rest,
+                    b"y\n",
+                ]
+                .concat();
+                let expected = [b"x".as_slice(), cut, b"?", rest, b"y\n"].concat();
+                for interactive in [false, true] {
+                    let output = stream_reads(interactive, &[&input]);
+                    assert_eq!(output, expected, "{interactive} {input:02x?}");
+                    let lead_alone = cut.len() + 1;
+                    let output = stream_reads(
+                        interactive,
+                        &[
+                            &input[..lead_alone],
+                            &input[lead_alone..10_000],
+                            &input[10_000..input.len() - rest.len() - 2],
+                            &input[input.len() - rest.len() - 2..],
+                        ],
+                    );
+                    assert_eq!(output, expected, "{interactive} four reads {input:02x?}");
+                }
+            }
+        }
+
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // Only a byte from 80 to BF right after the dropped string gets the `?`,
+    // whatever stands in front of the string: the bytes in front have often
+    // gone out with an earlier read. A string that is not over the limit is
+    // kept whole, and an oversized one followed by text, an ESC or the first
+    // byte of a character is dropped with nothing in its place, as before.
+    #[test]
+    fn only_a_byte_that_can_go_on_a_character_after_an_oversized_string_gets_a_question_mark() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+
+        let kept = [
+            b"x\xc2\x1b]0;".as_slice(),
+            &[b'A'; 16_000],
+            b"\x07\x9d52;c;QUJD\x07\n",
+        ]
+        .concat();
+        let payload = vec![b'A'; 17_000];
+        for interactive in [false, true] {
+            assert_eq!(stream_reads(interactive, &[&kept]), kept);
+            for before in [
+                b"x".as_slice(),
+                b"x\xc2",
+                b"x\xe2\x80",
+                b"x\xc2\xa9",
+                b"x\xf0\x9f\x98\x80",
+            ] {
+                let input = [before, b"\x1b]0;", &payload, b"\x07\x9d\xaey\n"].concat();
+                let expected = [before, b"?\x9d\xaey\n"].concat();
+                assert_eq!(stream_reads(interactive, &[&input]), expected);
+                for after in [
+                    b"y\n".as_slice(),
+                    b"\x1b[1my\n",
+                    b"\xe2\x82\xacy\n",
+                    b"\xc2\xa9y\n",
+                ] {
+                    let input = [before, b"\x1b]0;", &payload, b"\x07", after].concat();
+                    let expected = [before, after].concat();
+                    assert_eq!(
+                        stream_reads(interactive, &[&input]),
+                        expected,
+                        "{before:02x?} {after:02x?}"
+                    );
+                }
+            }
+        }
+
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // Where the terminal reads 8-bit bytes a raw `9D` is a control of its own
+    // whatever stands before it, so nothing changes: the bytes are 1.6.10's.
+    #[test]
+    fn an_oversized_string_is_dropped_as_before_where_the_terminal_reads_8_bit_bytes() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        let payload = vec![b'A'; 17_000];
+
+        for interactive in [false, true] {
+            let input = [
+                b"x\xc2\x1b]0;".as_slice(),
+                &payload,
+                b"\x07\x9d52;c;QUJD\x07\n",
+            ]
+            .concat();
+            assert_eq!(
+                stream_reads(interactive, &[&input]),
+                b"x\xc2\x9d52;c;QUJD\x07\n"
+            );
+            // A raw introducer after `E2 80` would be the end of a
+            // character there, so the raw forms follow plain text.
+            for (before, introducer, terminator) in [
+                (
+                    b"x\xe2\x80".as_slice(),
+                    b"\x1b]0;".as_slice(),
+                    b"\x07".as_slice(),
+                ),
+                (b"x\xe2\x80", b"\x1bP", b"\x1b\\"),
+                (b"x", b"\x90", b"\x9c"),
+                (b"x", b"\x98", b"\x9c"),
+                (b"x", b"\x9d0;", b"\x07"),
+                (b"x", b"\x9d0;", b"\x9c"),
+                (b"x", b"\x9e", b"\x9c"),
+                (b"x", b"\x9f", b"\x9c"),
+            ] {
+                let input = [before, introducer, &payload, terminator, b"\xaey\n"].concat();
+                let expected = [before, b"\xaey\n"].concat();
+                assert_eq!(
+                    stream_reads(interactive, &[&input]),
+                    expected,
+                    "{input:02x?}"
+                );
+            }
+        }
+
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
     #[test]

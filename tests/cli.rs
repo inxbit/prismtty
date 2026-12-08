@@ -2921,6 +2921,53 @@ fn text_after_a_raw_c1_byte_is_kept_whole_around_every_buffer_limit() {
     }
 }
 
+// A string control still open after 16 KiB is dropped from its introducer
+// through its terminator. On a terminal that reads UTF-8 the introducer ended
+// a character cut short in front of it, and `C2` with the `9D` after the
+// terminator would be U+009D, an OSC that makes the text after it a
+// clipboard write. A `?` takes the string's place; the filters drop the lone
+// `C2` themselves. With 16,000 bytes the string is kept whole and nothing is
+// added. Outside a UTF-8 locale the bytes are 1.6.10's.
+#[test]
+fn an_oversized_string_after_a_cut_character_leaves_a_question_mark() {
+    let config = config_that_paints_up_green();
+    let input = [
+        b"x\xc2\x1b]0;".as_slice(),
+        &[b'A'; 17_000],
+        b"\x07\x9d52;c;QUJD\x07\n",
+    ]
+    .concat();
+    // Flags, output in a UTF-8 locale, output outside one.
+    for (flags, in_utf8, in_eight_bit) in [
+        (
+            &[][..],
+            b"x\xc2?\x9d52;c;QUJD\x07\n".as_slice(),
+            b"x\xc2\x9d52;c;QUJD\x07\n".as_slice(),
+        ),
+        (&["--sanitize"][..], b"x?\x9d52;c;QUJD\x07\n", b"x\xc2\n"),
+        (&["--strip-ansi"][..], b"x?\x9d52;c;QUJD\x07\n", b"x\xc2\n"),
+    ] {
+        for (locales, expected) in [(UTF8_LOCALES, in_utf8), (EIGHT_BIT_LOCALES, in_eight_bit)] {
+            for locale in locales {
+                let output = filter_with_locale(config.path(), flags, locale, &input);
+                assert!(
+                    output == expected,
+                    "{flags:?} {locale:?}:\n  got {output:02x?}\n want {expected:02x?}"
+                );
+            }
+        }
+    }
+
+    let kept = [
+        b"x\xc2\x1b]0;".as_slice(),
+        &[b'A'; 16_000],
+        b"\x07\x9d52;c;QUJD\x07\n",
+    ]
+    .concat();
+    let output = filter_with_locale(config.path(), &[], &[("LC_ALL", "en_US.UTF-8")], &kept);
+    assert!(output == kept, "{} bytes out", output.len());
+}
+
 // Known limit, stated in SECURITY.md (T3b): after an ESC, a terminal that
 // ignores an invalid byte there, as xterm does, still holds the ESC open,
 // and `]` after the byte opens an OSC. PrismTTY reads the raw byte as text,

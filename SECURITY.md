@@ -169,7 +169,18 @@ examples that preserve only the token shape needed to reproduce the issue.
   a program's colors out of a command echoed after a prompt; a color that
   stands between a character cut short and a byte that could go on with it
   is kept, so taking colors out does not join the two into a character the
-  program did not send. When working against
+  program did not send. In a UTF-8 locale, when the byte right after a string
+  dropped for its size is one from 80 to BF, which can only go on with a
+  character, PrismTTY writes `?` in front of that byte: with the string gone,
+  that byte and a character cut short in front of the string, or in front of
+  a run dropped with it, would become one character the program did not
+  send, `C2` and `9D` the C1 control U+009D, which opens an OSC. The `?` is
+  written whatever stands in front, since those bytes have often gone out
+  with an earlier read, so after an image or a title over 16 KiB, 8-bit text
+  such as Latin-1 starts with `?`. Whether a string behind a run of cut-off
+  controls is dropped with the run depends on where the reads fall, and so
+  does this `?`. The library's `StreamingHighlighter` has no locale and
+  writes no such `?`. When working against
   untrusted remote devices, `--sanitize` strips string-type
   escapes (window title, OSC 52 clipboard, DCS/SOS/PM/APC payloads) from
   program output while leaving colors and cursor control intact. That
