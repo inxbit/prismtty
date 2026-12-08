@@ -547,7 +547,9 @@ Important options:
 - `--no-minimal-reset` uses full SGR resets in interactive streams for terminal
   emulators that ignore minimal foreground/background resets. It can also be
   enabled with `PRISMTTY_NO_MINIMAL_RESET=1` or `PRISMTTY_NO_39_49_RESETS=1`.
-- `--trace-io <file>` appends hex-encoded PTY input/output plus rendered-output diagnostics.
+- `--trace-io <file>` appends hex-encoded PTY input/output plus
+  rendered-output diagnostics. Trace files include all keystrokes and output
+  until the file reaches 64 MiB, including passwords typed during the session.
 - `-R, --rgb` forces RGB color output.
 - `--pcre` is accepted for ChromaTerm compatibility; PCRE2 is always used.
 - `-b, --benchmark` prints per-rule timing and match-count data.

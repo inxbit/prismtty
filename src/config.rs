@@ -5,7 +5,9 @@
 
 use crate::profiles::{ProfileRuntimeMeta, ProfileStore};
 use crate::style::{Style, parse_palette};
-use crate::terminal_text::{cut_parser_message, cut_untrusted, escape_untrusted};
+use crate::terminal_text::{
+    cut_parser_message, cut_untrusted, escape_untrusted, escape_untrusted_path,
+};
 use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::OpenOptions;
@@ -21,7 +23,7 @@ pub const RESERVED_PROFILE_RUNTIME_MESSAGE: &str =
 #[derive(Debug, Error)]
 pub enum ConfigError {
     /// A configuration or profile file could not be read.
-    #[error("failed to read {path}: {source}")]
+    #[error("failed to read {}: {source}", escape_untrusted_path(.path))]
     Read {
         /// Path that failed to load.
         path: PathBuf,
@@ -32,7 +34,11 @@ pub enum ConfigError {
     #[error("failed to parse YAML: {}", cut_parser_message(&.0.to_string()))]
     Yaml(#[from] serde_norway::Error),
     /// YAML decoding failed for a specific file.
-    #[error("failed to parse YAML in {path}: {}", cut_parser_message(&.source.to_string()))]
+    #[error(
+        "failed to parse YAML in {}: {}",
+        escape_untrusted_path(.path),
+        cut_parser_message(&.source.to_string())
+    )]
     YamlFile {
         /// Path that failed to parse.
         path: PathBuf,
@@ -269,7 +275,10 @@ pub(crate) fn read_bounded_regular_file(
     if !metadata.file_type().is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
-            format!("{kind} path is not a regular file: {}", path.display()),
+            format!(
+                "{kind} path is not a regular file: {}",
+                escape_untrusted_path(path)
+            ),
         ));
     }
     let len = metadata.len();

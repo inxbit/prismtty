@@ -35,6 +35,51 @@ All notable changes to PrismTTY are documented here.
   notices on 1.6.10 and 1.6.11; now they give 100. Two requests sent at the
   same moment can still be served as one, as before. 1.6.10 and 1.6.11 have
   the bug (run on macOS); older versions were not run.
+- An error in the content of a configuration or profile file did not say
+  which file it was in: a bad style, color, palette or capture key, a missing
+  `profile.name`, or a rule that does not compile, in a file in `profiles.d`,
+  in the file given with `-c`, in one of the default configuration files that
+  are merged, or in the file `profiles validate` checks. One bad file in
+  `profiles.d` fails every run, `profiles validate` of another file included,
+  so there was no telling which file to open. The error now names the file,
+  in one form for an error found when the file is read and for a rule found
+  not to compile: `in FILE: rule 'word' has invalid style: ...`, `in FILE:
+  rule 'word' failed to compile: ...`, also when a reload is refused and when
+  a profile that the output selects mid-session is refused. Rules refused
+  only together, over the limit on all rules, name no file: that message is
+  as before. Exit codes are unchanged.
+- A trace file given with `--trace-io` that could not be opened, and a
+  `profiles.d` directory that could not be read, gave only the system's
+  error, such as `I/O error: Permission denied (os error 13)`. The error now
+  says which input it was and names it: `cannot open trace file FILE: ...`,
+  `cannot read profiles.d directory DIR: ...`. The `--trace-io` help said
+  that it records all keystrokes; it now says that recording stops when the
+  file reaches 64 MiB, as it has since 1.0.9.
+- When two files in `profiles.d` define a profile of the same name, the later
+  one replaces the earlier one, but the notice, printed at every start and
+  every reload, said that it overrides the built-in profile of the same name,
+  which need not exist, named neither file, and repeated the whole name
+  however long. The notice now names the file, and says that it overrides
+  the profile of the same name from the earlier file, which it names, or the
+  built-in profile, whichever it replaces; a long name is cut to its first
+  and last 100 characters like other values.
+- A line feed in the name of a directory given with `-c` or `profiles
+  validate`, or of a FIFO given with `--trace-io`, started a second
+  `prismtty:` line, because the message wrote the path as it is; and a
+  profile name that does not exist was repeated whole however long by
+  `profiles show`, `profiles test`, `-p` and an `inherits` entry, as was the
+  extra argument of `profiles list`, an unknown `profiles` subcommand and the
+  rule description in the library's `RuleMatchError`. The path in these
+  messages, and in every error about a configuration, profile or trace file,
+  is now escaped, a control character written as `\x1b` or `\n`, and shown
+  whole unless it is longer than 4096 characters, more than any system
+  opens, when it is cut to its first and last 100 characters. In the
+  library, the `Display` of `ConfigError::Read` and `ConfigError::YamlFile`
+  now escapes control characters in the path. The profile name, also the one
+  the library's `ConfigError::UnknownProfile` holds, the argument, the
+  subcommand and the rule description are cut to their first and last 100
+  characters and escaped.
+  Version 1.6.11 has these bugs (measured); older versions were not checked.
 
 ### Documentation
 

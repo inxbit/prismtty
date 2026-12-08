@@ -1,4 +1,5 @@
 use std::borrow::Cow;
+use std::path::Path;
 
 /// How many characters a cut untrusted value keeps from each of its ends.
 const UNTRUSTED_VALUE_END_CHARS: usize = 100;
@@ -37,6 +38,24 @@ fn cut_to_ends(input: &str, end_chars: usize) -> Cow<'_, str> {
     let head = input.chars().take(end_chars);
     let tail = input.chars().skip(length - end_chars);
     Cow::Owned(head.chain("...".chars()).chain(tail).collect())
+}
+
+/// The most characters of a path a message shows whole: more than a path
+/// any system opens (Linux allows 4096 bytes, macOS 1024).
+const PATH_SHOWN_WHOLE_CHARS: usize = 4096;
+
+/// A file path a message names, escaped: a file name can hold any byte but
+/// `/` and NUL. It is shown whole, so that the user can open the file it
+/// names, unless it is longer than any path a system opens; an argument or
+/// an environment variable can make a path of any length, and such a path
+/// is cut as [`cut_untrusted`] cuts a value.
+pub(crate) fn escape_untrusted_path(path: &Path) -> String {
+    let path = path.to_string_lossy();
+    if path.chars().count() > PATH_SHOWN_WHOLE_CHARS {
+        escape_untrusted(&cut_untrusted(&path))
+    } else {
+        escape_untrusted(&path)
+    }
 }
 
 /// Converts untrusted metadata into printable terminal text.
@@ -81,6 +100,21 @@ fn is_bidirectional_control(character: char) -> bool {
 
 #[cfg(test)]
 mod tests {
+    // A path is escaped always and cut only when no system could open it.
+    #[test]
+    fn a_path_is_shown_whole_up_to_4096_characters_and_escaped() {
+        let whole = format!("/{}\u{1b}", "d".repeat(4094));
+        assert_eq!(
+            super::escape_untrusted_path(std::path::Path::new(&whole)),
+            format!("/{}\\x1b", "d".repeat(4094))
+        );
+        let long = format!("/{}", "d".repeat(4096));
+        assert_eq!(
+            super::escape_untrusted_path(std::path::Path::new(&long)),
+            format!("/{}...{}", "d".repeat(99), "d".repeat(100))
+        );
+    }
+
     #[test]
     fn escapes_terminal_and_bidirectional_controls_without_changing_unicode_text() {
         assert_eq!(

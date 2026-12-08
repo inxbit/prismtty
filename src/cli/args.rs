@@ -5,7 +5,7 @@ use std::path::PathBuf;
 
 use clap::{ArgAction, CommandFactory, Parser};
 
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{cut_untrusted, escape_untrusted};
 
 use super::CliError;
 
@@ -90,7 +90,7 @@ struct RawArgs {
     #[arg(
         long = "trace-io",
         value_name = "FILE",
-        help = "Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords)"
+        help = "Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords, until the file reaches 64 MiB)"
     )]
     trace_io: Option<PathBuf>,
     #[arg(short = 'p', long = "profile", value_name = "NAME", action = ArgAction::Append, help = "Force a profile; repeat to enable several")]
@@ -203,7 +203,7 @@ fn parse_profiles_command(
     if let Some(surplus) = args.get(expected_args) {
         return Err(CliError::Usage(format!(
             "profiles {subcommand} unexpected argument '{}'",
-            escape_untrusted(&surplus.to_string_lossy())
+            escape_untrusted(&cut_untrusted(&surplus.to_string_lossy()))
         )));
     }
 
@@ -241,7 +241,7 @@ fn parse_profiles_command(
         }
         other => Err(CliError::Usage(format!(
             "unknown profiles subcommand '{}'",
-            escape_untrusted(other)
+            escape_untrusted(&cut_untrusted(other))
         ))),
     }
 }

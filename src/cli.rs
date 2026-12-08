@@ -32,7 +32,7 @@ use crate::highlight::{
 use crate::terminal_text::{cut_untrusted, escape_untrusted};
 
 use args::{Action, Options, parse_args, print_help};
-use profile_selection::profile_store;
+use profile_selection::{config_error_in_file, error_in_file, name_profile_file, profile_store};
 use pty::{WaitWhenWouldBlock, run_command};
 use runtime::{register_for_reload, reload_baseline, request_reload};
 use stream::{InputSource, highlight_stream, prepare_session};
@@ -188,7 +188,7 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
             let profile = store.profile(&profile_name).ok_or_else(|| {
                 CliError::Usage(format!(
                     "unknown profile '{}'",
-                    escape_untrusted(&profile_name)
+                    escape_untrusted(&cut_untrusted(&profile_name))
                 ))
             })?;
             let mut out = io::stdout().lock();
@@ -228,7 +228,8 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
             Ok(ExitCode::SUCCESS)
         }
         Action::ProfilesValidate(path) => {
-            let loaded = load_profile_file(&path)?;
+            let loaded =
+                load_profile_file(&path).map_err(|error| config_error_in_file(&path, error))?;
             let mut store = profile_store()?;
             store
                 .try_insert_user_profile(
@@ -237,12 +238,15 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
                     loaded.meta.detection.clone(),
                     loaded.rules.clone(),
                 )
-                .map_err(|error| CliError::Usage(error.to_string()))?;
+                .map_err(|error| error_in_file(&path, error))?;
+            store.set_user_profile_file(&loaded.meta.name, &path);
+            let resolved = PrismConfig::from_profiles(&store, &[loaded.meta.name.as_str()])?;
             let config = PrismConfig {
-                rules: PrismConfig::from_profiles(&store, &[loaded.meta.name.as_str()])?.rules,
+                rules: resolved.rules,
                 enabled_profiles: vec![loaded.meta.name.clone()],
             };
-            let _ = Highlighter::from_config(config)?;
+            let _ = Highlighter::from_config(config)
+                .map_err(|error| name_profile_file(&store, &resolved.enabled_profiles, error))?;
             writeln!(
                 io::stdout(),
                 "profile {} valid",
@@ -271,7 +275,9 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
             };
             let store = profile_store()?;
             let config = PrismConfig::from_profiles(&store, &[profile.as_str()])?;
-            let highlighter = Highlighter::from_config(config)?;
+            let enabled_profiles = config.enabled_profiles.clone();
+            let highlighter = Highlighter::from_config(config)
+                .map_err(|error| name_profile_file(&store, &enabled_profiles, error))?;
             let mut streaming = StreamingHighlighter::new(highlighter);
             let stdout = io::stdout();
             let mut stdout = stdout.lock();

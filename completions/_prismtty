@@ -19,7 +19,7 @@ _prismtty() {
     local -i prismtty_current=$CURRENT
     local prismtty_subcommand
     _arguments "${_arguments_options[@]}" -A "-*" : \
-'--trace-io=[Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords)]:FILE:_files' \
+'--trace-io=[Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords, until the file reaches 64 MiB)]:FILE:_files' \
 '*-p+[Force a profile; repeat to enable several]:NAME:_default' \
 '*--profile=[Force a profile; repeat to enable several]:NAME:_default' \
 '-c+[Load a ChromaTerm-compatible YAML config]:FILE:_files' \

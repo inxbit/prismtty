@@ -178,7 +178,9 @@ impl std::fmt::Display for HighlightError {
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("rule '{description}' match failed: {message}")]
 pub struct RuleMatchError {
-    /// Human-readable rule description.
+    /// Human-readable rule description, cut to its first and last 100
+    /// characters and escaped like any value from a file that an error
+    /// repeats.
     pub description: String,
     /// PCRE2 runtime error text.
     pub message: String,
@@ -1095,12 +1097,9 @@ impl Highlighter {
         color_mode: ColorMode,
         identities: &mut RuleIdentityRegistry,
     ) -> Result<Self, HighlightError> {
-        let rule_count = config.rules.len();
-        let pattern_bytes = config
-            .rules
-            .iter()
-            .fold(0usize, |total, rule| total.saturating_add(rule.regex.len()));
-        if rule_count > MAX_COMPILED_RULES || pattern_bytes > MAX_TOTAL_PATTERN_BYTES {
+        if over_rule_limits(&config.rules) {
+            let rule_count = config.rules.len();
+            let pattern_bytes = total_pattern_bytes(&config.rules);
             return Err(configuration_validation_error(format!(
                 "configuration contains {rule_count} rules and {pattern_bytes} pattern bytes; limits are {MAX_COMPILED_RULES} rules and {MAX_TOTAL_PATTERN_BYTES} bytes"
             )));
@@ -3148,6 +3147,19 @@ fn decimal_digits_at_most(value: &str, ceiling: usize) -> bool {
             .is_ok_and(|value| value <= ceiling)
 }
 
+/// Whether `rules` are more than one highlighter takes together, more than
+/// [`MAX_COMPILED_RULES`] rules or [`MAX_TOTAL_PATTERN_BYTES`] of pattern:
+/// checked before any of them is compiled.
+pub(crate) fn over_rule_limits(rules: &[RuleSpec]) -> bool {
+    rules.len() > MAX_COMPILED_RULES || total_pattern_bytes(rules) > MAX_TOTAL_PATTERN_BYTES
+}
+
+fn total_pattern_bytes(rules: &[RuleSpec]) -> usize {
+    rules
+        .iter()
+        .fold(0usize, |total, rule| total.saturating_add(rule.regex.len()))
+}
+
 fn configuration_validation_error(message: String) -> HighlightError {
     // HighlightError was already a public exhaustive enum in 1.x. Reuse its
     // original Regex carrier so validation can reject unsafe configurations
@@ -3295,7 +3307,7 @@ impl Highlighter {
                     continue;
                 }
                 return Err(RuleMatchError {
-                    description: escape_untrusted(&rule.description),
+                    description: escape_untrusted(&cut_untrusted(&rule.description)),
                     message: escape_untrusted(&message),
                 });
             }

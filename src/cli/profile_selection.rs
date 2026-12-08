@@ -1,13 +1,18 @@
 use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 
 use directories::BaseDirs;
 
-use crate::config::{PrismConfig, parse_profile_file_contents, read_profile_file_contents};
-use crate::highlight::{Highlighter, RuleIdentityRegistry, strip_ansi};
+use crate::config::{
+    ConfigError, PrismConfig, RuleSpec, parse_profile_file_contents, read_profile_file_contents,
+};
+use crate::highlight::{
+    HighlightError, Highlighter, RuleIdentityRegistry, over_rule_limits, strip_ansi,
+};
 use crate::profiles::{ProfileStore, is_generic_profile_set};
 use crate::style::ColorMode;
-use crate::terminal_text::{cut_untrusted, escape_untrusted};
+use crate::terminal_text::{cut_untrusted, escape_untrusted, escape_untrusted_path};
 
 use super::CliError;
 use super::args::Options;
@@ -29,11 +34,95 @@ pub(super) fn build_highlighter_for_profiles_with_store(
     rule_identities: &mut RuleIdentityRegistry,
 ) -> Result<Highlighter, CliError> {
     let config = build_config_for_profiles_with_store(store, profile_names, overlay_config)?;
-    Ok(Highlighter::from_config_with_color_mode_and_identities(
+    let enabled_profiles = config.enabled_profiles.clone();
+    Highlighter::from_config_with_color_mode_and_identities(
         config,
         color_mode(options, interactive),
         rule_identities,
-    )?)
+    )
+    .map_err(|error| {
+        profile_file_error(store, &enabled_profiles, &error)
+            .or_else(|| overlay_file_error(options, overlay_config, &error))
+            .unwrap_or_else(|| error.into())
+    })
+}
+
+/// Names the profiles.d file of a rule that does not compile, when the rules
+/// of `profiles` failed to compile together with `error`; otherwise returns
+/// `error` as it is.
+pub(super) fn name_profile_file(
+    store: &ProfileStore,
+    profiles: &[String],
+    error: HighlightError,
+) -> CliError {
+    profile_file_error(store, profiles, &error).unwrap_or_else(|| error.into())
+}
+
+/// `error` with the first of `profiles` named that was read from a
+/// profiles.d file whose rules fail alone with that same error. A rule is
+/// compiled only once its profile is used, long after its file was read, so
+/// this is asked only after a compile failed.
+fn profile_file_error(
+    store: &ProfileStore,
+    profiles: &[String],
+    error: &HighlightError,
+) -> Option<CliError> {
+    profiles.iter().find_map(|name| {
+        let file = store.user_profile_file(name)?;
+        same_error_in_file(file, store.profile(name)?.rules.clone(), error)
+    })
+}
+
+/// `error` with the first configuration file named whose rules fail alone
+/// with that same error, asked only after a compile failed. The files are
+/// read again only when the rules this session took from them fail alone
+/// too: on a profile switch, a file changed since the last reload is not
+/// blamed.
+fn overlay_file_error(
+    options: &Options,
+    overlay_config: &PrismConfig,
+    error: &HighlightError,
+) -> Option<CliError> {
+    Highlighter::from_config(overlay_config.clone()).err()?;
+    overlay_config_paths(options).iter().find_map(|path| {
+        let config = PrismConfig::from_chromaterm_file(path).ok()?;
+        same_error_in_file(path, config.rules, error)
+    })
+}
+
+/// `error` with `path` named, when `rules`, read from that file, fail alone
+/// with that same error, so the message is the one that refused the rules
+/// together. The limit on all rules together names no file: its counts are
+/// of every rule compiled together, and one file is not its cause.
+fn same_error_in_file(
+    path: &Path,
+    rules: Vec<RuleSpec>,
+    error: &HighlightError,
+) -> Option<CliError> {
+    if over_rule_limits(&rules) {
+        return None;
+    }
+    let own_error = Highlighter::from_config(PrismConfig {
+        rules,
+        enabled_profiles: Vec::new(),
+    })
+    .err()?;
+    (own_error.to_string() == error.to_string()).then(|| error_in_file(path, error))
+}
+
+/// An error in the content of the file at `path`, such as a bad style, with
+/// the file named. A read or YAML error names the file already.
+pub(super) fn config_error_in_file(path: &Path, error: ConfigError) -> CliError {
+    match error {
+        ConfigError::Read { .. } | ConfigError::YamlFile { .. } => error.into(),
+        error => error_in_file(path, error),
+    }
+}
+
+/// An error in the content of the file at `path` that is found after the
+/// file is read, such as a rule that does not compile, with the file named.
+pub(super) fn error_in_file(path: &Path, error: impl std::fmt::Display) -> CliError {
+    CliError::Usage(format!("in {}: {error}", escape_untrusted_path(path)))
 }
 
 fn color_mode(options: &Options, interactive: bool) -> ColorMode {
@@ -96,17 +185,25 @@ pub(super) fn build_config_for_profiles_with_store(
 
 pub(super) fn load_overlay_config(options: &Options) -> Result<PrismConfig, CliError> {
     let mut config = PrismConfig::default();
-    if let Some(path) = &options.config {
-        config = config.merge(PrismConfig::from_chromaterm_file(path)?);
-    } else {
-        for path in default_config_paths() {
-            if path.exists() {
-                config = config.merge(PrismConfig::from_chromaterm_file(path)?);
-            }
-        }
+    for path in overlay_config_paths(options) {
+        let file_config = PrismConfig::from_chromaterm_file(&path)
+            .map_err(|error| config_error_in_file(&path, error))?;
+        config = config.merge(file_config);
     }
 
     Ok(config)
+}
+
+/// The configuration files whose rules are merged over the profiles: the
+/// `-c` file, or else each default file that exists.
+fn overlay_config_paths(options: &Options) -> Vec<PathBuf> {
+    match &options.config {
+        Some(path) => vec![path.clone()],
+        None => default_config_paths()
+            .into_iter()
+            .filter(|path| path.exists())
+            .collect(),
+    }
 }
 
 pub(super) fn auto_detect_enabled(options: &Options) -> bool {
@@ -169,8 +266,9 @@ impl ProfileReporter {
 
 pub(super) fn profile_store() -> Result<ProfileStore, CliError> {
     let mut store = ProfileStore::builtin();
-    for loaded in load_profiles_d()? {
+    for (path, loaded) in load_profiles_d()? {
         let name = loaded.meta.name.clone();
+        let earlier_file = store.user_profile_file(&name).map(escape_untrusted_path);
         let shadowed = store
             .try_insert_user_profile(
                 loaded.meta.name,
@@ -178,12 +276,19 @@ pub(super) fn profile_store() -> Result<ProfileStore, CliError> {
                 loaded.meta.detection,
                 loaded.rules,
             )
-            .map_err(|error| CliError::Usage(error.to_string()))?;
+            .map_err(|error| error_in_file(&path, error))?;
+        store.set_user_profile_file(&name, &path);
         if shadowed {
-            let name = escape_untrusted(&name);
-            super::diagnostic(format_args!(
-                "prismtty: user profile '{name}' from profiles.d overrides the built-in profile of the same name"
-            ));
+            let name = escape_untrusted(&cut_untrusted(&name));
+            let file = escape_untrusted_path(&path);
+            match earlier_file {
+                Some(earlier_file) => super::diagnostic(format_args!(
+                    "prismtty: user profile '{name}' from {file} overrides the profile of the same name from {earlier_file}"
+                )),
+                None => super::diagnostic(format_args!(
+                    "prismtty: user profile '{name}' from {file} overrides the built-in profile of the same name"
+                )),
+            }
         }
     }
     Ok(store)
@@ -206,7 +311,8 @@ fn default_config_paths() -> Vec<PathBuf> {
     paths
 }
 
-fn load_profiles_d() -> Result<Vec<crate::config::LoadedProfileFile>, CliError> {
+/// The profiles in profiles.d, each with the file it was read from.
+fn load_profiles_d() -> Result<Vec<(PathBuf, crate::config::LoadedProfileFile)>, CliError> {
     let Some(config_dir) = config_base_dir() else {
         return Ok(Vec::new());
     };
@@ -215,17 +321,26 @@ fn load_profiles_d() -> Result<Vec<crate::config::LoadedProfileFile>, CliError> 
 
 fn load_profiles_d_from_config_dir(
     config_dir: &Path,
-) -> Result<Vec<crate::config::LoadedProfileFile>, CliError> {
+) -> Result<Vec<(PathBuf, crate::config::LoadedProfileFile)>, CliError> {
     let mut profiles = Vec::new();
     let dir = config_dir.join("prismtty").join("profiles.d");
     if !dir.exists() {
         return Ok(profiles);
     }
 
+    let unreadable = |error: io::Error| {
+        io::Error::new(
+            error.kind(),
+            format!(
+                "cannot read profiles.d directory {}: {error}",
+                escape_untrusted_path(&dir)
+            ),
+        )
+    };
     let mut entries = Vec::new();
     let mut directory_entry_count = 0_usize;
-    for entry in fs::read_dir(dir)? {
-        let entry = entry?;
+    for entry in fs::read_dir(&dir).map_err(unreadable)? {
+        let entry = entry.map_err(unreadable)?;
         directory_entry_count = directory_entry_count.saturating_add(1);
         enforce_profiles_d_entry_budget(directory_entry_count)?;
         let path = entry.path();
@@ -256,8 +371,9 @@ fn load_profiles_d_from_config_dir(
     }
 
     for (path, input) in sources {
-        let loaded = parse_profile_file_contents(&path, &input)?;
-        profiles.push(loaded);
+        let loaded = parse_profile_file_contents(&path, &input)
+            .map_err(|error| config_error_in_file(&path, error))?;
+        profiles.push((path, loaded));
     }
 
     Ok(profiles)
@@ -481,7 +597,7 @@ rules:
             super::load_profiles_d_from_config_dir(temp.path()).expect("profiles.d loads");
 
         assert_eq!(profiles.len(), 1);
-        assert_eq!(profiles[0].meta.name, "router");
+        assert_eq!(profiles[0].1.meta.name, "router");
     }
 
     // Dotfile managers (stow, chezmoi) install profiles.d entries as symlinks.
@@ -516,6 +632,6 @@ rules:
             1,
             "symlinked profile file must be discovered"
         );
-        assert_eq!(profiles[0].meta.name, "router");
+        assert_eq!(profiles[0].1.meta.name, "router");
     }
 }
