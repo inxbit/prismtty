@@ -163,6 +163,22 @@ All notable changes to PrismTTY are documented here.
   `StreamingHighlighter` has no locale and drops such a string as before.
   Versions 1.5.3, 1.6.9 and 1.6.10 have the bug (measured); earlier versions
   drop such strings the same way and likely have it too (not measured).
+- With `--sanitize` or `--strip-ansi` in a UTF-8 locale, a control that the
+  filter removed right after a character cut short let the bytes on its two
+  sides become one character the program never sent: `E2 80`, an OSC title
+  string and `AE` became the right-to-left override U+202E, which turns the
+  rest of the line right to left. So did an SGR that `--strip-ansi` removes,
+  the ESC both flags drop in front of a byte from 80 up, a string reached
+  through cut-off controls that are dropped with it, and a lone `C2` that
+  they drop between such a character and a removed control. The filters now
+  write `?` in front of a byte from 80 to BF that a removed control puts
+  right after such a character, also when the character, the control and
+  the byte come in different reads. A lone `C2` is still dropped; the C
+  locale and output with no such byte after a removed control are
+  unchanged. The library's `strip_ansi` and `strip_string_escapes` are
+  unchanged. Versions 1.6.9 and 1.6.10 have the bug, and 1.5.3 with
+  `--sanitize` (measured); earlier versions likely have it too (not
+  measured).
 
 ### Documentation
 

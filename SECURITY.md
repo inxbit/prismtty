@@ -204,10 +204,15 @@ examples that preserve only the token shape needed to reproduce the issue.
   8-bit bytes, whatever the locale, these flags do not keep every string
   control from reaching it. In a UTF-8 locale, when a filter processes the
   bytes it drops a `C2` that begins no character, so a removal cannot join a
-  `C2` and a raw byte into a C1 control. There a `C2` cut off by the end of
-  the output is written by the stream as it is, and the next byte another
-  program writes can complete it; `profiles test`, which filters its whole
-  fixture at once, drops it.
+  `C2` and a raw byte into a C1 control. When it removes a control right
+  after another character cut short and the byte after the control is one
+  from 80 to BF, it writes `?` in front of that byte, also when the three
+  come in different reads, so `E2 80`, a removed control and `AE` do not
+  become the right-to-left override U+202E. The library's `strip_ansi` and
+  `strip_string_escapes` have no locale and write no such `?`. In a UTF-8
+  locale a `C2` cut off by the end of the output is written by the stream as
+  it is, and the next byte another program writes can complete it;
+  `profiles test`, which filters its whole fixture at once, drops it.
 - The filters work on the bytes of one PrismTTY process and promise nothing
   about what another process writes to the same terminal before or after it.
   Up to 1.6.9, on a terminal, an unfinished control at the end of input that
