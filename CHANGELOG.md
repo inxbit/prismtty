@@ -80,6 +80,14 @@ All notable changes to PrismTTY are documented here.
   subcommand and the rule description are cut to their first and last 100
   characters and escaped.
   Version 1.6.11 has these bugs (measured); older versions were not checked.
+- The errors about starting the command and about the runtime directory
+  still wrote the path as it is, so a line feed in it started a second
+  `prismtty:` line: in the name of the current directory, which the path of
+  a relative command such as `./missing` starts with, or in
+  `PRISMTTY_RUNTIME_DIR` with `prismtty --reload`. The path in these errors
+  is now escaped and shown the same way. The notice of a session that cannot
+  use its runtime directory escaped the path already; it now also cuts one
+  longer than 4096 characters.
 
 ### Documentation
 

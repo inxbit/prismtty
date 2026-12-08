@@ -948,6 +948,187 @@ fn a_profiles_d_file_over_a_limit_of_the_store_is_named() {
     );
 }
 
+// The path a spawn error names starts with the working directory, which the
+// user did not type: a line feed in its name starts no second line. A message
+// of several lines keeps its own.
+#[test]
+fn a_spawn_error_escapes_the_working_directory() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = temp.path().join("ok.yml");
+    fs::write(&config, OK_CONFIG).expect("config writes");
+    let cwd = temp.path().join("n\u{1b}]0;T\u{7}\nprismtty: forged");
+    fs::create_dir(&cwd).expect("directory creates");
+    fs::create_dir(cwd.join("adir")).expect("directory creates");
+    for (file, text, mode) in [
+        ("noexec", "", 0o644),
+        ("script", "#!/nonexistent/interpreter\n", 0o755),
+    ] {
+        fs::write(cwd.join(file), text).expect("file writes");
+        fs::set_permissions(cwd.join(file), fs::Permissions::from_mode(mode)).expect("mode sets");
+    }
+    fs::create_dir(cwd.join("bin")).expect("directory creates");
+    fs::write(cwd.join("bin").join("tool"), "").expect("file writes");
+    fs::set_permissions(
+        cwd.join("bin").join("tool"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .expect("mode sets");
+    fs::create_dir_all(cwd.join("sub").join("tool")).expect("directory creates");
+    // The working directory as the system reports it (`/private/var` on
+    // macOS for `/var`).
+    let shown = format!(
+        "{}/n\\x1b]0;T\\x07\\nprismtty: forged",
+        fs::canonicalize(temp.path())
+            .expect("tempdir resolves")
+            .display()
+    );
+
+    for (program, path, expected) in [
+        (
+            "./missing",
+            None,
+            (
+                Some(127),
+                format!(
+                    "prismtty: PTY error: Unable to spawn {shown}/./missing because it does not exist\n"
+                ),
+            ),
+        ),
+        (
+            "./noexec",
+            None,
+            (
+                Some(126),
+                format!(
+                    "prismtty: PTY error: Unable to spawn {shown}/./noexec because it is not executable\n"
+                ),
+            ),
+        ),
+        (
+            "./adir",
+            None,
+            (
+                Some(126),
+                format!(
+                    "prismtty: PTY error: Unable to spawn {shown}/./adir because it is a directory\n"
+                ),
+            ),
+        ),
+        (
+            "./script",
+            None,
+            (
+                Some(127),
+                format!(
+                    "prismtty: PTY error: Unable to spawn {shown}/./script because of a bad interpreter \"/nonexistent/interpreter\"\n"
+                ),
+            ),
+        ),
+        (
+            "tool",
+            Some("bin:sub"),
+            (
+                Some(126),
+                format!(
+                    "prismtty: PTY error: Unable to spawn tool because:\n\
+                     prismtty: {shown}/bin/tool exists but is not executable.\n\
+                     prismtty: {shown}/sub/tool exists but is a directory.\n\
+                     prismtty: No viable candidates found in PATH \"bin:sub\"\n"
+                ),
+            ),
+        ),
+    ] {
+        let mut command = isolated("prismtty", temp.path());
+        command
+            .current_dir(&cwd)
+            .arg("-c")
+            .arg(&config)
+            .arg(program)
+            .write_stdin("");
+        if let Some(path) = path {
+            command.env("PATH", path);
+        }
+        let output = command.output().expect("prismtty runs");
+        assert_eq!(
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            ),
+            expected,
+            "{program}"
+        );
+    }
+}
+
+// `--reload` writes an error line by line, so a runtime directory it cannot
+// use is escaped where the message is made. A session writes its notice
+// escaped as a whole, as before: escaped twice, the path reads the same.
+#[test]
+fn a_runtime_directory_that_cannot_be_used_is_named_escaped() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let name = "n\u{1b}]0;T\u{7}\nprismtty: forged";
+    let shown = "n\\x1b]0;T\\x07\\nprismtty: forged";
+    let dir = temp.path().display();
+    // A regular file where the directory should be.
+    fs::write(temp.path().join(name), "").expect("file writes");
+    let mut cases = vec![(
+        temp.path().join(name),
+        format!("runtime path is not a directory: {dir}/{shown}"),
+    )];
+    // A missing parent that cannot be created.
+    let read_only = temp.path().join("ro");
+    fs::create_dir(&read_only).expect("directory creates");
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).expect("mode sets");
+    if !is_root() {
+        cases.push((
+            read_only.join(name).join("rt"),
+            format!(
+                "cannot create runtime directory {dir}/ro/{shown}: {}",
+                os_error(libc::EACCES)
+            ),
+        ));
+    }
+
+    let mut results = Vec::new();
+    for (runtime, error) in &cases {
+        let reload = isolated("prismtty", temp.path())
+            .env("PRISMTTY_RUNTIME_DIR", runtime)
+            .arg("--reload")
+            .output()
+            .expect("prismtty runs");
+        let session = isolated("prismtty", temp.path())
+            .env("PRISMTTY_RUNTIME_DIR", runtime)
+            .args(["-c", "ok.yml"])
+            .write_stdin("hi\n")
+            .output()
+            .expect("prismtty runs");
+        results.push((error, reload, session));
+    }
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).expect("mode sets");
+    for (error, reload, session) in results {
+        assert_eq!(
+            (
+                reload.status.code(),
+                String::from_utf8_lossy(&reload.stderr).into_owned()
+            ),
+            (Some(1), format!("prismtty: I/O error: {error}\n")),
+            "--reload"
+        );
+        assert_eq!(
+            (
+                session.status.code(),
+                String::from_utf8_lossy(&session.stderr).into_owned()
+            ),
+            (
+                Some(0),
+                format!("prismtty: live reload disabled for this session: {error}\n")
+            ),
+            "session"
+        );
+    }
+}
+
 // YAML that does not parse names its file as it always has, once.
 #[test]
 fn a_yaml_error_keeps_its_text() {

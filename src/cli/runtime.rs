@@ -13,7 +13,7 @@ use nix::{errno::Errno, libc};
 #[cfg(unix)]
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-use crate::terminal_text::escape_untrusted;
+use crate::terminal_text::{escape_untrusted, escape_untrusted_path};
 
 const PID_DIR_NAME: &str = "pids.d";
 const PID_DIR_CSTR: &CStr = c"pids.d";
@@ -804,7 +804,7 @@ fn open_runtime_dir(dir: &Path, origin: DirOrigin) -> io::Result<Directory> {
                     error.kind(),
                     format!(
                         "cannot inspect runtime directory ACL {}: {error}",
-                        dir.display()
+                        escape_untrusted_path(dir)
                     ),
                 )
             })?;
@@ -824,7 +824,7 @@ fn runtime_writable_by_other_users_error(dir: &Path) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "runtime directory is writable by other users: {} (set PRISMTTY_RUNTIME_DIR to a private directory)",
-            dir.display()
+            escape_untrusted_path(dir)
         ),
     )
 }
@@ -874,7 +874,10 @@ fn runtime_open_error(path: &Path, error: io::Error) -> io::Error {
     ) {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("runtime path is not a directory: {}", path.display()),
+            format!(
+                "runtime path is not a directory: {}",
+                escape_untrusted_path(path)
+            ),
         )
     } else if error.kind() == io::ErrorKind::PermissionDenied {
         match fs::symlink_metadata(path) {
@@ -884,13 +887,19 @@ fn runtime_open_error(path: &Path, error: io::Error) -> io::Error {
             }
             _ => io::Error::new(
                 error.kind(),
-                format!("cannot open runtime directory {}: {error}", path.display()),
+                format!(
+                    "cannot open runtime directory {}: {error}",
+                    escape_untrusted_path(path)
+                ),
             ),
         }
     } else {
         io::Error::new(
             error.kind(),
-            format!("cannot open runtime directory {}: {error}", path.display()),
+            format!(
+                "cannot open runtime directory {}: {error}",
+                escape_untrusted_path(path)
+            ),
         )
     }
 }
@@ -900,7 +909,7 @@ fn runtime_directory_unreadable_error(path: &Path) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "runtime directory is not readable by you: {} (run chmod 700 on it, or remove it)",
-            path.display()
+            escape_untrusted_path(path)
         ),
     )
 }
@@ -911,7 +920,7 @@ fn runtime_directory_repair_error(path: &Path, error: io::Error) -> io::Error {
             error.kind(),
             format!(
                 "runtime directory is not readable by you: {} (run chmod 700 on it, or remove it): {error}",
-                path.display()
+                escape_untrusted_path(path)
             ),
         )
     } else {
@@ -919,7 +928,7 @@ fn runtime_directory_repair_error(path: &Path, error: io::Error) -> io::Error {
             error.kind(),
             format!(
                 "cannot set permissions on runtime directory {}: {error}",
-                path.display()
+                escape_untrusted_path(path)
             ),
         )
     }
@@ -931,7 +940,7 @@ fn runtime_directory_acl_removal_error(path: &Path, error: io::Error) -> io::Err
         error.kind(),
         format!(
             "cannot remove allow ACL entries from runtime directory {}: {error}",
-            path.display()
+            escape_untrusted_path(path)
         ),
     )
 }
@@ -940,7 +949,10 @@ fn path_to_cstring(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("runtime path contains a NUL byte: {}", path.display()),
+            format!(
+                "runtime path contains a NUL byte: {}",
+                escape_untrusted_path(path)
+            ),
         )
     })
 }
@@ -958,7 +970,10 @@ fn ensure_owned_dir(dir: &Path, metadata: &fs::Metadata) -> io::Result<()> {
     if !metadata.file_type().is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("runtime path is not a directory: {}", dir.display()),
+            format!(
+                "runtime path is not a directory: {}",
+                escape_untrusted_path(dir)
+            ),
         ));
     }
     if metadata.uid() != current_uid() {
@@ -972,7 +987,7 @@ fn runtime_not_owned_error(path: &Path) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "runtime directory is not owned by the current user: {}",
-            path.display()
+            escape_untrusted_path(path)
         ),
     )
 }
@@ -996,7 +1011,10 @@ fn set_private_directory_permissions(file: &File) -> io::Result<()> {
 fn create_dir_error(dir: &Path, error: io::Error) -> io::Error {
     io::Error::new(
         error.kind(),
-        format!("cannot create runtime directory {}: {error}", dir.display()),
+        format!(
+            "cannot create runtime directory {}: {error}",
+            escape_untrusted_path(dir)
+        ),
     )
 }
 
@@ -1043,7 +1061,7 @@ fn open_private_pid_dir(runtime_dir: &Directory) -> io::Result<Directory> {
                             io::ErrorKind::PermissionDenied,
                             format!(
                                 "legacy pid file is not owned by the current user: {}",
-                                path.display()
+                                escape_untrusted_path(&path)
                             ),
                         ));
                     }
@@ -1059,7 +1077,10 @@ fn open_private_pid_dir(runtime_dir: &Directory) -> io::Result<Directory> {
                 }
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
-                    format!("runtime pid path is not a directory: {}", path.display()),
+                    format!(
+                        "runtime pid path is not a directory: {}",
+                        escape_untrusted_path(&path)
+                    ),
                 ));
             }
             Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
@@ -1073,7 +1094,7 @@ fn open_private_pid_dir(runtime_dir: &Directory) -> io::Result<Directory> {
         io::ErrorKind::WouldBlock,
         format!(
             "runtime pid path changed while it was opened: {}",
-            path.display()
+            escape_untrusted_path(&path)
         ),
     ))
 }
@@ -1083,7 +1104,7 @@ fn runtime_pid_directory_unreadable_error(path: &Path) -> io::Error {
         io::ErrorKind::PermissionDenied,
         format!(
             "runtime pid directory is not readable by you: {} (run chmod 700 on it, or remove it)",
-            path.display()
+            escape_untrusted_path(path)
         ),
     )
 }
@@ -1094,7 +1115,7 @@ fn runtime_pid_directory_repair_error(path: &Path, error: io::Error) -> io::Erro
             error.kind(),
             format!(
                 "runtime pid directory is not readable by you: {} (run chmod 700 on it, or remove it): {error}",
-                path.display()
+                escape_untrusted_path(path)
             ),
         )
     } else {
@@ -1102,7 +1123,7 @@ fn runtime_pid_directory_repair_error(path: &Path, error: io::Error) -> io::Erro
             error.kind(),
             format!(
                 "cannot set permissions on runtime pid directory {}: {error}",
-                path.display()
+                escape_untrusted_path(path)
             ),
         )
     }
@@ -1114,7 +1135,7 @@ fn runtime_pid_directory_acl_removal_error(path: &Path, error: io::Error) -> io:
         error.kind(),
         format!(
             "cannot remove allow ACL entries from runtime pid directory {}: {error}",
-            path.display()
+            escape_untrusted_path(path)
         ),
     )
 }
@@ -1280,7 +1301,7 @@ fn write_private_file_at_with_time(
         io::ErrorKind::WouldBlock,
         format!(
             "runtime path changed while it was written: {}",
-            path.display()
+            escape_untrusted_path(path)
         ),
     ))
 }
@@ -1288,7 +1309,10 @@ fn write_private_file_at_with_time(
 fn runtime_not_regular_file(path: &Path) -> io::Error {
     io::Error::new(
         io::ErrorKind::InvalidInput,
-        format!("runtime path is not a regular file: {}", path.display()),
+        format!(
+            "runtime path is not a regular file: {}",
+            escape_untrusted_path(path)
+        ),
     )
 }
 
