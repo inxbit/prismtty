@@ -1700,7 +1700,9 @@ fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
         // Started in the background, as a prompt starts its helper: never
         // in the foreground.
         let starting = session.plain_text().len();
-        session.run_until("helper & echo HELPED", "HELPED");
+        // The shell's stderr is off the terminal while the job starts, as
+        // in `the_colors_are_back_at_the_next_line_after_a_background_job_ended`.
+        session.run_until("{ helper & } 2>/dev/null; echo HELPED", "HELPED");
         session.wait_pid("helper.pid");
         session.wait_redrawn_after(starting, "done");
         session.run_until("cat long.log; echo LOGGED", "LOGGED");
@@ -1791,7 +1793,9 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
         let mut session = Session::start_traced(kind, &shell);
         let prompts = session.prompts();
         let starting = session.plain_text().len();
-        session.type_keys(b"cat long.log; orphantalker &\r");
+        // The shell's stderr is off the terminal while the job starts, as
+        // in `the_colors_are_back_at_the_next_line_after_a_background_job_ended`.
+        session.type_keys(b"cat long.log; { orphantalker & } 2>/dev/null\r");
         session.wait_pid("orphan.pid");
         session.wait_job_gone();
         session.wait_for(session.prompt(), prompts + 1);
@@ -1840,7 +1844,13 @@ fn the_colors_are_back_at_the_next_line_after_a_background_job_ended() {
             session.run_until("setopt no_notify; echo QUIET", "QUIET");
         }
         let prompts = session.prompts();
-        session.type_keys(b"cat long.log; gatejob &\r");
+        // The job starts with the shell's stderr off the terminal. On macOS
+        // bash 3.2's child can fail its setpgid (EPERM) when bash's own call
+        // runs at the same time, and its "child setpgid" line, landing after
+        // the prompt, leaves the next line unchecked, as
+        // `a_line_typed_after_output_that_followed_the_prompt_is_not_checked`
+        // pins.
+        session.type_keys(b"cat long.log; { gatejob & } 2>/dev/null\r");
         session.wait_pid("job.pid");
         session.wait_for(session.prompt(), prompts + 1);
         // Makes it likely that the quiet check, 250 ms after the prompt,
