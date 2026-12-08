@@ -3968,6 +3968,63 @@ fn empty_runtime_dir_variable_is_named_as_the_reason_reload_is_off() {
     }
 }
 
+// A relative PRISMTTY_RUNTIME_DIR, and with none set a TMPDIR that is empty
+// or relative, was looked up from the current directory of each process: a
+// session made the directory where it ran, and `--reload` typed in another
+// directory made a second one and reached no session. Such a path is refused
+// by name, by a session and by `--reload`, and nothing is created.
+#[test]
+fn runtime_dir_that_is_not_absolute_is_named_and_nothing_is_created() {
+    const OVERRIDE: &str =
+        "PRISMTTY_RUNTIME_DIR is not an absolute path (unset it or set it to an absolute path)";
+    const DEFAULT: &str =
+        "TMPDIR is not an absolute path (set TMPDIR or PRISMTTY_RUNTIME_DIR to an absolute path)";
+    let cases = [
+        ("PRISMTTY_RUNTIME_DIR", "rt", OVERRIDE),
+        ("TMPDIR", "", DEFAULT),
+        ("TMPDIR", "tmp", DEFAULT),
+    ];
+    for (variable, value, reason) in cases {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let system_temp = tempfile::tempdir().expect("tempdir");
+        let command = || {
+            let mut cmd = isolated("prismtty", temp.path());
+            cmd.current_dir(temp.path())
+                .env("TMPDIR", system_temp.path())
+                .env_remove("PRISMTTY_RUNTIME_DIR")
+                .env(variable, value);
+            cmd
+        };
+
+        command()
+            .arg("--no-auto-detect")
+            .write_stdin("hello\n")
+            .assert()
+            .success()
+            .stdout("hello\n")
+            .stderr(format!(
+                "prismtty: live reload disabled for this session: {reason}\n"
+            ));
+        command()
+            .arg("--reload")
+            .assert()
+            .code(1)
+            .stdout("")
+            .stderr(format!("prismtty: I/O error: {reason}\n"));
+
+        for dir in [temp.path(), system_temp.path()] {
+            let left: Vec<_> = fs::read_dir(dir)
+                .expect("directory reads")
+                .map(|entry| entry.expect("entry reads").file_name())
+                .collect();
+            assert!(
+                left.is_empty(),
+                "{variable}={value:?}: something was created: {left:?}"
+            );
+        }
+    }
+}
+
 // A relative HOME names a directory under wherever prismtty happens to run,
 // just as a relative XDG_CONFIG_HOME does, and was honoured all the same:
 // rules and profiles were loaded from the current directory. It is ignored
