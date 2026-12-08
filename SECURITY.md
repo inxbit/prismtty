@@ -223,7 +223,13 @@ examples that preserve only the token shape needed to reproduce the issue.
   after another character cut short and the byte after the control is one
   from 80 to BF, it writes `?` in front of that byte, also when the three
   come in different reads, so `E2 80`, a removed control and `AE` do not
-  become the right-to-left override U+202E. The library's `strip_ansi` and
+  become the right-to-left override U+202E. In a UTF-8 locale, other byte
+  sequences that are not well-formed UTF-8, such as an overlong form, pass
+  both flags as they are. A terminal that decodes UTF-8 as the Unicode
+  standard requires shows a replacement character for them; a terminal whose
+  decoder accepts malformed sequences can read a control character out of
+  one, and these flags do not guard such a terminal. The library's
+  `strip_ansi` and
   `strip_string_escapes` read the bytes as outside a UTF-8 locale, unless
   `prismtty::cli::run` was called in a UTF-8 locale, as above: they drop no
   lone `C2` and write no such `?`. In a UTF-8
