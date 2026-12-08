@@ -447,6 +447,10 @@ mod tests {
             "en_US.ISO-8859-1",
             "ja_JP.eucJP",
             "utf8_user",
+            // glibc 2.39 reads these as UTF-8 from its locale archive and as
+            // ASCII from a locale directory: they stay 8-bit here.
+            "en_US.UTF_8",
+            "en_US.U.T.F-8",
         ] {
             assert!(!reads(None, None, Some(locale)), "LANG={locale}");
         }

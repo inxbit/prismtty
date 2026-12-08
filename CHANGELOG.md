@@ -61,6 +61,16 @@ All notable changes to PrismTTY are documented here.
   already exited when the line is read is colored by the rules even when it
   looks like a prompt and a typed command; the notes of 1.6.11 said that only
   for piped input. No behavior changed (run with 1.6.11 on macOS).
+- `SECURITY.md` now says that only the codeset spellings `utf-8` and `utf8`,
+  in any case of the letters, make a locale a UTF-8 one for PrismTTY.
+  `LC_ALL=en_US.UTF_8` is read as 8-bit, although glibc 2.39 reads it as
+  UTF-8 when the locale comes from its locale archive (it reads ASCII when
+  the same locale is installed as a directory, so the text of the variable
+  does not tell). With such a spelling on a terminal that reads UTF-8,
+  `--sanitize` can join the two parts of a cut character around a control it
+  removes, and a stray raw `9F` in the text withholds the output after it:
+  spell the codeset `UTF-8`. No behavior changed; a test now pins the
+  reading.
 
 ## 1.6.11 - 2026-12-08
 
