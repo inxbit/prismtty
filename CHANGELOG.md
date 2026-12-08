@@ -63,6 +63,49 @@ All notable changes to PrismTTY are documented here.
   `profiles validate` still print names and descriptions whole. Version 1.6.10
   has the bug (measured); the messages that repeat a value go back to 1.0.0
   (read in its source, not measured).
+- On Linux, with the runtime directory on ext4, a session could miss a
+  `--reload` that came right after one it had just taken. ext4 often gives a
+  new reload marker the inode number of the one it replaces, and the same time
+  when both fall in one step of its file clock: one kernel tick (1 ms at a
+  1000 Hz tick, 10 ms at 100 Hz), or one second on a file system made with
+  128-byte inodes. The session saw no change and kept the rules of the first
+  edit, with no message, until the next request. It also needed output in the
+  session between the two requests, and the second edit saved after the
+  session read its config; a session idle at a prompt takes both edits with
+  one reload. It was not seen with real sessions: on a 1000 Hz host none of
+  600 requests to a 1.6.9 session was missed, and the shortest gap between two
+  requests was 5.2 ms. A unit test and a staged run on ext4 show it: with the
+  second marker given the inode and time of the first, the session missed 5 of
+  5 requests, and 0 of 5 with this change. Each reload marker is now longer
+  than the one it replaces, by one byte or more, up to 1 KiB, after which it
+  starts again short, and a session compares the size too; no clock is
+  involved. Requests made one after another are now told apart, unless in the
+  same step of the file clock two requests overlapped or one was cut short.
+  When `--reload` runs overlap, one that looks at the marker before another
+  has finished replacing it can write a length the session has already seen,
+  and a request made in that step, also one made after the overlapping ones
+  ended, can be missed. This needs at least three markers in one step, two of
+  them from overlapping requests (from the code and from scripts that try
+  every order of the steps of two and three requests). A check that falls
+  while a marker is being written can now give a second reload for one request
+  there, and a request being written just as a session starts can give that
+  session one reload at its start, as both already could on macOS, whose file
+  clock gives the creating of a marker and its writing different times
+  (measured). The fix needs a session and a `--reload` of this release; with
+  an older one on either side, nothing changes. macOS on APFS was not affected
+  (measured), nor tmpfs (read from the kernel code). Releases 1.6.4 to 1.6.10
+  have the bug (read from their code); earlier releases compared only the
+  marker's time.
+
+### Documentation
+
+- SECURITY.md and the README now say which `--reload` made while a session
+  starts is still missed, and why: when the runtime directory did not exist
+  yet, could not be used yet, or was replaced by another directory, a marker
+  found there can be older than the session, and only the marker's time could
+  tell, which a clock set back makes wrong. The 1.6.10 entry named these cases
+  without the reason; the README and SECURITY.md did not mention them. No
+  product behavior changed.
 
 ## 1.6.10 - 2026-12-07
 

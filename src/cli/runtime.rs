@@ -21,6 +21,7 @@ const RELOAD_CSTR: &CStr = c"reload";
 const REMOVED_DIR_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 const RUNTIME_ENTRY_RETRIES: usize = 16;
 const ACTED_ON_MARKER_HISTORY_LEN: usize = 16;
+const RELOAD_MARKER_MAX_LEN: usize = 1024;
 
 /// The pid file of this process's live registration, for an exit that skips
 /// `RuntimeRegistration`'s destructor: PTY mode ends a session on a
@@ -332,6 +333,9 @@ struct ReloadMarker {
     device: libc::dev_t,
     inode: libc::ino_t,
     modified: SystemTime,
+    /// Tells apart two markers that share inode and time; see
+    /// `request_reload_in_dir`.
+    size: libc::off_t,
 }
 
 fn directories_are_proven_distinct(left: &Directory, right: &Directory) -> bool {
@@ -446,11 +450,23 @@ where
     F: FnMut(u32) -> bool,
 {
     let runtime_dir = open_runtime_dir(dir, origin)?;
+    // A file system can give the new marker the inode and, within one tick
+    // of its clock, the time of the one it replaces (ext4 does). A session
+    // also compares the size, so each marker is one byte longer than the one
+    // it replaces, until that would pass the limit.
+    let replaced_len = stat_at(&runtime_dir, RELOAD_CSTR)
+        .ok()
+        .and_then(|metadata| usize::try_from(metadata.st_size).ok())
+        .unwrap_or(0);
+    let mut marker = format!("{:?}\n", SystemTime::now()).into_bytes();
+    if marker.len() <= replaced_len && replaced_len < RELOAD_MARKER_MAX_LEN {
+        marker.resize(replaced_len + 1, b' ');
+    }
     write_private_file_at(
         &runtime_dir,
         RELOAD_CSTR,
         &runtime_dir.path.join("reload"),
-        format!("{:?}\n", SystemTime::now()).as_bytes(),
+        &marker,
     )?;
 
     let pid_dir = open_private_pid_dir(&runtime_dir)?;
@@ -1271,6 +1287,7 @@ fn reload_marker(runtime_dir: &Directory) -> Option<ReloadMarker> {
         device: metadata.st_dev,
         inode: metadata.st_ino,
         modified: stat_modified_time(&metadata)?,
+        size: metadata.st_size,
     })
 }
 
@@ -1441,6 +1458,92 @@ mod tests {
             path_is_current,
             baseline,
         )
+    }
+
+    /// Writes new text into the marker in place and puts back `modified`,
+    /// so its device, inode and time stay what they were.
+    #[cfg(unix)]
+    fn rewrite_marker_keeping_its_stat(
+        marker: &std::path::Path,
+        text: &[u8],
+        modified: std::time::SystemTime,
+    ) {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .truncate(true)
+            .open(marker)
+            .expect("marker opens in place");
+        std::io::Write::write_all(&mut file, text).expect("marker text writes");
+        file.set_times(std::fs::FileTimes::new().set_modified(modified))
+            .expect("marker time is put back");
+    }
+
+    // ext4 gives a new file the inode number freed just before, and a time
+    // that moves once per clock tick, so two requests in one tick leave
+    // markers with the same device, inode and time. Here the second request
+    // is written as usual, then given the inode and time of the first.
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_takes_a_request_with_the_inode_and_time_of_the_last() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let marker = runtime.join("reload");
+        let first_inode = temp.path().join("first-marker");
+        let mut watcher = watcher_for_runtime(&runtime);
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("first reload marker writes");
+        assert!(watcher.reload_requested());
+        let first = std::fs::metadata(&marker).expect("first marker stats");
+        let first_time = first.modified().expect("first marker has a time");
+
+        // A second name keeps the first marker's inode while the second
+        // request replaces it.
+        std::fs::hard_link(&marker, &first_inode).expect("first marker links");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("second reload marker writes");
+        let second_text = std::fs::read(&marker).expect("second marker reads");
+        rewrite_marker_keeping_its_stat(&first_inode, &second_text, first_time);
+        std::fs::rename(&first_inode, &marker).expect("first inode takes the marker's name");
+        let second = std::fs::metadata(&marker).expect("second marker stats");
+        assert_eq!(
+            (second.dev(), second.ino(), second.modified().ok()),
+            (first.dev(), first.ino(), Some(first_time))
+        );
+
+        assert!(watcher.reload_requested());
+        assert!(!watcher.reload_requested());
+    }
+
+    // Each marker is one byte longer than the one it replaces, up to a limit
+    // that keeps the file small.
+    #[cfg(unix)]
+    #[test]
+    fn reload_marker_is_longer_than_the_one_it_replaces_up_to_a_limit() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let runtime = temp.path().join("runtime");
+        let marker = runtime.join("reload");
+        open_default_runtime(&runtime);
+        let marker_len = || std::fs::metadata(&marker).expect("marker stats").len();
+
+        std::fs::write(&marker, [b'x'; 200]).expect("a long marker writes");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("reload marker writes");
+        assert_eq!(marker_len(), 201);
+
+        std::fs::write(&marker, [b'x'; 1023]).expect("a marker below the limit writes");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("reload marker writes");
+        assert_eq!(marker_len(), 1024);
+
+        std::fs::write(&marker, [b'x'; 1024]).expect("a marker at the limit writes");
+        super::request_reload_in_dir(&runtime, super::DirOrigin::Default, |_| true)
+            .expect("reload marker writes");
+        assert!(marker_len() < 100, "{}", marker_len());
+        assert!(
+            std::fs::read_to_string(&marker)
+                .expect("marker reads")
+                .starts_with("SystemTime")
+        );
     }
 
     #[cfg(unix)]
