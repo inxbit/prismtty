@@ -24,6 +24,17 @@ All notable changes to PrismTTY are documented here.
   live reload off as well: set an absolute path. Both READMEs now say the
   path must be absolute. 1.6.11 has the bug (run on macOS); older versions
   were not run.
+- One `prismtty --reload` could make a session reload twice. `--reload`
+  creates the `reload` marker empty and then writes its text; a session that
+  looked in between took the empty file and then the full one as two
+  requests, read and compiled the config twice, and with a config that fails
+  printed `prismtty: reload ignored; keeping last known good configuration`
+  twice. A session now takes an empty marker as no marker, so one request is
+  no longer served twice. On macOS, with a session whose program writes a
+  line every 0.2 ms, 100 requests sent one after another gave 130 to 174
+  notices on 1.6.10 and 1.6.11; now they give 100. Two requests sent at the
+  same moment can still be served as one, as before. 1.6.10 and 1.6.11 have
+  the bug (run on macOS); older versions were not run.
 
 ### Documentation
 
