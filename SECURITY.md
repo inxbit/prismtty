@@ -38,7 +38,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   prompts that deliberately suppress echo (password prompts). Leave it off when
   entering credentials.
 - `--trace-io` records all PTY input and output to the trace file, including
-  typed passwords. The file is created with mode 0600. On macOS, a folder's
+  typed passwords, until the file reaches 64 MiB. The file is created with
+  mode 0600. On macOS, a folder's
   access control list (ACL) can give a new file allow entries for other
   accounts. Each time PrismTTY opens the trace file it removes every allow
   entry before it writes to the file, and keeps deny entries; a file it
@@ -55,7 +56,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   for a command started from a terminal. A launcher that holds sensitive
   descriptors should close them or set close-on-exec before it starts
   PrismTTY.
-- User-supplied rule regexes run against every byte of terminal output.
+- User-supplied rule regexes run against all the visible text of terminal
+  output, with its escape sequences left out.
   PrismTTY reads output in 8 KiB chunks, but chunking alone is not a per-match
   execution budget. Every compiled rule also receives application-owned PCRE2
   limits: 100,000 for matching, 1,000 for depth and, for a match that runs
@@ -163,10 +165,17 @@ examples that preserve only the token shape needed to reproduce the issue.
   unfinished character in the run. When the output ends inside such a run,
   the default mode and `--sanitize` write every ESC still carried of it as
   `^`, not only that of the last control: written as they are, the controls
-  in front of it would be finished by that `^`. The library's
-  `StreamingHighlighter` drops nothing: it writes part of such a run as text,
-  with `^` for each ESC. On a terminal in a UTF-8 locale PrismTTY also takes
-  a program's colors out of a command echoed after a prompt; a color that
+  in front of it would be finished by that `^`. A run that ends in an open
+  string control is dropped whole there instead, and in the default mode so
+  is a run that holds a string control the next control cancelled;
+  `--sanitize` drops such a run through the last such string. The library's
+  `StreamingHighlighter` drops a string control still open after 16 KiB,
+  with what it still carries of such a run in front of it, and ends such a
+  run as the default mode does, but it carries a run that holds no string
+  control only up to 1 KiB: past that, it writes what it carries of the run
+  as text, with `^` for each ESC and `^?` for each `C2 9B`. On a terminal
+  PrismTTY also takes a program's colors out of a command echoed after a
+  prompt, in every locale; in a UTF-8 locale a color that
   stands between a character cut short and a byte that could go on with it
   is kept, so taking colors out does not join the two into a character the
   program did not send. In a UTF-8 locale, when the byte right after a string
@@ -177,10 +186,13 @@ examples that preserve only the token shape needed to reproduce the issue.
   send, `C2` and `9D` the C1 control U+009D, which opens an OSC. The `?` is
   written whatever stands in front, since those bytes have often gone out
   with an earlier read, so after an image or a title over 16 KiB, 8-bit text
-  such as Latin-1 starts with `?`. Whether a string behind a run of cut-off
+  such as Latin-1 starts with `?` when its first byte is one from 80 to BF.
+  Whether a string behind a run of cut-off
   controls is dropped with the run depends on where the reads fall, and so
-  does this `?`. The library's `StreamingHighlighter` has no locale and
-  writes no such `?`. When working against
+  does this `?`. The library's `StreamingHighlighter` reads output as
+  outside a UTF-8 locale and writes no such `?`, unless the program has
+  called `prismtty::cli::run` in a UTF-8 locale, which sets the answer for
+  the whole process. When working against
   untrusted remote devices, `--sanitize` strips string-type
   escapes (window title, OSC 52 clipboard, DCS/SOS/PM/APC payloads) from
   program output while leaving colors and cursor control intact. That
@@ -209,7 +221,9 @@ examples that preserve only the token shape needed to reproduce the issue.
   from 80 to BF, it writes `?` in front of that byte, also when the three
   come in different reads, so `E2 80`, a removed control and `AE` do not
   become the right-to-left override U+202E. The library's `strip_ansi` and
-  `strip_string_escapes` have no locale and write no such `?`. In a UTF-8
+  `strip_string_escapes` read the bytes as outside a UTF-8 locale, unless
+  `prismtty::cli::run` was called in a UTF-8 locale, as above: they drop no
+  lone `C2` and write no such `?`. In a UTF-8
   locale a `C2` cut off by the end of the output is written by the stream as
   it is, and the next byte another program writes can complete it;
   `profiles test`, which filters its whole fixture at once, drops it.
@@ -229,10 +243,13 @@ examples that preserve only the token shape needed to reproduce the issue.
   `prismtty: live reload disabled for this session` and the reason. Set
   `PRISMTTY_RUNTIME_DIR` or `TMPDIR` to a private directory to avoid it. The
   default temporary directory on macOS is per user, also with `TMPDIR` unset,
-  and is not affected. A symbolic link, and an existing directory that your
-  group or other users can write to, are refused; on macOS that includes a
+  and is not affected. A symbolic link is refused, and so is an existing
+  directory named by `PRISMTTY_RUNTIME_DIR` that your group or other users
+  can write to; on macOS that includes a
   directory whose access control list lets someone other than its owner add
   or delete entries in it, or change or delete the files created in it.
+  PrismTTY sets its default directory, and one it creates, to mode 0700
+  instead, and on macOS removes their allow entries.
   Each session checks the
   runtime directory when it starts and keeps using the same directory while it
   exists, so renaming or replacing it, or `pids.d` in it, later cannot make
