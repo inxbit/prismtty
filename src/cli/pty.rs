@@ -32,6 +32,7 @@ use super::stream::{InputSource, PreparedSession, PtyProbe, highlight_stream, pr
 #[cfg(any(target_os = "macos", test))]
 use super::stream::{PROGRAM_OUTPUT_HOLDBACK, provisional_eof_idle};
 use super::trace::IoTrace;
+use crate::terminal_text::escape_untrusted_path;
 
 const STRIPPED_ITERM_ENV: [&str; 6] = [
     "TERM_PROGRAM",
@@ -2783,7 +2784,7 @@ fn unusable_script_interpreter(program: &OsStr, cwd: Option<&Path>) -> Option<Cl
         code,
         source: anyhow::anyhow!(
             "Unable to spawn {} because of a bad interpreter {:?}",
-            script.display(),
+            escape_untrusted_path(&script),
             interpreter
         ),
     })
@@ -2914,14 +2915,17 @@ fn spawn_with_pty_slave(
                 code: 1,
                 source: anyhow::anyhow!(
                     "Unable to enter {} to spawn {}: {error}",
-                    dir.display(),
-                    program.display()
+                    escape_untrusted_path(&dir),
+                    escape_untrusted_path(&program)
                 ),
             };
         }
         CliError::Spawn {
             code: exec_failure_exit_code(&error),
-            source: anyhow::anyhow!("Unable to spawn {}: {error}", program.display()),
+            source: anyhow::anyhow!(
+                "Unable to spawn {}: {error}",
+                escape_untrusted_path(&program)
+            ),
         }
     })?;
     Ok(Box::new(child))
@@ -3024,7 +3028,7 @@ fn resolve_program(program: &OsStr, dir: &Path) -> anyhow::Result<PathBuf> {
         if path.is_dir() {
             anyhow::bail!(
                 "Unable to spawn {} because it is a directory",
-                path.display()
+                escape_untrusted_path(&path)
             );
         }
         if is_executable(&path) {
@@ -3033,24 +3037,27 @@ fn resolve_program(program: &OsStr, dir: &Path) -> anyhow::Result<PathBuf> {
         if path.exists() {
             anyhow::bail!(
                 "Unable to spawn {} because it is not executable",
-                path.display()
+                escape_untrusted_path(&path)
             );
         }
         anyhow::bail!(
             "Unable to spawn {} because it does not exist",
-            path.display()
+            escape_untrusted_path(&path)
         );
     }
     let mut errors = Vec::new();
     for candidate in program_candidates(program, Some(dir)) {
         if candidate.is_dir() {
-            errors.push(format!("{} exists but is a directory", candidate.display()));
+            errors.push(format!(
+                "{} exists but is a directory",
+                escape_untrusted_path(&candidate)
+            ));
         } else if is_executable(&candidate) {
             return Ok(candidate);
         } else if candidate.exists() {
             errors.push(format!(
                 "{} exists but is not executable",
-                candidate.display()
+                escape_untrusted_path(&candidate)
             ));
         }
     }
@@ -3060,7 +3067,7 @@ fn resolve_program(program: &OsStr, dir: &Path) -> anyhow::Result<PathBuf> {
     });
     anyhow::bail!(
         "Unable to spawn {} because:\n{}",
-        Path::new(program).display(),
+        escape_untrusted_path(Path::new(program)),
         errors.join(".\n")
     )
 }

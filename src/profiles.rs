@@ -981,14 +981,14 @@ impl ProfileStore {
                 .iter()
                 .position(|(resolving_name, _)| resolving_name == &parent_name)
             {
-                let mut cycle: Vec<String> = resolving[cycle_start..]
+                let mut cycle: Vec<&str> = resolving[cycle_start..]
                     .iter()
-                    .map(|(name, _)| name.clone())
+                    .map(|(name, _)| name.as_str())
                     .collect();
-                cycle.push(parent_name);
+                cycle.push(&parent_name);
                 rules.truncate(rule_start);
                 *loaded = loaded_before;
-                return Err(ConfigError::CyclicProfileInheritance(cycle.join(" -> ")));
+                return Err(cyclic_profile_inheritance(&cycle));
             }
 
             let Some(parent) = self.profiles.get(&parent_name) else {
@@ -1017,9 +1017,9 @@ impl ProfileStore {
                 // Mutual inheritance would drop BOTH candidates here, silently
                 // yielding a config with zero rules; surface the cycle instead.
                 if self.profile_inherits_profile(candidate, other)? {
-                    return Err(ConfigError::CyclicProfileInheritance(
-                        [*candidate, *other, *candidate].join(" -> "),
-                    ));
+                    return Err(cyclic_profile_inheritance(&[
+                        *candidate, *other, *candidate,
+                    ]));
                 }
                 inherited_by_selected = true;
                 break;
@@ -1212,6 +1212,18 @@ fn metadata_bytes(entries: &[String]) -> usize {
 /// `inherits` entry, cut and escaped like any value an error repeats.
 fn unknown_profile(name: &str) -> ConfigError {
     ConfigError::UnknownProfile(escape_untrusted(&cut_untrusted(name)))
+}
+
+/// The error for profiles that inherit one another in a cycle, each name cut
+/// and escaped as in [`unknown_profile`]. Each name is an `inherits` entry,
+/// at most `MAX_PROFILE_METADATA_ENTRY_BYTES` in a file, but of any length
+/// in a profile given to `insert_profile`.
+fn cyclic_profile_inheritance(names: &[&str]) -> ConfigError {
+    let names: Vec<String> = names
+        .iter()
+        .map(|name| escape_untrusted(&cut_untrusted(name)))
+        .collect();
+    ConfigError::CyclicProfileInheritance(names.join(" -> "))
 }
 
 fn validate_store_metadata_limit(
