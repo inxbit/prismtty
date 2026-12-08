@@ -2,6 +2,14 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Documentation
+
+- The README now says what `prismtty profiles test` does and does not do: it
+  colors the file from the named profile, always in true color, does not read
+  your config file, and ignores session options such as `--benchmark`.
+
 ## 1.6.11 - 2026-12-08
 
 ### Fixed
