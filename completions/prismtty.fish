@@ -24,7 +24,7 @@ function __fish_prismtty_using_subcommand
     contains -- $cmd[1] $argv
 end
 
-complete -c prismtty -n "__fish_prismtty_needs_command" -l trace-io -d 'Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords)' -r -F
+complete -c prismtty -n "__fish_prismtty_needs_command" -l trace-io -d 'Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords, until the file reaches 64 MiB)' -r -F
 complete -c prismtty -n "__fish_prismtty_needs_command" -s p -l profile -d 'Force a profile; repeat to enable several' -r
 complete -c prismtty -n "__fish_prismtty_needs_command" -s c -l config -d 'Load a ChromaTerm-compatible YAML config' -r -F
 complete -c prismtty -n "__fish_prismtty_needs_command" -s h -l help -d 'Show help'
@@ -72,7 +72,7 @@ function __fish_ptty_using_subcommand
     contains -- $cmd[1] $argv
 end
 
-complete -c ptty -n "__fish_ptty_needs_command" -l trace-io -d 'Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords)' -r -F
+complete -c ptty -n "__fish_ptty_needs_command" -l trace-io -d 'Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords, until the file reaches 64 MiB)' -r -F
 complete -c ptty -n "__fish_ptty_needs_command" -s p -l profile -d 'Force a profile; repeat to enable several' -r
 complete -c ptty -n "__fish_ptty_needs_command" -s c -l config -d 'Load a ChromaTerm-compatible YAML config' -r -F
 complete -c ptty -n "__fish_ptty_needs_command" -s h -l help -d 'Show help'
@@ -120,7 +120,7 @@ function __fish_ct_using_subcommand
     contains -- $cmd[1] $argv
 end
 
-complete -c ct -n "__fish_ct_needs_command" -l trace-io -d 'Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords)' -r -F
+complete -c ct -n "__fish_ct_needs_command" -l trace-io -d 'Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords, until the file reaches 64 MiB)' -r -F
 complete -c ct -n "__fish_ct_needs_command" -s p -l profile -d 'Force a profile; repeat to enable several' -r
 complete -c ct -n "__fish_ct_needs_command" -s c -l config -d 'Load a ChromaTerm-compatible YAML config' -r -F
 complete -c ct -n "__fish_ct_needs_command" -s h -l help -d 'Show help'

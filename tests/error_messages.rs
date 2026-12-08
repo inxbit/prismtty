@@ -1,0 +1,963 @@
+//! An error in the content of a configuration or profile file, a trace file
+//! that cannot be opened and an unreadable profiles.d directory name their
+//! file; before, the message named none. The notice about a profiles.d
+//! profile that replaces another says which one it replaces. A path, a
+//! profile name or an argument a message repeats is escaped and cut like any
+//! other value from outside.
+//!
+//! Every run gets its own HOME, XDG_CONFIG_HOME and PRISMTTY_RUNTIME_DIR in a
+//! temporary directory, and runs in that directory.
+
+use assert_cmd::Command;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+const OK_CONFIG: &str = "rules:\n  - description: hi\n    regex: hi\n    color: bold\n";
+
+const COMPILE_ERROR: &str = "rule 'word' failed to compile: PCRE2: error compiling pattern at offset 6: missing closing parenthesis";
+
+fn isolated(bin: &str, dir: &Path) -> Command {
+    let mut cmd = Command::cargo_bin(bin).expect("binary exists");
+    cmd.env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", dir.join("runtime"))
+        .current_dir(dir);
+    cmd
+}
+
+/// Runs `bin args` in `dir` with `stdin`; returns the exit code and stderr.
+fn run(bin: &str, dir: &Path, args: &[&str], stdin: &str) -> (Option<i32>, String) {
+    let output = isolated(bin, dir)
+        .args(args)
+        .write_stdin(stdin)
+        .output()
+        .expect("prismtty runs");
+    (
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+fn profiles_d(dir: &Path) -> PathBuf {
+    let profiles = dir.join("xdg").join("prismtty").join("profiles.d");
+    fs::create_dir_all(&profiles).expect("profiles.d creates");
+    profiles
+}
+
+fn os_error(code: i32) -> String {
+    std::io::Error::from_raw_os_error(code).to_string()
+}
+
+fn is_root() -> bool {
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    unsafe { libc::geteuid() == 0 }
+}
+
+// A file name can hold any byte but `/` and NUL. It is written escaped: an
+// ESC in it starts no escape sequence and a line feed starts no second line.
+// One bad file in profiles.d fails every run, as before, and the error now
+// says which file to open.
+#[test]
+fn an_error_in_a_profiles_d_file_names_the_file_escaped() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    fs::write(
+        profiles.join("b\u{1b}]0;T\u{7}\nx.yml"),
+        "profile:\n  name: beta\nrules:\n  - description: word\n    regex: beta\n    color: f#00ff0\n",
+    )
+    .expect("profile writes");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    fs::write(
+        temp.path().join("good.yml"),
+        "profile:\n  name: good\nrules: []\n",
+    )
+    .expect("profile writes");
+    let expected = format!(
+        "prismtty: in {}/b\\x1b]0;T\\x07\\nx.yml: rule 'word' has invalid style: expected 6 hex digits in '#00ff0'\n",
+        profiles.display()
+    );
+
+    for args in [
+        &["-c", "ok.yml"][..],
+        &["profiles", "list"],
+        &["profiles", "validate", "good.yml"],
+    ] {
+        assert_eq!(
+            run("prismtty", temp.path(), args, "hi\n"),
+            (Some(1), expected.clone()),
+            "{args:?}"
+        );
+    }
+}
+
+#[test]
+fn each_kind_of_error_in_a_profiles_d_file_names_the_file() {
+    let cases = [
+        (
+            "eps.yml",
+            "profile:\n  name: eps\nrules:\n  - regex: \"(e)ps\"\n    color:\n      bad-key: bold\n",
+            "rule 'rule 1' has invalid capture key: bad-key",
+        ),
+        (
+            "delta.yml",
+            "rules:\n  - description: word\n    regex: delta\n    color: bold\n",
+            "profile files must include profile.name",
+        ),
+        (
+            "pal.yml",
+            "profile:\n  name: pal\npalette:\n  p: \"#12\"\nrules: []\n",
+            "palette has invalid color: expected 6 hex digits in '#12'",
+        ),
+        (
+            "runtime.yml",
+            "profile:\n  name: r\n  runtime:\n    priority: 5\n    startup_prompt: cisco_host_marker\n    runtime_prompt: cisco_host_marker\n    strong_signals: []\nrules: []\n",
+            "the profile.runtime field is reserved for built-in profiles in this PrismTTY version",
+        ),
+    ];
+    for (file, yaml, message) in cases {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let profiles = profiles_d(temp.path());
+        fs::write(profiles.join(file), yaml).expect("profile writes");
+        fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+
+        assert_eq!(
+            run("prismtty", temp.path(), &["-c", "ok.yml"], "hi\n"),
+            (
+                Some(1),
+                format!("prismtty: in {}/{file}: {message}\n", profiles.display())
+            ),
+            "{file}"
+        );
+    }
+}
+
+// A rule is compiled only when its profile is used, so the error is found
+// later than the file is read: when a session starts with the profile, when
+// `profiles test` or `profiles validate` uses it, or when the output names
+// the device mid-session, where the switch is refused and the run goes on.
+#[test]
+fn a_profiles_d_rule_that_does_not_compile_names_the_file() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    fs::write(
+        profiles.join("gamma.yml"),
+        "profile:\n  name: gamma\n  detection: [GammaOS]\nrules:\n  - description: word\n    regex: \"gam(ma\"\n    color: f#00ff00\n",
+    )
+    .expect("profile writes");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    fs::write(
+        temp.path().join("child.yml"),
+        "profile:\n  name: child\n  inherits: [gamma]\nrules: []\n",
+    )
+    .expect("profile writes");
+    fs::write(temp.path().join("fixture.txt"), "gamma\n").expect("fixture writes");
+    let error = format!("in {}/gamma.yml: {COMPILE_ERROR}", profiles.display());
+
+    for args in [
+        &["-c", "ok.yml", "-p", "gamma"][..],
+        &["profiles", "test", "gamma", "fixture.txt"],
+        &["profiles", "validate", "child.yml"],
+    ] {
+        assert_eq!(
+            run("prismtty", temp.path(), args, "gamma\n"),
+            (Some(1), format!("prismtty: {error}\n")),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        run(
+            "prismtty",
+            temp.path(),
+            &["-c", "ok.yml"],
+            "GammaOS v1\ngamma\n"
+        ),
+        (
+            Some(0),
+            format!(
+                "prismtty: automatic profile switch ignored; keeping last known good rules: {error}\n"
+            )
+        )
+    );
+}
+
+// A profiles.d file that turns bad while a session runs: each reload is
+// refused with the file named, and the session goes on with the rules it had.
+#[test]
+fn a_reload_refused_for_a_bad_profiles_d_file_names_the_file() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::process::Stdio;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    let mine = profiles.join("mine.yml");
+    let profile = |regex: &str, color: &str| {
+        format!(
+            "profile:\n  name: mine\nrules:\n  - description: word\n    regex: \"{regex}\"\n    color: {color}\n"
+        )
+    };
+    fs::write(&mine, profile("alpha", "f#00ff00")).expect("profile writes");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let command = || {
+        let mut command = std::process::Command::new(assert_cmd::cargo::cargo_bin("prismtty"));
+        command
+            .env("HOME", temp.path().join("home"))
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+            .current_dir(temp.path());
+        command
+    };
+    let mut session = command()
+        .args(["-c", "ok.yml", "-p", "mine"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("prismtty starts");
+    let mut stdin = session.stdin.take().expect("stdin is piped");
+    let mut stdout = BufReader::new(session.stdout.take().expect("stdout is piped"));
+    // The session registers for reload before it reads its first line, and
+    // checks for a request each time it reads.
+    let mut line = |input: &str| {
+        stdin.write_all(input.as_bytes()).expect("input writes");
+        let mut output = String::new();
+        stdout.read_line(&mut output).expect("output reads");
+        output
+    };
+    let reload = || {
+        let output = command().arg("--reload").output().expect("reload runs");
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    let before = line("alpha one\n");
+    fs::write(&mine, profile("alpha", "f#00ff0")).expect("profile writes");
+    reload();
+    let after_bad_style = line("alpha one\n");
+    fs::write(&mine, profile("gam(ma", "f#00ff00")).expect("profile writes");
+    reload();
+    let after_bad_rule = line("alpha one\n");
+    drop(line);
+    drop(stdin);
+    let output = session.wait_with_output().expect("prismtty exits");
+
+    assert!(before.contains("\u{1b}["), "{before:?}");
+    assert_eq!(after_bad_style, before);
+    assert_eq!(after_bad_rule, before);
+    assert_eq!(output.status.code(), Some(0));
+    let refused = "prismtty: reload ignored; keeping last known good configuration";
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "{refused}: in {p}: rule 'word' has invalid style: expected 6 hex digits in '#00ff0'\n\
+             {refused}: in {p}: {COMPILE_ERROR}\n",
+            p = mine.display()
+        )
+    );
+}
+
+#[test]
+fn an_error_in_a_configuration_file_names_the_file() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    for (file, yaml) in [
+        (
+            "style.yml",
+            "rules:\n  - description: word\n    regex: aaa\n    color: f#00ff0\n",
+        ),
+        (
+            "regex.yml",
+            "rules:\n  - description: word\n    regex: \"gam(ma\"\n    color: bold\n",
+        ),
+        (
+            "capture.yml",
+            "rules:\n  - regex: x\n    color:\n      1: bold\n",
+        ),
+        (
+            "profile.yml",
+            "profile:\n  name: p\nrules:\n  - description: word\n    regex: aaa\n    color: bold blinking\n",
+        ),
+        (
+            "profile-regex.yml",
+            "profile:\n  name: p\nrules:\n  - description: word\n    regex: \"gam(ma\"\n    color: bold\n",
+        ),
+    ] {
+        fs::write(temp.path().join(file), yaml).expect("file writes");
+    }
+    let cases = [
+        (
+            &["-c", "style.yml"][..],
+            "in style.yml: rule 'word' has invalid style: expected 6 hex digits in '#00ff0'"
+                .to_string(),
+        ),
+        (
+            &["-c", "regex.yml"],
+            format!("in regex.yml: {COMPILE_ERROR}"),
+        ),
+        (
+            &["-c", "capture.yml"],
+            "in capture.yml: rule 1 references capture '1' that does not exist".to_string(),
+        ),
+        (
+            &["profiles", "validate", "profile.yml"],
+            "in profile.yml: rule 'word' has invalid style: unsupported style token 'blinking'"
+                .to_string(),
+        ),
+        (
+            &["profiles", "validate", "profile-regex.yml"],
+            format!("in profile-regex.yml: {COMPILE_ERROR}"),
+        ),
+    ];
+    for (args, error) in cases {
+        assert_eq!(
+            run("prismtty", temp.path(), args, "hi\n"),
+            (Some(1), format!("prismtty: {error}\n")),
+            "{args:?}"
+        );
+    }
+}
+
+// Without `-c`, every default configuration file that exists is read and
+// their rules are merged: the error names the one that is bad.
+#[test]
+fn an_error_in_one_of_two_default_configuration_files_names_that_file() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::create_dir_all(temp.path().join("home")).expect("home creates");
+    fs::write(
+        temp.path().join("home").join(".chromaterm.yml"),
+        "rules:\n  - description: word\n    regex: aaa\n    color: f#ff0000\n",
+    )
+    .expect("config writes");
+    let bad = temp.path().join("xdg").join("prismtty").join("config.yml");
+    fs::create_dir_all(bad.parent().expect("config has a directory")).expect("config dir creates");
+    fs::write(
+        &bad,
+        "rules:\n  - description: word\n    regex: bbb\n    color: bold blinking\n",
+    )
+    .expect("config writes");
+
+    assert_eq!(
+        run("prismtty", temp.path(), &[], "hi\n"),
+        (
+            Some(1),
+            format!(
+                "prismtty: in {}: rule 'word' has invalid style: unsupported style token 'blinking'\n",
+                bad.display()
+            )
+        )
+    );
+}
+
+// The trace file is opened the same way in stdin mode and for a wrapped
+// command. A path longer than 4096 characters, more than any system opens,
+// is cut to its first and last 100 characters.
+#[test]
+fn a_trace_file_that_cannot_be_opened_is_named() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    fs::create_dir(temp.path().join("tr")).expect("directory creates");
+    fs::write(temp.path().join("target.log"), "").expect("target writes");
+    std::os::unix::fs::symlink(temp.path().join("target.log"), temp.path().join("link.log"))
+        .expect("symlink creates");
+    let read_only = temp.path().join("ro");
+    fs::create_dir(&read_only).expect("directory creates");
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).expect("mode sets");
+    let long = format!(
+        "{}{}{}",
+        "a".repeat(100),
+        "m".repeat(5_000),
+        "z".repeat(100)
+    );
+    let long_shown = format!("{}...{}", "a".repeat(100), "z".repeat(100));
+    let mut cases = vec![
+        ("missing/t.log", "missing/t.log", os_error(libc::ENOENT)),
+        ("tr", "tr", os_error(libc::EISDIR)),
+        ("link.log", "link.log", os_error(libc::ELOOP)),
+        (
+            long.as_str(),
+            long_shown.as_str(),
+            os_error(libc::ENAMETOOLONG),
+        ),
+    ];
+    if !is_root() {
+        cases.push(("ro/t.log", "ro/t.log", os_error(libc::EACCES)));
+    }
+
+    let mut results = Vec::new();
+    for (path, shown, error) in &cases {
+        let expected = (
+            Some(1),
+            format!("prismtty: I/O error: cannot open trace file {shown}: {error}\n"),
+        );
+        let stdin_mode = run(
+            "prismtty",
+            temp.path(),
+            &["-c", "ok.yml", "--trace-io", path],
+            "hi\n",
+        );
+        let wrapped = run(
+            "prismtty",
+            temp.path(),
+            &["-c", "ok.yml", "--trace-io", path, "true"],
+            "",
+        );
+        results.push((shown.to_string(), stdin_mode, wrapped, expected));
+    }
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).expect("mode sets");
+    for (shown, stdin_mode, wrapped, expected) in results {
+        assert_eq!(stdin_mode, expected, "stdin mode, {shown}");
+        assert_eq!(wrapped, expected, "wrapped command, {shown}");
+    }
+}
+
+#[test]
+fn an_unreadable_profiles_d_directory_is_named() {
+    if is_root() {
+        // Root reads the directory whatever its mode.
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o000)).expect("mode sets");
+
+    let list = run("prismtty", temp.path(), &["profiles", "list"], "");
+    let session = run("prismtty", temp.path(), &["-c", "ok.yml"], "hi\n");
+    fs::set_permissions(&profiles, fs::Permissions::from_mode(0o755)).expect("mode sets");
+
+    let expected = (
+        Some(1),
+        format!(
+            "prismtty: I/O error: cannot read profiles.d directory {}: {}\n",
+            profiles.display(),
+            os_error(libc::EACCES)
+        ),
+    );
+    assert_eq!(list, expected);
+    assert_eq!(session, expected);
+}
+
+// Two files in profiles.d that define the same profile: the later one
+// replaces the earlier one, and no built-in profile has that name.
+#[test]
+fn a_second_profiles_d_file_with_the_same_name_is_said_to_replace_the_first() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    for (file, rule) in [("a.yml", "from a"), ("b.yml", "from b")] {
+        fs::write(
+            profiles.join(file),
+            format!("profile:\n  name: mine\nrules:\n  - description: {rule}\n    regex: x\n    color: bold\n"),
+        )
+        .expect("profile writes");
+    }
+
+    let output = isolated("prismtty", temp.path())
+        .args(["profiles", "show", "mine"])
+        .output()
+        .expect("prismtty runs");
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stderr),
+        format!(
+            "prismtty: user profile 'mine' from {p}/b.yml overrides the profile of the same name from {p}/a.yml\n",
+            p = profiles.display()
+        )
+    );
+    assert!(
+        String::from_utf8_lossy(&output.stdout).ends_with("rules:\n  - from b\n"),
+        "{output:?}"
+    );
+}
+
+#[test]
+fn the_override_notice_names_the_file_and_cuts_a_long_profile_name() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    fs::write(
+        profiles.join("cisco.yml"),
+        "profile:\n  name: cisco\n  inherits: [generic]\nrules: []\n",
+    )
+    .expect("profile writes");
+    assert_eq!(
+        run("prismtty", temp.path(), &["profiles", "show", "cisco"], ""),
+        (
+            Some(0),
+            format!(
+                "prismtty: user profile 'cisco' from {}/cisco.yml overrides the built-in profile of the same name\n",
+                profiles.display()
+            )
+        )
+    );
+
+    // A name of 100,009 characters that opens with a window-title sequence.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    for file in ["a.yml", "b.yml"] {
+        fs::write(
+            profiles.join(file),
+            format!(
+                "profile:\n  name: \"\\e]0;T\\a{}END\"\nrules: []\n",
+                "y".repeat(100_000)
+            ),
+        )
+        .expect("profile writes");
+    }
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    assert_eq!(
+        run("prismtty", temp.path(), &["-c", "ok.yml"], "hi\n"),
+        (
+            Some(0),
+            format!(
+                "prismtty: user profile '\\x1b]0;T\\x07{}...{}END' from {p}/b.yml overrides the profile of the same name from {p}/a.yml\n",
+                "y".repeat(94),
+                "y".repeat(97),
+                p = profiles.display()
+            )
+        )
+    );
+}
+
+// An argument an error repeats is cut to its first and last 100 characters,
+// as a value from a file is, also a profile name that `profiles test` or
+// `-p` looks up.
+#[test]
+fn a_long_argument_an_error_repeats_is_cut() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    fs::write(temp.path().join("f.txt"), "x\n").expect("fixture writes");
+    let long = format!(
+        "{}{}{}",
+        "a".repeat(100),
+        "m".repeat(100_000),
+        "z".repeat(100)
+    );
+    let cut = format!("{}...{}", "a".repeat(100), "z".repeat(100));
+    for (args, error) in [
+        (
+            vec!["profiles", "list", long.as_str()],
+            format!("profiles list unexpected argument '{cut}'"),
+        ),
+        (
+            vec!["profiles", long.as_str()],
+            format!("unknown profiles subcommand '{cut}'"),
+        ),
+        (
+            vec!["profiles", "show", long.as_str()],
+            format!("unknown profile '{cut}'"),
+        ),
+        (
+            vec!["profiles", "test", long.as_str(), "f.txt"],
+            format!("unknown profile '{cut}'"),
+        ),
+        (
+            vec!["-c", "ok.yml", "-p", long.as_str()],
+            format!("unknown profile '{cut}'"),
+        ),
+    ] {
+        assert_eq!(
+            run("prismtty", temp.path(), &args, ""),
+            (Some(1), format!("prismtty: {error}\n")),
+            "{:?}",
+            &args[..2]
+        );
+    }
+}
+
+// The library's loaders return an error in a file's content as the variant
+// that says what is wrong, as before: only the command line adds the file
+// to the message.
+#[test]
+fn the_library_loaders_keep_their_error_variants() {
+    use prismtty::config::{ConfigError, PrismConfig, load_profile_file};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let file = |name: &str, yaml: &str| {
+        let path = temp.path().join(name);
+        fs::write(&path, yaml).expect("file writes");
+        path
+    };
+    let profile = "profile:\n  name: p\n";
+    let style = "rules:\n  - description: word\n    regex: aaa\n    color: f#00ff0\n";
+    let capture_key = "rules:\n  - regex: \"(e)\"\n    color:\n      bad-key: bold\n";
+    let palette = "palette:\n  p: \"#12\"\nrules: []\n";
+    let runtime = "profile:\n  name: r\n  runtime:\n    priority: 5\n    startup_prompt: cisco_host_marker\n    runtime_prompt: cisco_host_marker\n    strong_signals: []\nrules: []\n";
+    let is_style = |error: &ConfigError| matches!(error, ConfigError::InvalidStyle { .. });
+    let is_capture_key =
+        |error: &ConfigError| matches!(error, ConfigError::InvalidCaptureKey { .. });
+    let is_palette = |error: &ConfigError| matches!(error, ConfigError::InvalidPalette(_));
+    type IsVariant = fn(&ConfigError) -> bool;
+    let cases: [(&str, &str, IsVariant); 3] = [
+        ("style.yml", style, is_style),
+        ("capture.yml", capture_key, is_capture_key),
+        ("palette.yml", palette, is_palette),
+    ];
+    for (name, yaml, expected) in cases {
+        let error = PrismConfig::from_chromaterm_file(file(name, yaml)).expect_err("file is bad");
+        assert!(expected(&error), "from_chromaterm_file {name}: {error:?}");
+        let error = load_profile_file(file(name, &format!("{profile}{yaml}"))).expect_err("bad");
+        assert!(expected(&error), "load_profile_file {name}: {error:?}");
+    }
+    let error = load_profile_file(file("nameless.yml", "rules: []\n")).expect_err("no name");
+    assert!(
+        matches!(error, ConfigError::MissingProfileName),
+        "{error:?}"
+    );
+    let error = load_profile_file(file("runtime.yml", runtime)).expect_err("reserved field");
+    assert!(
+        matches!(error, ConfigError::ReservedProfileRuntime(_)),
+        "{error:?}"
+    );
+}
+
+// The library's fallible highlighting reports a rule whose match failed by
+// its description, cut like a description in any other error.
+#[test]
+fn a_rule_match_error_cuts_a_long_rule_description() {
+    let config = prismtty::config::PrismConfig::from_chromaterm_yaml(&format!(
+        "rules:\n  - description: {}\n    regex: '^(a+)+$'\n    color: bold\n",
+        "D".repeat(100_000)
+    ))
+    .expect("config parses");
+    let highlighter = prismtty::Highlighter::from_config(config).expect("rule compiles");
+
+    let error = highlighter
+        .try_highlight_str(&format!("{}!", "a".repeat(8 * 1024)))
+        .expect_err("the match limit is reached");
+
+    assert_eq!(
+        error.description,
+        format!("{}...{}", "D".repeat(100), "D".repeat(100))
+    );
+}
+
+fn many_rules(count: usize) -> String {
+    let mut yaml = "rules:\n".to_string();
+    for index in 0..count {
+        yaml.push_str(&format!(
+            "  - description: r{index}\n    regex: x{index}\n    color: bold\n"
+        ));
+    }
+    yaml
+}
+
+fn one_long_pattern(letter: &str, length: usize) -> String {
+    format!(
+        "rules:\n  - description: {letter}\n    regex: \"{}\"\n    color: bold\n",
+        letter.repeat(length)
+    )
+}
+
+/// The rules and pattern bytes the generic profile and `files` give together.
+fn totals(with_generic: bool, files: &[&str]) -> (usize, usize) {
+    let mut rules = Vec::new();
+    if with_generic {
+        let store = prismtty::ProfileStore::builtin();
+        rules.extend(
+            prismtty::PrismConfig::from_profiles(&store, &["generic"])
+                .expect("generic resolves")
+                .rules,
+        );
+    }
+    for yaml in files {
+        rules.extend(
+            prismtty::PrismConfig::from_chromaterm_yaml(yaml)
+                .expect("rules parse")
+                .rules,
+        );
+    }
+    let bytes = rules.iter().map(|rule| rule.regex.len()).sum();
+    (rules.len(), bytes)
+}
+
+// The limit on all rules compiled together is not one file's: its counts are
+// of every rule the session compiles, so the message stays as it was and
+// names no file, also when the rules of one file alone are over the limit.
+#[test]
+fn the_limit_on_all_rules_together_names_no_file() {
+    let limit = |(rules, bytes): (usize, usize)| {
+        (
+            Some(1),
+            format!(
+                "prismtty: configuration contains {rules} rules and {bytes} pattern bytes; limits are 512 rules and 262144 bytes\n"
+            ),
+        )
+    };
+
+    let too_many = many_rules(513);
+    let too_long = one_long_pattern("a", 300_000);
+    for yaml in [&too_many, &too_long] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        fs::write(temp.path().join("c.yml"), yaml).expect("config writes");
+        assert_eq!(
+            run("prismtty", temp.path(), &["-c", "c.yml"], "hi\n"),
+            limit(totals(true, &[yaml])),
+            "{}",
+            yaml.len()
+        );
+    }
+
+    // Two default files of 150,000 pattern bytes each: each one alone is
+    // refused too, by PCRE2, with another error than the session's.
+    let temp = tempfile::tempdir().expect("tempdir");
+    let (home, xdg) = (
+        one_long_pattern("h", 150_000),
+        one_long_pattern("x", 150_000),
+    );
+    fs::create_dir_all(temp.path().join("home")).expect("home creates");
+    fs::write(temp.path().join("home").join(".chromaterm.yml"), &home).expect("config writes");
+    let config = temp.path().join("xdg").join("prismtty");
+    fs::create_dir_all(&config).expect("config dir creates");
+    fs::write(config.join("config.yml"), &xdg).expect("config writes");
+    assert_eq!(
+        run("prismtty", temp.path(), &[], "hi\n"),
+        limit(totals(true, &[&home, &xdg]))
+    );
+
+    // The first file's rules alone fail with another error, a missing
+    // capture: that is not the error that refused the session.
+    let home = format!("{home}  - regex: x\n    color:\n      1: bold\n");
+    fs::write(temp.path().join("home").join(".chromaterm.yml"), &home).expect("config writes");
+    assert_eq!(
+        run("prismtty", temp.path(), &[], "hi\n"),
+        limit(totals(true, &[&home, &xdg]))
+    );
+
+    // A profile without rules: the file's counts are the session's.
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(
+        profiles_d(temp.path()).join("empty.yml"),
+        "profile:\n  name: empty\nrules: []\n",
+    )
+    .expect("profile writes");
+    fs::write(temp.path().join("c.yml"), &too_many).expect("config writes");
+    assert_eq!(
+        run(
+            "prismtty",
+            temp.path(),
+            &["-c", "c.yml", "-p", "empty"],
+            "hi\n"
+        ),
+        limit(totals(false, &[&too_many]))
+    );
+}
+
+// The notice is written as it is made, not escaped on the way out: the path
+// escape is all that keeps a control character in a file name off the
+// terminal.
+#[test]
+fn the_override_notice_escapes_both_file_names() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    for file in ["e\u{1b}]0;T\u{7}\nx1.yml", "e\u{1b}]0;T\u{7}\nx2.yml"] {
+        fs::write(profiles.join(file), "profile:\n  name: cisco\nrules: []\n")
+            .expect("profile writes");
+    }
+    let p = profiles.display();
+    assert_eq!(
+        run("prismtty", temp.path(), &["profiles", "show", "cisco"], ""),
+        (
+            Some(0),
+            format!(
+                "prismtty: user profile 'cisco' from {p}/e\\x1b]0;T\\x07\\nx1.yml overrides the built-in profile of the same name\n\
+                 prismtty: user profile 'cisco' from {p}/e\\x1b]0;T\\x07\\nx2.yml overrides the profile of the same name from {p}/e\\x1b]0;T\\x07\\nx1.yml\n"
+            )
+        )
+    );
+}
+
+// Two default files with the same rule that does not compile: the error is
+// the first file's, and the first file is named.
+#[test]
+fn of_two_configuration_files_that_fail_alike_the_first_is_named() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let bad = "rules:\n  - description: word\n    regex: \"gam(ma\"\n    color: bold\n";
+    let first = temp.path().join("home").join(".chromaterm.yml");
+    let second = temp.path().join("xdg").join("prismtty").join("config.yml");
+    for path in [&first, &second] {
+        fs::create_dir_all(path.parent().expect("file has a directory")).expect("dir creates");
+        fs::write(path, bad).expect("config writes");
+    }
+    assert_eq!(
+        run("prismtty", temp.path(), &[], "hi\n"),
+        (
+            Some(1),
+            format!("prismtty: in {}: {COMPILE_ERROR}\n", first.display())
+        )
+    );
+}
+
+// The library's `ConfigError::Read` and `ConfigError::YamlFile` write the
+// path escaped: a line feed in a file name starts no second line.
+#[test]
+fn read_and_yaml_errors_escape_the_path() {
+    use prismtty::config::PrismConfig;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path().display();
+    let missing = temp.path().join("m\u{1b}\n.yml");
+    assert_eq!(
+        PrismConfig::from_chromaterm_file(&missing)
+            .expect_err("the file is missing")
+            .to_string(),
+        format!(
+            "failed to read {dir}/m\\x1b\\n.yml: {}",
+            os_error(libc::ENOENT)
+        )
+    );
+    let unparsable = temp.path().join("y\u{1b}\n.yml");
+    fs::write(&unparsable, "rules: [\n").expect("file writes");
+    assert_eq!(
+        PrismConfig::from_chromaterm_file(&unparsable)
+            .expect_err("the YAML does not parse")
+            .to_string(),
+        format!(
+            "failed to parse YAML in {dir}/y\\x1b\\n.yml: did not find expected node content at line 2 column 1, while parsing a flow node"
+        )
+    );
+}
+
+// A path that the message about it repeats, such as a directory given as a
+// file or a FIFO given as the trace file, is escaped where the message is
+// made: a line feed in it starts no second line.
+#[test]
+fn a_path_is_escaped_where_the_message_is_made() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let name = "n\u{1b}]0;T\u{7}\nprismtty: forged";
+    let shown = "n\\x1b]0;T\\x07\\nprismtty: forged";
+    fs::create_dir(temp.path().join(name)).expect("directory creates");
+    let fifo = format!("{name}.fifo");
+    let fifo_path = std::ffi::CString::new(
+        temp.path()
+            .join(&fifo)
+            .into_os_string()
+            .into_encoded_bytes(),
+    )
+    .expect("path has no NUL");
+    // SAFETY: mkfifo reads a NUL-terminated path that outlives the call.
+    let made = unsafe { libc::mkfifo(fifo_path.as_ptr(), 0o600) };
+    assert_eq!(made, 0, "mkfifo");
+
+    for args in [&["-c", name][..], &["profiles", "validate", name]] {
+        assert_eq!(
+            run("prismtty", temp.path(), args, "hi\n"),
+            (
+                Some(1),
+                format!(
+                    "prismtty: failed to read {shown}: config path is not a regular file: {shown}\n"
+                )
+            ),
+            "{args:?}"
+        );
+    }
+    assert_eq!(
+        run(
+            "prismtty",
+            temp.path(),
+            &["-c", "ok.yml", "--trace-io", &fifo],
+            "hi\n"
+        ),
+        (
+            Some(1),
+            format!("prismtty: I/O error: trace path is not a regular file: {shown}.fifo\n")
+        )
+    );
+    let log = format!("{name}.log");
+    fs::write(temp.path().join(&log), "").expect("trace writes");
+    fs::set_permissions(temp.path().join(&log), fs::Permissions::from_mode(0o644))
+        .expect("mode sets");
+    assert_eq!(
+        run(
+            "prismtty",
+            temp.path(),
+            &["-c", "ok.yml", "--trace-io", &log],
+            "hi\n"
+        ),
+        (
+            Some(1),
+            format!(
+                "prismtty: I/O error: trace file permissions must be 0600, found 644: {shown}.log\n"
+            )
+        )
+    );
+}
+
+// The trace file checks that refuse a file the system opened name the path
+// themselves; it is not named a second time.
+#[test]
+fn a_trace_file_refused_by_its_own_checks_is_named_once() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let fifo = std::ffi::CString::new(
+        temp.path()
+            .join("fifo")
+            .into_os_string()
+            .into_encoded_bytes(),
+    )
+    .expect("path has no NUL");
+    // SAFETY: mkfifo reads a NUL-terminated path that outlives the call.
+    assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0, "mkfifo");
+    fs::write(temp.path().join("t.log"), "").expect("trace writes");
+    fs::set_permissions(temp.path().join("t.log"), fs::Permissions::from_mode(0o644))
+        .expect("mode sets");
+
+    for (path, error) in [
+        ("fifo", "trace path is not a regular file: fifo"),
+        (
+            "t.log",
+            "trace file permissions must be 0600, found 644: t.log",
+        ),
+    ] {
+        assert_eq!(
+            run(
+                "prismtty",
+                temp.path(),
+                &["-c", "ok.yml", "--trace-io", path],
+                "hi\n"
+            ),
+            (Some(1), format!("prismtty: I/O error: {error}\n")),
+            "{path}"
+        );
+    }
+}
+
+// A profiles.d file whose profile takes the store over a limit on all
+// profiles together, here the detection hints, is named.
+#[test]
+fn a_profiles_d_file_over_a_limit_of_the_store_is_named() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let profiles = profiles_d(temp.path());
+    for file in 0..17 {
+        let hints: Vec<String> = (0..32).map(|hint| format!("h{file}_{hint}")).collect();
+        fs::write(
+            profiles.join(format!("p{file:02}.yml")),
+            format!(
+                "profile:\n  name: p{file}\n  detection: [{}]\nrules: []\n",
+                hints.join(", ")
+            ),
+        )
+        .expect("profile writes");
+    }
+    let (code, stderr) = run("prismtty", temp.path(), &["profiles", "list"], "");
+    assert_eq!(code, Some(1), "{stderr}");
+    let named = format!("prismtty: in {}/p", profiles.display());
+    assert!(
+        stderr.starts_with(&named)
+            && stderr.contains(".yml: profile store detection hint count is ")
+            && stderr.ends_with("; limit is 512\n")
+            && stderr.lines().count() == 1,
+        "{stderr}"
+    );
+}
+
+// YAML that does not parse names its file as it always has, once.
+#[test]
+fn a_yaml_error_keeps_its_text() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("c.yml"), "rules: [\n").expect("config writes");
+    assert_eq!(
+        run("prismtty", temp.path(), &["-c", "c.yml"], "hi\n"),
+        (
+            Some(1),
+            "prismtty: failed to parse YAML in c.yml: did not find expected node content at line 2 column 1, while parsing a flow node\n".to_string()
+        )
+    );
+}

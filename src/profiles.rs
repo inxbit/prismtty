@@ -4,9 +4,11 @@
 //! and private runtime metadata used by interactive profile switching.
 
 use crate::config::{ConfigError, RuleSpec, parse_builtin_profile_yaml};
+use crate::terminal_text::{cut_untrusted, escape_untrusted};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 const BUNDLED_PROFILES: &[(&str, &str)] = &[
@@ -727,6 +729,9 @@ impl DetectionMatcher {
 pub struct ProfileStore {
     profiles: BTreeMap<String, Profile>,
     detection_matcher: DetectionMatcher,
+    /// The file each user profile was read from, by profile name, for the
+    /// messages that name it.
+    user_profile_files: BTreeMap<String, PathBuf>,
 }
 
 impl ProfileStore {
@@ -814,6 +819,18 @@ impl ProfileStore {
             .map(|shadowed| shadowed.runtime.clone())
             .unwrap_or_default();
         Ok(self.insert_normalized_profile(name, inherits, detection, runtime, rules))
+    }
+
+    /// Records the file the user profile `name` was read from.
+    pub(crate) fn set_user_profile_file(&mut self, name: &str, file: &Path) {
+        self.user_profile_files
+            .insert(name.to_string(), file.to_path_buf());
+    }
+
+    /// The file the user profile `name` was read from, if it was read from
+    /// one.
+    pub(crate) fn user_profile_file(&self, name: &str) -> Option<&Path> {
+        self.user_profile_files.get(name).map(PathBuf::as_path)
     }
 
     fn insert_normalized_profile(
@@ -935,7 +952,7 @@ impl ProfileStore {
         let rule_start = rules.len();
         let loaded_before = loaded.clone();
         let Some(profile) = self.profiles.get(profile_name) else {
-            return Err(ConfigError::UnknownProfile(profile_name.to_string()));
+            return Err(unknown_profile(profile_name));
         };
         rules.extend(profile.rules.clone());
 
@@ -977,7 +994,7 @@ impl ProfileStore {
             let Some(parent) = self.profiles.get(&parent_name) else {
                 rules.truncate(rule_start);
                 *loaded = loaded_before;
-                return Err(ConfigError::UnknownProfile(parent_name));
+                return Err(unknown_profile(&parent_name));
             };
             rules.extend(parent.rules.clone());
             resolving.push((parent_name, 0));
@@ -1028,7 +1045,7 @@ impl ProfileStore {
             let profile = self
                 .profiles
                 .get(&current_name)
-                .ok_or_else(|| ConfigError::UnknownProfile(current_name.clone()))?;
+                .ok_or_else(|| unknown_profile(&current_name))?;
             if profile.inherits.iter().any(|parent| parent == ancestor) {
                 return Ok(true);
             }
@@ -1189,6 +1206,12 @@ fn metadata_bytes(entries: &[String]) -> usize {
     entries
         .iter()
         .fold(0usize, |total, entry| total.saturating_add(entry.len()))
+}
+
+/// The error for a profile name that is not registered: an argument or an
+/// `inherits` entry, cut and escaped like any value an error repeats.
+fn unknown_profile(name: &str) -> ConfigError {
+    ConfigError::UnknownProfile(escape_untrusted(&cut_untrusted(name)))
 }
 
 fn validate_store_metadata_limit(

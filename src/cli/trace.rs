@@ -13,6 +13,8 @@ use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(unix)]
 use nix::libc;
 
+use crate::terminal_text::escape_untrusted_path;
+
 #[derive(Clone)]
 pub(super) struct IoTrace {
     inner: Option<Arc<TraceInner>>,
@@ -44,8 +46,9 @@ impl IoTrace {
     fn open_with_limit(path: Option<&Path>, limit: u64) -> io::Result<Self> {
         let inner = match path {
             Some(path) => {
-                let file = open_trace_file(path)?;
-                let written = file.metadata()?.len().min(limit);
+                let named = |error| name_trace_file(path, error);
+                let file = open_trace_file(path).map_err(named)?;
+                let written = file.metadata().map_err(named)?.len().min(limit);
                 Some(Arc::new(TraceInner {
                     file: Mutex::new(file),
                     start: Instant::now(),
@@ -164,12 +167,31 @@ impl Drop for TraceFileLock {
     }
 }
 
+/// Names the trace file in an error the system gave while it was opened,
+/// such as a missing directory or a refused permission. The errors that
+/// `open_trace_file` makes itself name it already.
+fn name_trace_file(path: &Path, error: io::Error) -> io::Error {
+    if error.raw_os_error().is_none() {
+        return error;
+    }
+    io::Error::new(
+        error.kind(),
+        format!(
+            "cannot open trace file {}: {error}",
+            escape_untrusted_path(path)
+        ),
+    )
+}
+
 #[cfg(unix)]
 fn open_trace_file(path: &Path) -> io::Result<File> {
     let not_regular_file = || {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("trace path is not a regular file: {}", path.display()),
+            format!(
+                "trace path is not a regular file: {}",
+                escape_untrusted_path(path)
+            ),
         )
     };
     // O_NONBLOCK keeps a FIFO with no reader from blocking the open forever:
@@ -212,7 +234,7 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
             io::ErrorKind::PermissionDenied,
             format!(
                 "trace file is not owned by the current user: {}",
-                path.display()
+                escape_untrusted_path(path)
             ),
         ));
     }
@@ -222,7 +244,7 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
             io::ErrorKind::PermissionDenied,
             format!(
                 "trace file permissions must be 0600, found {mode:03o}: {}",
-                path.display()
+                escape_untrusted_path(path)
             ),
         ));
     }
@@ -231,7 +253,10 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
     if metadata.nlink() != 1 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            format!("trace file has more than one hard link: {}", path.display()),
+            format!(
+                "trace file has more than one hard link: {}",
+                escape_untrusted_path(path)
+            ),
         ));
     }
     let fd = file.as_raw_fd();
@@ -241,7 +266,7 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
             error.kind(),
             format!(
                 "cannot remove allow ACL entries from trace file {}: {error}",
-                path.display()
+                escape_untrusted_path(path)
             ),
         )
     })?;

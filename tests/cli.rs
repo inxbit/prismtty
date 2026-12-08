@@ -3344,7 +3344,7 @@ fn profiles_d_override_of_a_builtin_warns_on_stderr() {
         .write_stdin("router up\n");
 
     cmd.assert().success().stderr(predicate::str::contains(
-        "user profile 'cisco' from profiles.d overrides the built-in",
+        "/profiles.d/cisco.yml overrides the built-in",
     ));
 }
 
@@ -4268,7 +4268,10 @@ fn a_refused_configuration_is_not_reported_as_a_rule_that_failed_to_compile() {
     assert!(!output.status.success(), "{output:?}");
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
-        "prismtty: rule 1 references capture '1' that does not exist\n"
+        format!(
+            "prismtty: in {}: rule 1 references capture '1' that does not exist\n",
+            missing_capture.display()
+        )
     );
 
     isolated("prismtty", temp.path())
