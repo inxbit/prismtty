@@ -84,17 +84,19 @@ All notable changes to PrismTTY are documented here.
   Version 1.6.11 has these bugs (measured); older versions were not checked.
 - The errors about starting the command and about the runtime directory
   still wrote the path as it is, so a line feed in it started a second
-  `prismtty:` line: in the name of the current directory, which the path of
-  a relative command such as `./missing` starts with, or in
-  `PRISMTTY_RUNTIME_DIR` with `prismtty --reload`. The path in these errors
-  is now escaped and shown the same way. The notice of a session that cannot
+  `prismtty:` line: for example in the name of the current directory, which
+  the path of a relative command such as `./missing` starts with, in the
+  name of the command itself, or in `PRISMTTY_RUNTIME_DIR` with `prismtty
+  --reload`. The path of the command and of the directory in these errors is
+  now escaped and shown the same way. The notice of a session that cannot
   use its runtime directory escaped the path already; it now also cuts one
   longer than 4096 characters.
 - A line feed in the name of a `profiles.d` profile in an inheritance cycle
   started a second `prismtty:` line in `cyclic profile inheritance: a -> NAME
   -> a`. Each name in that message, also in the library's
   `ConfigError::CyclicProfileInheritance`, is now cut to its first and last
-  100 characters and escaped, as an unknown profile name is.
+  100 characters and escaped, as an unknown profile name is. Version 1.6.11
+  has this bug and the one above (measured).
 
 ### Documentation
 
