@@ -2905,6 +2905,27 @@ fn filters_write_a_question_mark_where_a_removal_would_join_a_character() {
     }
 }
 
+// glibc reads a codeset by its letters and digits alone, so under
+// `LC_ALL=en_US.UTF_8` programs work in UTF-8. PrismTTY reads it as UTF-8
+// too, and removing the OSC writes the `?` that keeps `E2 80` and `AE` from
+// making U+202E.
+#[test]
+fn a_utf8_codeset_spelled_with_an_underscore_is_read_as_utf8() {
+    let config = config_that_paints_up_green();
+    let input = b"x\xe2\x80\x1b]0;t\x07\xaey\n";
+    let expected = b"x\xe2\x80?\xaey\n";
+    let output = filter_with_locale(
+        config.path(),
+        &["--sanitize"],
+        &[("LC_ALL", "en_US.UTF_8")],
+        input,
+    );
+    assert!(
+        output == expected,
+        "got {output:02x?}\n want {expected:02x?}"
+    );
+}
+
 // Profile detection reads the text the terminal shows: in a UTF-8 locale the
 // bytes after a raw `9B` or `9D` are text, so JUNOS there selects the juniper
 // profile; outside one they are inside a control and select nothing.

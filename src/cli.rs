@@ -369,7 +369,11 @@ fn stdin_mode_interactive_highlighting(stdout_is_terminal: bool) -> bool {
 /// `LC_CTYPE` and `LANG` that is set and not empty decides, in POSIX order,
 /// and its codeset must be UTF-8: the part after the `.` (`en_US.UTF-8`,
 /// `C.utf8`), or the whole value when it has none (`LC_CTYPE=UTF-8` on
-/// macOS). No locale at all is not a UTF-8 one.
+/// macOS). After a language other than `C` and `POSIX`, an ASCII character
+/// of the codeset that is no letter or digit does not count, as in glibc
+/// (`en_US.UTF_8`); `C.UTF_8` and `UTF_8` alone, which glibc 2.39 reads as
+/// ASCII, are not UTF-8. A character that is not ASCII counts. No locale at
+/// all is not a UTF-8 one.
 fn locale_reads_utf8(
     lc_all: Option<OsString>,
     lc_ctype: Option<OsString>,
@@ -384,10 +388,20 @@ fn locale_reads_utf8(
     };
     let locale = locale.to_string_lossy();
     let without_modifier = locale.split('@').next().unwrap_or_default();
-    let codeset = without_modifier
+    let (language, codeset) = without_modifier
         .split_once('.')
-        .map_or(without_modifier, |(_, codeset)| codeset);
-    codeset.eq_ignore_ascii_case("utf-8") || codeset.eq_ignore_ascii_case("utf8")
+        .unwrap_or(("", without_modifier));
+    if language.is_empty()
+        || language.eq_ignore_ascii_case("C")
+        || language.eq_ignore_ascii_case("POSIX")
+    {
+        return codeset.eq_ignore_ascii_case("utf-8") || codeset.eq_ignore_ascii_case("utf8");
+    }
+    let codeset: String = codeset
+        .chars()
+        .filter(|c| !c.is_ascii() || c.is_ascii_alphanumeric())
+        .collect();
+    codeset.eq_ignore_ascii_case("utf8")
 }
 
 #[cfg(test)]
@@ -458,6 +472,44 @@ mod tests {
         assert!(reads(Some(""), Some("UTF-8"), Some("C")));
         assert!(!reads(None, Some("C"), Some("en_US.UTF-8")));
         assert!(reads(Some("en_US.UTF-8"), Some("C"), Some("C")));
+    }
+
+    // Expected values are what glibc 2.39 reads (`LC_ALL=<value> locale
+    // charmap` on Ubuntu 24.04) unless a comment says otherwise.
+    #[test]
+    fn locale_reads_utf8_reads_the_codeset_spellings_glibc_reads() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let cases: &[(&[u8], bool)] = &[
+            (b"en_US.UTF_8", true),
+            (b"en_US.utf_8", true),
+            (b"en_US.U.T.F-8", true),
+            (b"en_US.UTF8x", false),
+            // glibc reads these as ASCII: the lenient reading is not for
+            // `C` and `POSIX`, nor for a value that is the codeset alone.
+            (b"C.UTF_8", false),
+            (b"C.utf_8", false),
+            (b"C.U.T.F-8", false),
+            (b"UTF_8", false),
+            // Not measured, decided by the same rule: `POSIX` is read like
+            // `C`, and `utf.8` has the language `utf` and the codeset `8`.
+            (b"POSIX.UTF_8", false),
+            (b"utf.8", false),
+            (b"en_US.UTF-16", false),
+            (b"en_US.utf-8-sig", false),
+            // A byte that is not UTF-8 is not dropped like punctuation.
+            (b"en_US.UTF-8\xff", false),
+        ];
+        let wrong: Vec<_> = cases
+            .iter()
+            .filter(|&&(locale, utf8)| {
+                super::locale_reads_utf8(Some(OsString::from_vec(locale.to_vec())), None, None)
+                    != utf8
+            })
+            .map(|(locale, _)| String::from_utf8_lossy(locale))
+            .collect();
+        assert!(wrong.is_empty(), "read wrongly: {wrong:?}");
     }
 
     #[test]

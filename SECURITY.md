@@ -90,9 +90,12 @@ examples that preserve only the token shape needed to reproduce the issue.
 - Whether the terminal reads UTF-8 is inferred once, at startup, from the
   text of the locale variables: the first of `LC_ALL`, `LC_CTYPE` and `LANG`
   that is set and not empty must name the UTF-8 codeset (`en_US.UTF-8`,
-  `C.utf8`, or `UTF-8` alone). PrismTTY does not check that the locale exists
-  or that the terminal really reads UTF-8: `bogus.UTF-8` counts, and a
-  nonempty `LC_ALL=C` in front of a UTF-8 `LANG` does not.
+  `C.utf8`, or `UTF-8` alone). After a language other than `C` and `POSIX`,
+  an ASCII character of the codeset that is no letter or digit is ignored, as
+  in glibc (`en_US.UTF_8`); `C.UTF_8`, which glibc reads as ASCII, is not
+  UTF-8. PrismTTY does not check that the locale exists or that the terminal
+  really reads UTF-8: `bogus.UTF-8` counts, and a nonempty `LC_ALL=C` in
+  front of a UTF-8 `LANG` does not.
 - In a UTF-8 locale an isolated invalid raw byte in ordinary text, a byte
   from 80 to 9F that is not part of a UTF-8 character, is text in every mode,
   as it is on a terminal that reads UTF-8: it opens and ends no control, and

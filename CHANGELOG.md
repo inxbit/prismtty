@@ -24,6 +24,19 @@ All notable changes to PrismTTY are documented here.
   live reload off as well: set an absolute path. Both READMEs now say the
   path must be absolute. 1.6.11 has the bug (run on macOS); older versions
   were not run.
+- A locale whose codeset spells UTF-8 with other punctuation, such as
+  `LC_ALL=en_US.UTF_8` or `en_US.U.T.F-8`, was read as an 8-bit one, although
+  glibc ignores all but the letters and digits of a codeset and runs programs
+  in UTF-8 there. Under `--sanitize`, removing the OSC title from
+  `x E2 80 <OSC> AE y` joined the two halves into U+202E, the right-to-left
+  override, and a stray raw `9F` in the text withheld the rest of the output.
+  After a language other than `C` and `POSIX`, the codeset is now compared as
+  glibc compares it, so these read as UTF-8; a byte that is not ASCII still
+  makes the codeset another one. `C.UTF_8` and `UTF_8` alone, which glibc
+  2.39 reads as ASCII, are read as 8-bit as before, so a raw C1 control is
+  still removed there. 1.6.11 has the bug (run on macOS); 1.3.2 to 1.6.10
+  read the codeset the same way (from the source, not run) and have no guard
+  against the join.
 
 ### Documentation
 
