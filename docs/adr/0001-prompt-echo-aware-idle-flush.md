@@ -79,3 +79,27 @@ Noninteractive streams now take the same bounded wait. The read loop polls the d
 - **Noninteractive output now depends on timing, but only its colors.** A token whose halves arrive more than 250 ms apart is drawn as two spans in a file too, each matched on its own, so a span can lose its color or get a wrong one (`192.0.2.1` colored inside `192.0.2.14`; `connected` colored as good after a lone `not`). A release adds, drops and reorders no byte; with no rule matching the output is what it was before. Regular-file input is always readable, so it never takes the wait and comes out as before.
 - **A tail drawn on quiet keeps the rules in force when it is drawn.** A profile that the read completing it selects, at a line end mid-stream or at the end of the input, and a reload requested during the wait apply only from that read on, as on a terminal. The profile selected is the same; only the colors of the drawn tail differ.
 - Guards: `noninteractive_stream_draws_a_held_tail_once_the_source_is_quiet` (red before this change), `noninteractive_stream_colors_a_cut_address_whole_while_output_flows`, `noninteractive_holdback_flush_keeps_every_byte_at_every_cut`, the two pipe tests in `tests/cli.rs` that answer a prompt only once they see it (red before this change), and `reload_works_at_the_lowest_descriptor_limit_that_registers_it` in `tests/pty_signals.rs`, red while the release holds a descriptor taken after live reload registers and, on macOS, one taken before.
+
+## Amendment 5: a read that ends while output waits (2026-12-07)
+
+The triggers above judge a read by its shape: a visible line that ends like a prompt arms the prompt-echo passthrough, and what follows on that line is taken for typed echo and passed through plain. Bulk output cut by a read has the same shape. `eth0 is up #`, `a >`, `cost $`, a line that starts with `% ` and `cpu%` all end a read like a prompt when the read boundary falls there (every 1 KiB of a wrapped command's output on macOS), and the rest of the line then lost its colors. Addresses had a matching gap: a run cut right after its first colon (`2001:`) is not held, so that `Password:` and `Select 1:` are drawn at once, and a port after a bracketed address is matched only together with the brackets.
+
+Shape cannot tell the two apart; `FGT-LAB-01 # ` is a real prompt. What differs is what happens next. A prompt is the last thing a program writes before it waits for input, so nothing waits after the read that holds it. A read that cut bulk output ended where a read had to end, and the rest is already in the kernel buffer.
+
+The read loop now asks that question once per read: a zero-timeout `poll` for input on the descriptor it reads from, right after the read and before the push, never on a regular file. The answer is handed to the highlighter for that one push. While output waits:
+
+- the end of the read does not arm the passthrough by shape;
+- a read that ends in what looks like a prompt and a typed command is put back into `pending`, at most 512 bytes, and judged again with the next read, which the poll has just shown is ready;
+- an address that ends in its first colon is held like any other address, and a bracketed address with its port is held from the `[`, unless the `[` is glued to a word.
+
+When nothing waits, every path is the one described above.
+
+### Consequences
+
+- **No new wait for a prompt or a typed key.** Nothing is held unless the poll found data ready, so the next read follows at once. What a hold leaves at the end of a burst is released by the existing triggers, the 250 ms holdback, or the end of input. One case does wait where it did not: when a line that is not armed because output waited ends its burst in the middle of a word, that last word is held by the ordinary 250 ms rule for program output, where it used to be passed through at once as typed echo.
+- **A held chunk is seen twice by the layout-mode guard.** It is therefore held only when all its controls change nothing when seen twice: text, and controls on the table as inert that do not save the cursor. A line with any other control keeps the old behavior.
+- **Type-ahead and paste.** When the echo of a typed-ahead or pasted command arrives in the same burst as its output, the prompt in front of it is not armed, and the command gets output colors, as it already did when one read held the prompt, the command and its line end.
+- **A closed source can read as waiting.** macOS reports a pipe or PTY whose writer is gone as readable. The read that follows returns the end of input at once, so a held last partial line is drawn by `finish`.
+- **Regular files are unchanged.** A file always polls ready, so it is never asked, and its output does not depend on where its reads end any more than before.
+- **Accepted limitation.** A line whose rest has not arrived when the read ends (a slow link, a program that pauses inside a line) is judged as before.
+- Guards: `a_line_cut_after_text_shaped_like_a_prompt_is_drawn_as_in_one_read_while_output_waits`, `an_address_cut_after_its_first_colon_is_colored_whole_while_output_waits`, `a_bracketed_address_and_its_port_are_colored_as_in_one_read` (red before this change), and `a_prompt_and_the_keys_typed_at_it_are_drawn_with_their_own_read_when_no_output_waits`, `a_prompt_read_while_its_typed_keys_wait_is_drawn_by_the_first_key`, `the_text_of_a_line_cut_in_two_reads_never_changes`, `a_read_held_while_output_waits_leaves_the_layout_modes_as_one_read`.
