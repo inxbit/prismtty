@@ -556,6 +556,9 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     let mut input_bytes = 0usize;
     let mut buffer = [0_u8; 8192];
     let mut chunk_filter = ChunkFilterState::default();
+    // A regular file always reads as waiting, so its reads are not asked:
+    // its output does not depend on where its reads end any more than before.
+    let waiting_fd = input.idle_fd.filter(|fd| !is_regular_file(*fd));
     let read = read_retrying_eintr(&mut reader, &mut buffer)?;
     if read == 0 {
         // An input that ends before its first byte is still a run: the
@@ -615,6 +618,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         );
     }
     prepare_layout_state(&mut session, &chunk_filter, &first_chunk);
+    session.streaming.set_output_waits(output_waits(waiting_fd));
     session.push(writer, &trace, &first_chunk)?;
     if let Some(reason) = should_flush_input_echo(
         input.interactive,
@@ -749,6 +753,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             }
         }
         prepare_layout_state(&mut session, &chunk_filter, &chunk);
+        session.streaming.set_output_waits(output_waits(waiting_fd));
         session.push(writer, &trace, &chunk)?;
         if let Some(reason) = should_flush_input_echo(
             input.interactive,
@@ -1701,6 +1706,36 @@ fn poll_idle(pty_fd: Option<RawFd>, error_is_idle: bool) -> bool {
     }
 }
 
+/// Whether more of the source can be read at once: the read before ended
+/// where a read had to end (its size, or a write still on its way), not
+/// where the program stopped writing. A closed source can read as waiting
+/// (macOS reports its end that way); the read that follows then ends the
+/// stream at once. False with no descriptor.
+fn output_waits(fd: Option<RawFd>) -> bool {
+    let Some(fd) = fd else {
+        return false;
+    };
+    let mut poll_fd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `poll_fd` is one valid, initialized entry; `poll` only reads
+    // `fd`/`events` and writes `revents`. The zero timeout makes it nonblocking.
+    let ready = unsafe { libc::poll(&mut poll_fd, 1, 0) };
+    ready > 0 && poll_fd.revents & libc::POLLIN != 0
+}
+
+fn is_regular_file(fd: RawFd) -> bool {
+    let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+    // SAFETY: `fstat` writes a whole `stat` to the pointer it is given, which
+    // points at room for one, and reads it only when the call succeeded.
+    unsafe {
+        libc::fstat(fd, stat.as_mut_ptr()) == 0
+            && stat.assume_init().st_mode & libc::S_IFMT == libc::S_IFREG
+    }
+}
+
 /// Waits up to `timeout` for input on `fd` and reports whether none arrived (a
 /// clean `poll == 0`). Readable data, a hangup and errors all return false at
 /// once so the next read handles them; with no descriptor there is nothing to
@@ -2565,6 +2600,459 @@ mod tests {
                 } else {
                     assert_eq!(super::strip_ansi(&output), input, "cut at {cut}");
                 }
+            }
+        }
+    }
+
+    /// What the stream writes with `profile`, in true color, when it reads
+    /// from a pipe, as a wrapped command's output is read from its terminal:
+    /// read `n` returns exactly `reads[n]`. When `waiting[n]` is true, the
+    /// bytes of read `n + 1` are already in the pipe when read `n` returns;
+    /// otherwise they are written only when the stream asks for that read.
+    /// When it is true for the last read, the pipe is closed by then.
+    /// Entry `n` is what the stream wrote after read `n` and before the next
+    /// one, and the last entry is what it wrote at the end of input. The
+    /// source is never quiet for the holdback.
+    fn stream_writes_over_a_pipe(
+        profile: &str,
+        reads: &[&[u8]],
+        waiting: &[bool],
+        interactive: bool,
+    ) -> Vec<Vec<u8>> {
+        use std::cell::{Cell, RefCell};
+        use std::io::{Read, Write};
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        use std::rc::Rc;
+
+        struct PipeReads {
+            reads: Vec<Vec<u8>>,
+            waiting: Vec<bool>,
+            written: usize,
+            pipe: Option<std::fs::File>,
+            source: std::fs::File,
+            made: Rc<Cell<usize>>,
+        }
+        impl Read for PipeReads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let index = self.made.get();
+                self.made.set(index + 1);
+                let Some(len) = self.reads.get(index).map(Vec::len) else {
+                    return Ok(0);
+                };
+                let ahead = if self.waiting.get(index) == Some(&true) {
+                    index + 1
+                } else {
+                    index
+                };
+                while self.written <= ahead.min(self.reads.len() - 1) {
+                    let pipe = self.pipe.as_mut().expect("pipe open");
+                    pipe.write_all(&self.reads[self.written])?;
+                    self.written += 1;
+                }
+                if ahead == self.reads.len() {
+                    self.pipe = None;
+                }
+                self.source.read_exact(&mut buf[..len])?;
+                Ok(len)
+            }
+        }
+        struct Writes(Rc<RefCell<Vec<Vec<u8>>>>, Rc<Cell<usize>>);
+        impl Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut()[self.1.get() - 1].extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut fds = [0; 2];
+        // SAFETY: `fds` has room for the two descriptors `pipe` writes, and
+        // each of them is owned by exactly one `OwnedFd` from here on. They
+        // are closed on exec, so a child that another test starts does not
+        // keep the pipe open.
+        let (source, pipe) = unsafe {
+            assert_eq!(nix::libc::pipe(fds.as_mut_ptr()), 0, "pipe");
+            for fd in fds {
+                assert_eq!(
+                    nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC),
+                    0,
+                    "FD_CLOEXEC"
+                );
+            }
+            (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+        };
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            profiles: vec![profile.to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            force_rgb: true,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let source_fd = source.as_raw_fd();
+        let input = super::InputSource {
+            interactive,
+            pty_fd: interactive.then_some(source_fd),
+            idle_fd: Some(source_fd),
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let made = Rc::new(Cell::new(0));
+        let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
+        let reader = PipeReads {
+            reads: reads.iter().map(|read| read.to_vec()).collect(),
+            waiting: waiting.to_vec(),
+            written: 0,
+            pipe: Some(std::fs::File::from(pipe)),
+            source: std::fs::File::from(source),
+            made: made.clone(),
+        };
+        let mut writer = Writes(writes.clone(), made);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let prepared = super::prepare_session(&options, interactive).expect("session prepares");
+        super::highlight_stream(reader, &mut writer, prepared, input, None, trace, None)
+            .expect("highlight_stream succeeds");
+        writes.take()
+    }
+
+    /// The cuts of `line` into two reads, with the second already waiting
+    /// when the first returns, at which the stream draws the line otherwise
+    /// than in one read.
+    fn cuts_unlike_one_read_while_output_waits(
+        profile: &str,
+        line: &[u8],
+        interactive: bool,
+        waiting: bool,
+    ) -> Vec<usize> {
+        let whole = stream_writes_over_a_pipe(profile, &[line], &[], interactive).concat();
+        (1..line.len())
+            .filter(|&cut| {
+                let (first, second) = line.split_at(cut);
+                stream_writes_over_a_pipe(profile, &[first, second], &[waiting], interactive)
+                    .concat()
+                    != whole
+            })
+            .collect()
+    }
+
+    const ADDRESS: &[u8] = b"\x1b[38;2;0;255;255m";
+    const MAC: &[u8] = b"\x1b[38;2;255;154;255m";
+    const PORT: &[u8] = b"\x1b[38;2;0;255;192m";
+
+    // On a terminal, a read can end after text that only looks like a prompt:
+    // `up #`, `a >` or `cost $` inside a line, a line that starts with `% `,
+    // or a name and a `%` (`cpu%idle`, `/caf%c3%a9`). When the rest of the
+    // line is already waiting to be read, that text is not taken for a
+    // prompt nor the rest for a typed command, and the line is drawn as in
+    // one read.
+    #[test]
+    fn a_line_cut_after_text_shaped_like_a_prompt_is_drawn_as_in_one_read_while_output_waits() {
+        let mut unlike = Vec::new();
+        for line in [
+            "eth0 is up # peer 192.0.2.1 down\n",
+            "a > b via 192.0.2.1 down\n",
+            "cost $ 5 to 192.0.2.1 down\n",
+            "% Invalid input detected at '^' marker on 192.0.2.1 down\n",
+            "cpu%idle 3 on 192.0.2.1 down\n",
+            "GET /caf%c3%a9/menu from 192.0.2.1 down\n",
+            "GET /caf%C3%A9/menu from 192.0.2.1 down\n",
+        ] {
+            let whole =
+                stream_writes_over_a_pipe("generic", &[line.as_bytes()], &[], true).concat();
+            assert!(
+                contains_bytes(&whole, &[ADDRESS, b"192.0.2.1"].concat()),
+                "one read colors the address: {:?}",
+                String::from_utf8_lossy(&whole)
+            );
+            let cuts =
+                cuts_unlike_one_read_while_output_waits("generic", line.as_bytes(), true, true);
+            if !cuts.is_empty() {
+                unlike.push((line, cuts));
+            }
+        }
+        assert_eq!(unlike, []);
+    }
+
+    // A prompt is drawn with its own read when no more output waits, and so
+    // is each key typed at it: nothing is held for output that has not come.
+    // (Keys typed at a prompt that is not taken for one, such as `2024% `,
+    // are drawn by the read loop's echo flush, which needs what was typed.)
+    #[test]
+    fn a_prompt_and_the_keys_typed_at_it_are_drawn_with_their_own_read_when_no_output_waits() {
+        for prompt in [
+            b"router#".as_slice(),
+            b"router> ",
+            b"user@host:~$ ",
+            b"% ",
+            b"host%",
+        ] {
+            let reads = [b"ok\r\n".as_slice(), prompt, b"s", b"h", b" 2001:"];
+            let writes = stream_writes_over_a_pipe("generic", &reads, &[false; 4], true);
+            for (index, read) in reads.iter().enumerate().skip(1) {
+                assert_eq!(
+                    super::strip_ansi(&writes[index]),
+                    *read,
+                    "read {index} after {:?}",
+                    String::from_utf8_lossy(prompt)
+                );
+            }
+        }
+        for interactive in [true, false] {
+            for prompt in [
+                b"Password:".as_slice(),
+                b"Username: ",
+                b"2024% ",
+                b" --More-- ",
+                b"Select 1:",
+                b"[2001:db8::1]:",
+            ] {
+                let writes = stream_writes_over_a_pipe(
+                    "generic",
+                    &[b"ok\r\n", prompt],
+                    &[false],
+                    interactive,
+                );
+                assert_eq!(
+                    super::strip_ansi(&writes[1]),
+                    prompt,
+                    "interactive {interactive}"
+                );
+            }
+        }
+    }
+
+    // A prompt read while the keys typed at it already wait to be read is
+    // drawn with them, by the read of the first key, as when nothing waits,
+    // and the next key is drawn with its own read.
+    #[test]
+    fn a_prompt_read_while_its_typed_keys_wait_is_drawn_by_the_first_key() {
+        for reads in [
+            [b"ok\r\n".as_slice(), b"router#", b"s", b"h"],
+            [b"ok\r\n", b"user@host:~$ ", b"l", b"s"],
+            [b"ok\r\n", b"FGT-LAB-01 ", b"# get system", b" "],
+        ] {
+            let calm = stream_writes_over_a_pipe("generic", &reads, &[false; 3], true);
+            let busy = stream_writes_over_a_pipe("generic", &reads, &[false, true, false], true);
+            assert_eq!(busy.concat(), calm.concat());
+            assert_eq!(
+                super::strip_ansi(&busy[1..=2].concat()),
+                [reads[1], reads[2]].concat()
+            );
+            assert_eq!(busy[3], calm[3]);
+            assert_eq!(super::strip_ansi(&busy[3]), reads[3]);
+        }
+    }
+
+    // Wherever a read cuts these lines, or none does, and whether or not the
+    // rest waits (for the last read: whether the closed source reads as
+    // waiting), the text written is the text read.
+    #[test]
+    fn the_text_of_a_line_cut_in_two_reads_never_changes() {
+        for (profile, line) in [
+            ("generic", b"eth0 is up # peer 192.0.2.1 down\n".as_slice()),
+            (
+                "generic",
+                b"% Invalid input detected at '^' marker on 192.0.2.1 down\n",
+            ),
+            ("generic", b"GET /caf%C3%A9/menu from 192.0.2.1 down\n"),
+            (
+                "generic",
+                b"nd 2001:db8::1 lladdr 00:00:5e:00:53:01 REACHABLE\n",
+            ),
+            ("linux-unix", b"listen [2001:db8::1]:443 up\n"),
+            (
+                "generic",
+                b"\x1b[44mR1#\x1b[0m show \x1b[1mint\r\r\nnext output here\r\r\nR1#",
+            ),
+        ] {
+            for interactive in [false, true] {
+                for waiting in [false, true] {
+                    for cut in 1..=line.len() {
+                        let (first, second) = line.split_at(cut);
+                        let reads = [first, second];
+                        let reads = if second.is_empty() {
+                            &reads[..1]
+                        } else {
+                            &reads[..]
+                        };
+                        let writes = stream_writes_over_a_pipe(
+                            profile,
+                            reads,
+                            &[waiting, waiting],
+                            interactive,
+                        );
+                        assert_eq!(
+                            super::strip_ansi(&writes.concat()),
+                            super::strip_ansi(line),
+                            "cut {cut}, interactive {interactive}, waiting {waiting}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A redraw that comes in two writes, the second already waiting when the
+    // first is read (an ambiguous Tab completion's candidates and prompt
+    // line, a history recall's backspaces and recalled line): wherever the
+    // reads cut it, the text is the same as when nothing waits, and all that
+    // is drawn by the end of the last read when nothing waits, the idle
+    // flushes included, is drawn by then too.
+    #[test]
+    fn a_redraw_cut_in_two_reads_is_drawn_by_its_last_read_while_output_waits() {
+        for (before, redraw) in [
+            (
+                b"N9K-LAB-01# show version\r\nok\r\nN9K-LAB-01# sh lo".as_slice(),
+                b"\x1b[22D\x1b[J\rN9K-LAB-01# sh lo\r\nlocator-led   logging       login\r\n\x1b[J\rN9K-LAB-01# sh lo"
+                    .as_slice(),
+            ),
+            (
+                b"$ vault ",
+                b"\x08\x08\x08\x08\x08\x08vault login -method=userpass username=operator",
+            ),
+        ] {
+            for cut in 1..redraw.len() {
+                let (first, second) = redraw.split_at(cut);
+                let reads = [before, first, second];
+                let calm = stream_writes_over_a_pipe("generic", &reads, &[false, false], true);
+                let busy = stream_writes_over_a_pipe("generic", &reads, &[false, true], true);
+                let drawn = |writes: &[Vec<u8>]| super::strip_ansi(&writes[..reads.len()].concat());
+                assert_eq!(
+                    super::strip_ansi(&busy.concat()),
+                    super::strip_ansi(&calm.concat()),
+                    "cut {cut}"
+                );
+                assert!(
+                    drawn(&busy).len() >= drawn(&calm).len(),
+                    "cut {cut}: {:?} against {:?}",
+                    String::from_utf8_lossy(&drawn(&busy)),
+                    String::from_utf8_lossy(&drawn(&calm))
+                );
+            }
+        }
+    }
+
+    // A source that reads as waiting when it is only closed (a pipe on macOS)
+    // holds a line that looks like a prompt and a command for a read that
+    // ends the input, and the line is drawn at the end of input.
+    #[test]
+    fn a_line_held_for_a_closed_source_is_drawn_at_the_end_of_input() {
+        let writes =
+            stream_writes_over_a_pipe("generic", &[b"ok\r\n", b"router# sh"], &[false, true], true);
+        assert_eq!(super::strip_ansi(&writes.concat()), b"ok\r\nrouter# sh");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (
+                writes[1].as_slice(),
+                super::strip_ansi(&writes[2]).as_slice()
+            ),
+            (b"".as_slice(), b"router# sh".as_slice())
+        );
+    }
+
+    // What is held for output that waits is bounded: a line that still looks
+    // like a prompt and a typed command after 512 bytes is drawn as before,
+    // and what is held is drawn at the end of input.
+    #[test]
+    fn a_line_held_while_output_waits_is_bounded_and_drawn_at_the_end() {
+        let long = [b"a # ".as_slice(), &[b'b'; 600]].concat();
+        let writes = stream_writes_over_a_pipe("generic", &[&long, b"c"], &[true], true);
+        assert_eq!(super::strip_ansi(&writes[0]), long);
+        let writes = stream_writes_over_a_pipe("generic", &[b"a # b", b"c"], &[true], true);
+        assert_eq!(super::strip_ansi(&writes.concat()), b"a # bc");
+    }
+
+    // A read can end right after the first colon of an address. When the
+    // rest is already waiting to be read, the address is held for it and
+    // colored whole, to a file as on a terminal.
+    #[test]
+    fn an_address_cut_after_its_first_colon_is_colored_whole_while_output_waits() {
+        let line = b"nd 2001:db8::1 lladdr 00:00:5e:00:53:01 REACHABLE\n";
+        let mut unlike = Vec::new();
+        for interactive in [false, true] {
+            let whole = stream_writes_over_a_pipe("generic", &[line], &[], interactive).concat();
+            assert!(
+                contains_bytes(&whole, &[ADDRESS, b"2001:db8::1"].concat())
+                    && contains_bytes(&whole, &[MAC, b"00:00:5e:00:53:01"].concat()),
+                "one read colors both addresses: {:?}",
+                String::from_utf8_lossy(&whole)
+            );
+            unlike.push((
+                interactive,
+                cuts_unlike_one_read_while_output_waits("generic", line, interactive, true),
+            ));
+        }
+        assert_eq!(unlike, [(false, vec![]), (true, vec![])]);
+    }
+
+    // A port after a bracketed address is matched with the brackets and the
+    // address, so while more output waits they are held with it: a read that
+    // ends anywhere from the `[` to the port, such as after `[2001:db8::1]:4`,
+    // draws the port in its color with the next read. When no output waits,
+    // what arrived is drawn as before (from `[` up to the end of the port,
+    // the port stays plain), so a file reads as before.
+    #[test]
+    fn a_bracketed_address_and_its_port_are_colored_as_in_one_read() {
+        let line = b"listen [2001:db8::1]:443 up\n";
+        let mut unlike = Vec::new();
+        for interactive in [false, true] {
+            let whole = stream_writes_over_a_pipe("linux-unix", &[line], &[], interactive).concat();
+            assert!(
+                contains_bytes(&whole, &[PORT, b":443"].concat()),
+                "one read colors the port: {:?}",
+                String::from_utf8_lossy(&whole)
+            );
+            for waiting in [true, false] {
+                unlike.push((
+                    interactive,
+                    waiting,
+                    cuts_unlike_one_read_while_output_waits(
+                        "linux-unix",
+                        line,
+                        interactive,
+                        waiting,
+                    ),
+                ));
+            }
+        }
+        let drawn_at_once: Vec<usize> =
+            (b"listen [".len()..=b"listen [2001:db8::1]:443".len()).collect();
+        assert_eq!(
+            unlike,
+            [
+                (false, true, vec![]),
+                (false, false, drawn_at_once.clone()),
+                (true, true, vec![]),
+                (true, false, drawn_at_once),
+            ]
+        );
+
+        // A `[` glued to a word is not held: the port rule looks at what
+        // stands before the `[`, and one read leaves these ports plain.
+        for glued in [
+            &b"Dec  7 10:00:01 mx postfix/smtpd[4242]: connect from unknown[192.0.2.9]:51000 up\n"
+                [..],
+            b"x[2001:db8::1]:443 up\n",
+        ] {
+            for interactive in [false, true] {
+                let whole =
+                    stream_writes_over_a_pipe("linux-unix", &[glued], &[], interactive).concat();
+                assert!(
+                    !contains_bytes(&whole, PORT),
+                    "one read leaves the port plain: {:?}",
+                    String::from_utf8_lossy(&whole)
+                );
+                assert_eq!(
+                    cuts_unlike_one_read_while_output_waits("linux-unix", glued, interactive, true),
+                    Vec::<usize>::new(),
+                    "{:?}, interactive {interactive}",
+                    String::from_utf8_lossy(glued)
+                );
             }
         }
     }

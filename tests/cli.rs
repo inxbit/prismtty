@@ -442,6 +442,153 @@ fn wrapped_command_draws_a_held_prompt_on_a_pipe_once_its_output_is_quiet() {
     assert_eq!(output, b"Choice 1:2:\nx\n");
 }
 
+/// Runs prismtty in stdin mode with `args` in a scratch home, its stdin a pipe
+/// that holds all of `input` before it starts, so that its first read takes
+/// the first 8 KiB and the rest is already waiting. With `terminal`, its
+/// output goes to a terminal. Returns what it wrote.
+#[cfg(unix)]
+fn stdin_mode_output_of_a_filled_pipe(args: &[&str], input: &[u8], terminal: bool) -> Vec<u8> {
+    use std::io::Read;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+    let home = tempfile::tempdir().expect("scratch home");
+    let config = home.path().join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    let mut fds = [0; 2];
+    // SAFETY: `fds` has room for the two descriptors `pipe` writes, and each
+    // of them is owned by exactly one `OwnedFd` from here on. They, and the
+    // terminal's, are closed on exec, so a child that another test starts
+    // does not keep them open.
+    let (read_end, write_end) = unsafe {
+        assert_eq!(libc::pipe(fds.as_mut_ptr()), 0, "pipe");
+        (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))
+    };
+    let pty = nix::pty::openpty(None, None).expect("openpty");
+    for fd in [&read_end, &write_end, &pty.master, &pty.slave] {
+        // SAFETY: `fd` is an open descriptor this function owns.
+        let set = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_SETFD, libc::FD_CLOEXEC) };
+        assert_eq!(set, 0, "FD_CLOEXEC");
+    }
+    let mut write_end = fs::File::from(write_end);
+    write_end.write_all(input).expect("input fits in the pipe");
+    drop(write_end);
+    let mut child = {
+        let mut command = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"));
+        command
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", home.path().join("runtime"))
+            .arg("--config")
+            .arg(&config)
+            .args(args)
+            .stdin(Stdio::from(read_end))
+            .stderr(Stdio::null());
+        if terminal {
+            command.stdout(Stdio::from(pty.slave));
+        } else {
+            command.stdout(Stdio::piped());
+            drop(pty.slave);
+        }
+        command.spawn().expect("prismtty starts")
+    };
+    let mut output = Vec::new();
+    if terminal {
+        let mut master = fs::File::from(pty.master);
+        let mut buffer = [0_u8; 4096];
+        // The terminal ends with an error once prismtty has closed it.
+        while let Ok(read @ 1..) = master.read(&mut buffer) {
+            output.extend_from_slice(&buffer[..read]);
+        }
+    } else {
+        child
+            .stdout
+            .take()
+            .expect("stdout pipe")
+            .read_to_end(&mut output)
+            .expect("output reads");
+    }
+    assert!(child.wait().expect("prismtty exits").success());
+    output
+}
+
+/// `len` bytes of plain lines.
+fn filler_lines(len: usize) -> Vec<u8> {
+    let mut filler = Vec::new();
+    while filler.len() + 80 < len {
+        filler.extend_from_slice(b"a line of plain output that no rule colors\n");
+    }
+    filler.resize(len - 1, b'x');
+    filler.push(b'\n');
+    filler
+}
+
+// On a terminal, a read that ends after text shaped like a prompt in the
+// middle of a line, with the rest of the line already waiting, leaves the
+// rest of the line its colors: the text before is not taken for a prompt nor
+// the rest for a typed command.
+#[test]
+#[cfg(unix)]
+fn stdin_mode_on_a_terminal_colors_a_line_that_a_read_cuts_after_prompt_shaped_text() {
+    let before_cut = b"eth0 is up #";
+    let input = [
+        filler_lines(8192 - before_cut.len()).as_slice(),
+        before_cut,
+        b" peer 192.0.2.1 down\n",
+    ]
+    .concat();
+    let output = stdin_mode_output_of_a_filled_pipe(&["-R", "-p", "generic"], &input, true);
+    let line = output
+        .split(|byte| *byte == b'\n')
+        .find(|line| line.starts_with(b"eth0"))
+        .expect("the line is written");
+    assert!(
+        line.windows(26)
+            .any(|window| window == b"\x1b[38;2;0;255;255m192.0.2.1"),
+        "the address after the cut is plain: {:?}",
+        String::from_utf8_lossy(line)
+    );
+}
+
+// An address that a full read cuts right after its first colon, with the
+// rest already waiting, is colored whole; so is a port after a bracketed
+// address that a read cuts after `:4`.
+#[test]
+#[cfg(unix)]
+fn stdin_mode_colors_an_address_and_a_port_that_a_full_read_cuts() {
+    let mut plain = Vec::new();
+    for (profile, line, cut, color, text) in [
+        (
+            "generic",
+            b"nd 2001:db8::1 up\n".as_slice(),
+            "nd 2001:".len(),
+            b"\x1b[38;2;0;255;255m".as_slice(),
+            b"2001:db8::1".as_slice(),
+        ),
+        (
+            "linux-unix",
+            b"listen [2001:db8::1]:443 up\n",
+            "listen [2001:db8::1]:4".len(),
+            b"\x1b[38;2;0;255;192m",
+            b":443",
+        ),
+    ] {
+        let colored = [color, text].concat();
+        let input = [filler_lines(8192 - cut).as_slice(), line].concat();
+        let output = stdin_mode_output_of_a_filled_pipe(&["-R", "-p", profile], &input, false);
+        if !output
+            .windows(colored.len())
+            .any(|window| window == colored)
+        {
+            let last_line = output[..output.len() - 1]
+                .rsplit(|byte| *byte == b'\n')
+                .next()
+                .unwrap_or_default();
+            plain.push((profile, String::from_utf8_lossy(last_line).into_owned()));
+        }
+    }
+    assert_eq!(plain, []);
+}
+
 #[test]
 fn wrapped_command_can_trace_pty_output_bytes() {
     let trace = tempfile::NamedTempFile::new().expect("trace file");

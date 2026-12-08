@@ -274,14 +274,20 @@ read from a file (`prismtty < log`) never pauses, so its colors do not depend
 on timing.
 Output whose last word is hex digits, dots and colons with a colon before
 the last character, such as `2001:db8:` or `12:34:`, is held like a word,
-even when it is a prompt such as `Choice 1:2:`. A last word whose only colon
-is its last character, such as `Password:` or `Select 1:`, is not held, so
-such prompts appear at once, and an address cut right after its first colon
-is drawn plain or in part. Matches with other punctuation (a bracketed address
-and port, a syslog tag, a prompt) or that span blanks can still lose their
-color where a read ends. On a terminal, a line can also lose its colors from
-one read to its end when what has arrived of it looks like a prompt followed
-by a typed command: text from the start of the line up to a `#`, `>` or `$`,
+even when it is a prompt such as `Choice 1:2:`. A last word of hex digits,
+dots and colons whose only colon is its last character, such as `2001:` or
+the `1:` of `Select 1:`, and a bracketed address with the port after it, such
+as `[2001:db8::1]:4`, are held only when more output is already waiting to be
+read, so a prompt such as `Select 1:` appears at once; when the rest has not
+arrived yet, such an address or port is drawn plain or in part. Matches with other punctuation (a syslog tag, a
+prompt) or that span blanks can still lose their color where a read ends.
+On a terminal, a line can also lose its colors from one read to its end
+when what has arrived of it looks like a prompt followed by a typed command
+and no more output is waiting to be read yet, as over a slow link (when more
+is waiting, such a line is held, at most 512 bytes, and colored with the
+rest, unless it also holds a control that changes a terminal mode or
+setting, saves the cursor, or is not one PrismTTY knows): text from the
+start of the line up to a `#`, `>` or `$`,
 or up to a `%` that follows no number and no IPv6 or MAC address and either
 has a blank after it, or follows a name and has a lowercase letter after it
 or ends what has arrived, then more text, as in `interface Gi0/1 # uplink`,

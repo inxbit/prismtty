@@ -96,6 +96,51 @@ All notable changes to PrismTTY are documented here.
   (measured), nor tmpfs (read from the kernel code). Releases 1.6.4 to 1.6.10
   have the bug (read from their code); earlier releases compared only the
   marker's time.
+- On a terminal, a line lost its colors from where a read ended to its end
+  when what had arrived of it looked like a prompt and a typed command: text
+  before a `#`, `>` or `$` inside a line (`eth0 is up # comment`, `a > b`,
+  `cost $ 5`), a line that starts with `% ` (`% Invalid input detected at '^'
+  marker.`), or a `%` after a name (`cpu%idle`, `/caf%c3%a9`, `/caf%C3%A9`)
+  where a read ended right after it or inside the word after it. A wrapped
+  command's output is read at most 1 KiB at a time on macOS: in a generated
+  table of 2,000 lines of each of these shapes printed by `cat`, 4 to 119
+  lines of each shape were plain after the cut; now 0 to 3 are, over five runs
+  of a release build (the count depends on timing: a debug build on a busy
+  machine showed up to 16). PrismTTY now checks after each read whether more
+  output is already waiting to be read. When it is, the read did not end where
+  the program stopped writing, so the text is not taken for a prompt, and a
+  line that looks like a prompt and a command is held, up to 512 bytes, and
+  drawn with the next read, which follows at once. A prompt is the last thing
+  a program writes before it waits for input, so prompts and typed keys are
+  still drawn at once. A command typed ahead or pasted, which the device
+  echoes in the same burst as its output, can now get output colors, as it
+  already did when one read held the prompt, the command and its line end. A
+  line whose rest has not arrived yet when a read ends, as over a slow link or
+  from a program that pauses inside a line, can still lose its colors, and so
+  can such a line when it also holds a control that changes a terminal mode or
+  setting (such as insert mode), saves the cursor, or is not one PrismTTY
+  knows: it is not held. When piped input ends in the middle of such a line,
+  macOS reports the closed pipe as waiting, so that last line is now colored
+  by the rules at the end of input. Input read from a file is not checked and
+  gives the same output as before. Versions 1.2.5, 1.3.0, 1.3.10 and 1.6.10
+  have the bug (measured); the others were not run.
+- An address cut right after its first colon (`2001:db8::1` cut after `2001:`,
+  or a MAC address cut after `00:`) was drawn plain or in part, and so was a
+  port after a bracketed address cut anywhere from the `[` to the end of the
+  port (`[2001:db8::1]:4` then `43`): the port is matched only together with
+  the brackets and the address. While more output is already waiting to be
+  read, PrismTTY now holds such an address from its start, and a bracketed
+  address with its port from the `[`, up to 512 bytes, and draws them with the
+  next read, after 250 ms of quiet output, or at the end of the input. Printed
+  the same way, 5 of 2,000 such addresses in that table and about 30 of 2,000
+  bracketed ports in a table of their own were plain or in part; now none is,
+  over five runs of a release build. A prompt such as `Password:`, `Select 1:`
+  or `[2001:db8::1]:` is still drawn at once when nothing waits after it, and
+  an address or a port whose rest has not arrived yet when a read ends is
+  still drawn plain or in part. A bracket glued to a word, as in
+  `unknown[192.0.2.9]:51000`, is not held: one read leaves that port plain
+  too. Input read from a file gives the same output as before. Versions 1.2.5,
+  1.3.0, 1.3.10 and 1.6.10 have both (measured); the others were not run.
 
 ### Documentation
 

@@ -239,6 +239,11 @@ pub struct StreamingHighlighter {
     /// The terminal's height and width for the chunk being pushed, set by the
     /// read loop before the push and dropped after it.
     terminal_size: Option<(u16, u16)>,
+    /// True when more output was already waiting to be read when the chunk
+    /// being pushed was read, so the chunk's end is not where the program
+    /// stopped writing. Set by the read loop before the push and dropped
+    /// after it.
+    output_waits: bool,
     /// Terminal modes, followed through the output, that let the cursor go
     /// back to a cell already drawn; see [`LayoutModes`].
     layout_modes: LayoutModes,
@@ -1208,6 +1213,7 @@ impl StreamingHighlighter {
             pending_from_interactive_split: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
+            output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
             alternate_screen: false,
@@ -1233,6 +1239,7 @@ impl StreamingHighlighter {
             pending_from_interactive_split: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
+            output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
             alternate_screen: false,
@@ -1258,6 +1265,7 @@ impl StreamingHighlighter {
             pending_from_interactive_split: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
+            output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
             alternate_screen: false,
@@ -1283,6 +1291,7 @@ impl StreamingHighlighter {
             pending_from_interactive_split: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
+            output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
             alternate_screen: false,
@@ -1386,6 +1395,7 @@ impl StreamingHighlighter {
                 .consume_discarded(chunk.bytes())
             else {
                 self.terminal_size = None;
+                self.output_waits = false;
                 return Vec::new();
             };
             suffix
@@ -1405,6 +1415,7 @@ impl StreamingHighlighter {
         }
         let output = self.push_combined_chunk(chunk);
         self.terminal_size = None;
+        self.output_waits = false;
         output
     }
 
@@ -1439,6 +1450,8 @@ impl StreamingHighlighter {
             if let Some(mut boundary_idx) = find_first_line_boundary(bytes) {
                 let mut output = Vec::new();
                 let mut start = 0;
+                // Only the last line ends where the read ended.
+                let output_waits = std::mem::take(&mut self.output_waits);
 
                 loop {
                     output.extend(
@@ -1454,6 +1467,7 @@ impl StreamingHighlighter {
                     boundary_idx = start + next_boundary;
                 }
 
+                self.output_waits = output_waits;
                 if start < bytes.len() {
                     output.extend(self.push_combined_chunk(AnsiChunk::from_slice(&bytes[start..])));
                 }
@@ -1472,6 +1486,18 @@ impl StreamingHighlighter {
             let Some(prefix_len) =
                 prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
             else {
+                // The read ends in what looks like a prompt and a typed
+                // command. While more output waits, the line goes on in it:
+                // it is held, at most 512 bytes, and judged with the rest.
+                // The next push sees its controls again, so only controls
+                // that change nothing when seen twice are held.
+                if self.output_waits
+                    && combined.bytes().len() <= 512
+                    && seen_twice_changes_no_layout_mode(&combined.tokens)
+                {
+                    self.pending = combined.bytes().to_vec();
+                    return Vec::new();
+                }
                 // A control or character cut off at the end waits for its
                 // rest, as on every other path: written now, it would be cut
                 // again by whatever the next chunk puts before that rest.
@@ -1488,7 +1514,12 @@ impl StreamingHighlighter {
             let mut output = self.emit_prompt_echo_passthrough(prompt.bytes());
             self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
 
-            let split_at = interactive_split_at_chunk(&remainder, false, self.alternate_screen);
+            let split_at = interactive_split_at_chunk(
+                &remainder,
+                false,
+                self.alternate_screen,
+                self.output_waits,
+            );
             let processed = split_prepared_pending(remainder, split_at, &mut self.pending);
             self.pending_from_prompt_echo_remainder = !self.pending.is_empty();
             self.pending_from_interactive_split = false;
@@ -1515,7 +1546,12 @@ impl StreamingHighlighter {
             let mut output = self.emit_prompt_echo_passthrough(prompt.bytes());
             self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
 
-            let split_at = interactive_split_at_chunk(&remainder, false, self.alternate_screen);
+            let split_at = interactive_split_at_chunk(
+                &remainder,
+                false,
+                self.alternate_screen,
+                self.output_waits,
+            );
             let processed = split_prepared_pending(remainder, split_at, &mut self.pending);
             self.pending_from_prompt_echo_remainder = !self.pending.is_empty();
             self.pending_from_interactive_split = false;
@@ -1531,9 +1567,10 @@ impl StreamingHighlighter {
                 &combined,
                 self.prompt_echo_passthrough,
                 self.alternate_screen,
+                self.output_waits,
             )
         } else {
-            streaming_split_at(&combined)
+            streaming_split_at(&combined, self.output_waits)
         };
         let processed = split_prepared_pending(combined, split_at, &mut self.pending);
         self.pending_from_prompt_echo_remainder = false;
@@ -1593,6 +1630,12 @@ impl StreamingHighlighter {
     /// end of the next chunk into the read after it.
     pub(crate) fn set_read_ends_mid_sequence(&mut self, cut: bool) {
         self.read_ends_mid_sequence = cut;
+    }
+
+    /// Tells the highlighter, for the next push only, whether more output was
+    /// already waiting to be read when that chunk was read.
+    pub(crate) fn set_output_waits(&mut self, waits: bool) {
+        self.output_waits = waits;
     }
 
     /// Whether the read loop should pass the terminal's size before pushing
@@ -2073,8 +2116,11 @@ impl StreamingHighlighter {
             return;
         }
 
-        if looks_like_prompt_tail(&self.visible_line_tail)
-            || contains_prompt_echo_in_visible_line(&self.visible_line_tail)
+        // A line that looks like a prompt where the read ended is taken for
+        // one only when no more output waits: a program stopped writing there.
+        if !self.output_waits
+            && (looks_like_prompt_tail(&self.visible_line_tail)
+                || contains_prompt_echo_in_visible_line(&self.visible_line_tail))
         {
             self.prompt_echo_passthrough = true;
         }
@@ -4454,6 +4500,19 @@ fn listed_control(bytes: &[u8]) -> Option<Listed> {
         .map(|entry| entry.listed)
 }
 
+/// Whether [`LayoutModes::observe`] over `tokens` a second time leaves the
+/// modes as the first time did: text only sets the off-table flag, which
+/// stays set, and an inert control changes nothing unless it saves the
+/// cursor.
+fn seen_twice_changes_no_layout_mode(tokens: &[Token]) -> bool {
+    tokens.iter().all(|token| match token {
+        Token::Text(_) => true,
+        Token::Ansi(bytes) => {
+            matches!(listed_control(bytes), Some(Listed::Inert)) && !saves_the_cursor(bytes)
+        }
+    })
+}
+
 /// Whether `bytes`, a control on [`CONTROL_TABLE`], saves the cursor: DECSC
 /// (`ESC 7`) or `CSI s`, taken as SCOSC also while mode 69 makes it set the
 /// margins. The alternate-screen modes are judged where they are followed.
@@ -6018,7 +6077,7 @@ fn chunk_contains_prompt_echo_anywhere(visible: &[u8]) -> bool {
     false
 }
 
-fn streaming_split_at(chunk: &AnsiChunk) -> usize {
+fn streaming_split_at(chunk: &AnsiChunk, output_waits: bool) -> usize {
     let bytes = chunk.bytes();
     if bytes.is_empty() {
         return 0;
@@ -6032,7 +6091,14 @@ fn streaming_split_at(chunk: &AnsiChunk) -> usize {
         return utf8_start;
     }
 
-    if let Some(address_start) = address_tail_start(chunk) {
+    if let Some(open) = output_waits
+        .then(|| bracketed_address_start(chunk))
+        .flatten()
+    {
+        return open;
+    }
+
+    if let Some(address_start) = address_tail_start(chunk, output_waits) {
         return address_start;
     }
 
@@ -6064,7 +6130,9 @@ fn streaming_split_at(chunk: &AnsiChunk) -> usize {
 /// two parts of the address would be matched apart. A colon only at the very
 /// end is not enough (`Password:`, `Select 1:`), so such a prompt is drawn at
 /// once; one with an earlier colon (`Choice 1:2:`) is kept back like a word.
-fn address_tail_start(chunk: &AnsiChunk) -> Option<usize> {
+/// While more output waits, nothing waits for a reader to answer, and a run
+/// that ends in its first colon (`2001:`) is kept back too.
+fn address_tail_start(chunk: &AnsiChunk, output_waits: bool) -> Option<usize> {
     let bytes = chunk.bytes();
     let member = |byte: u8| is_token_continuation(byte) || matches!(byte, b':' | b'%');
     let run = bytes.iter().rev().take_while(|byte| member(**byte)).count();
@@ -6125,7 +6193,8 @@ fn address_tail_start(chunk: &AnsiChunk) -> Option<usize> {
     let colon_before_last = head
         .split_last()
         .is_some_and(|(_, before_last)| before_last.contains(&b':'));
-    (colon_before_last
+    let colon = colon_before_last || (output_waits && head.contains(&b':'));
+    (colon
         && head
             .iter()
             .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
@@ -6135,6 +6204,53 @@ fn address_tail_start(chunk: &AnsiChunk) -> Option<usize> {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
         && prefix.iter().skip(1).all(u8::is_ascii_digit))
     .then_some(start)
+}
+
+/// Where a bracketed address that ends the chunk starts, with the port after
+/// it or the start of one (`[2001:db8::1]:4`), at most 512 bytes back. A
+/// port rule matches the port only after the brackets and the address, so
+/// the three are kept back together for the read that completes them. A `[`
+/// glued to a word (`unknown[192.0.2.9]:51000`) is not kept back: a rule
+/// that looks at what stands before the `[` would no longer see the word,
+/// and would match where one read does not.
+fn bracketed_address_start(chunk: &AnsiChunk) -> Option<usize> {
+    let bytes = chunk.bytes();
+    let window = bytes.len().saturating_sub(512);
+    let open = window + bytes[window..].iter().rposition(|byte| *byte == b'[')?;
+    if open > 0
+        && (bytes[open - 1].is_ascii_alphanumeric()
+            || matches!(bytes[open - 1], b'_' | b'.' | b':' | b'-'))
+        && ansi_token_end_containing(&chunk.tokens, open - 1).is_none()
+    {
+        return None;
+    }
+    let rest = &bytes[open + 1..];
+    let (address, after) = rest.split_at(
+        rest.iter()
+            .position(|byte| *byte == b']')
+            .unwrap_or(rest.len()),
+    );
+    let (head, zone) = address.split_at(
+        address
+            .iter()
+            .position(|byte| *byte == b'%')
+            .unwrap_or(address.len()),
+    );
+    let port = match after {
+        [] | [b']'] => true,
+        [b']', b':', digits @ ..] => digits.iter().all(u8::is_ascii_digit),
+        _ => false,
+    };
+    (port
+        && head
+            .iter()
+            .all(|byte| byte.is_ascii_hexdigit() || matches!(byte, b':' | b'.'))
+        && zone
+            .iter()
+            .skip(1)
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'.' | b'-'))
+        && ansi_token_end_containing(&chunk.tokens, open).is_none())
+    .then_some(open)
 }
 
 #[cfg(test)]
@@ -6256,6 +6372,7 @@ fn interactive_split_at_chunk(
     chunk: &AnsiChunk,
     prompt_echo_passthrough: bool,
     alternate_screen: bool,
+    output_waits: bool,
 ) -> usize {
     if alternate_screen
         || contains_alternate_screen_enable_tokens(&chunk.tokens)
@@ -6264,7 +6381,7 @@ fn interactive_split_at_chunk(
     {
         flushable_pending_len(chunk.bytes())
     } else {
-        streaming_split_at(chunk)
+        streaming_split_at(chunk, output_waits)
     }
 }
 
@@ -9702,7 +9819,7 @@ rules:
             chunk.extend_from_slice(terminator);
             chunk.extend_from_slice(b"tok");
             assert_eq!(
-                super::streaming_split_at(&super::AnsiChunk::from_slice(&chunk)),
+                super::streaming_split_at(&super::AnsiChunk::from_slice(&chunk), false),
                 chunk.len() - 3
             );
 
@@ -9827,6 +9944,32 @@ rules:
         // The idle flush surfaces exactly the tail.
         assert_eq!(super::strip_ansi(&streaming.flush_buffered_echo()), b"log");
         assert!(streaming.finish().is_empty());
+    }
+
+    // A read that ends in what looks like a prompt and a command, while more
+    // output waits, is held, and the layout-mode guard sees it again with the
+    // next read. It is held only when seeing its controls twice is the same
+    // as seeing them once: a cursor save made before insert mode is not, as
+    // the second time it saves the cursor in insert mode.
+    #[test]
+    fn a_read_held_while_output_waits_leaves_the_layout_modes_as_one_read() {
+        let line = "\x1b7\x1b[4heth0 is up # peer 192.0.2.1 down\r\n";
+        let (first, second) = line.split_at(line.find("er 192").expect("cut"));
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut one = StreamingHighlighter::new_interactive(highlighter.clone());
+        let _ = one.push_str(line);
+        let mut two = StreamingHighlighter::new_interactive(highlighter);
+        two.set_output_waits(true);
+        let _ = two.push_str(first);
+        let _ = two.push_str(second);
+        assert_eq!(
+            (
+                one.layout_modes.unlisted_control,
+                two.layout_modes.unlisted_control
+            ),
+            (false, false)
+        );
     }
 
     // Regression: a shell recalling history with an arrow key rewrites the input
