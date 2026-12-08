@@ -2945,6 +2945,40 @@ mod tests {
         }
     }
 
+    // A wrapped command's output is read from a terminal, and the wait check
+    // must see what waits there. A count of readable bytes does not: on the
+    // master side of a macOS terminal it counts the keys on their way to the
+    // command, so it reads 0 while output waits.
+    #[test]
+    fn output_that_waits_on_a_terminal_is_seen_and_typed_keys_are_not() {
+        use std::os::fd::AsRawFd;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+            // SAFETY: `fd` is an open descriptor this test owns.
+            let flagged =
+                unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+            assert_eq!(flagged, 0, "FD_CLOEXEC");
+        }
+        let master = Some(pty.master.as_raw_fd());
+        assert!(!super::output_waits(master), "nothing was written yet");
+
+        nix::unistd::write(&pty.slave, b"output").expect("write to the slave");
+        assert!(super::output_waits(master), "output waits on the master");
+        let mut drained = [0; 64];
+        nix::unistd::read(&pty.master, &mut drained).expect("read the output");
+        assert!(!super::output_waits(master), "the output was read");
+
+        // Keys on their way to the command are not output that waits. The
+        // terminal is raw, so it does not echo them back as output.
+        let mut modes = nix::sys::termios::tcgetattr(&pty.slave).expect("tcgetattr");
+        nix::sys::termios::cfmakeraw(&mut modes);
+        nix::sys::termios::tcsetattr(&pty.slave, nix::sys::termios::SetArg::TCSANOW, &modes)
+            .expect("tcsetattr");
+        nix::unistd::write(&pty.master, b"key").expect("write to the master");
+        assert!(!super::output_waits(master), "typed keys are not output");
+    }
+
     // A source that reads as waiting when it is only closed (a pipe on macOS)
     // holds a line that looks like a prompt and a command for a read that
     // ends the input, and the line is drawn at the end of input.
