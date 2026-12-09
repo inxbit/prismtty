@@ -106,8 +106,8 @@ When nothing waits, every path is the one described above.
 
 ## Amendment 6: the rewritten-line signal also keeps a redrawn line's colors (2026-12-08)
 
-`line_rewritten_in_place` has a second reader. `prompt_echo_source_sgr_plan_and_controls` no longer takes a program's colors out of a read that goes on with a prompt line while the signal is set, or when that read itself holds a backspace or a CSI ending in `D`, `P`, `X`, `@` or `A` before its first CR or LF: zsh redrawing cells already on its line leaves its suggestion gray on, and taking that out left deleted words on the screen in the normal color. `SECURITY.md` says which reads keep their colors.
+`line_rewritten_in_place` has a second reader. `prompt_echo_source_sgr_plan_and_controls` no longer takes a program's colors out of the first line of a read that goes on with a prompt line, up to its first CR or LF, in the cases `SECURITY.md` lists (in short: the signal is set, or that part of the read holds a backspace or a CSI ending in `D`, `P`, `X`, `@` or `A`). zsh redrawing cells already on its line leaves its suggestion gray on, and taking that out left deleted words on the screen in the normal color.
 
 - **What sets and clears the signal is unchanged**, so the idle flushes are unchanged.
-- **One cost stated above grew.** Bytes on the alternate screen, or in the read that switches to it, stay unobserved. That could only cost a flush; now a backspace among them also does not keep the colors of a later read on its line.
-- Guards: `tests/prompt_redraw.rs`, the tests from `a_line_editor_redrawing_its_command_line_keeps_its_colors` to `pty_a_cell_redrawn_after_a_backspace_keeps_its_color`, built from recorded zsh bytes.
+- **One cost stated above grew.** The bytes of a read that starts on the alternate screen or switches to it stay unobserved. That could only cost a flush; now a backspace among them also does not keep the colors of a later read on its line.
+- Guards: `tests/prompt_redraw.rs`, the tests from `a_line_editor_redrawing_its_command_line_keeps_its_colors` to `pty_a_cell_redrawn_after_a_backspace_keeps_its_color`: the first three from recorded zsh bytes, the others from short made-up lines (`% ab`, `FGT01 # `).

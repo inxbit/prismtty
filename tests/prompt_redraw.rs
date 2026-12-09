@@ -2249,8 +2249,9 @@ fn a_cell_redrawn_after_the_cursor_moved_back_keeps_its_color() {
 fn a_color_left_on_for_an_echo_after_a_prompt_is_still_taken_out() {
     assert_eq!(render(&[b"% ab", b"\x1b[90mxy"]), b"% ab\x1b[39mxy");
     // A cursor-back or a backspace after the first CR of the read belongs to
-    // the next line: it does not keep the color of the line before it. The
-    // `CSI 3 G` keeps the second read from being cut at its CR on the way.
+    // the next line: it does not keep the color of the line before it. With
+    // the `CSI 3 G`, and the prompt drawn again after the CR, the second read
+    // reaches the color planner whole and is not cut at its CR on the way.
     assert_eq!(
         render(&[b"% ab", b"\x1b[90mxy\r% \x1b[D"]),
         b"% ab\x1b[39mxy\r% \x1b[D"
