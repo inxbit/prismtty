@@ -2385,6 +2385,50 @@ fn a_device_prompt_echo_and_backspace_in_one_read_keep_the_color() {
     assert_eq!(one_read, after_the_prompt);
 }
 
+/// A line that keeps its colors this way and also ends in that read is a
+/// whole line like any other: the rules color it, as they color the same line
+/// sent without a color, and each highlight ends on the color the program had
+/// on, so no rule color goes past its match and no program color is lost.
+/// Without a line end in the read the bytes are written as they came.
+#[test]
+fn a_line_that_ends_in_the_read_of_its_prompt_and_redraw_gets_the_rules_colors() {
+    for (name, read, want) in [
+        (
+            "a device, no color",
+            b"FGT01 # error\x08 \x08x\r\n".as_slice(),
+            b"FGT01 # \x1b[38;2;255;0;0merror\x1b[39m\x08 \x08x\r\n".as_slice(),
+        ),
+        (
+            "a device, a color left on",
+            b"FGT01 # \x1b[31merror\x08 \x08\x1b[31mx\r\n",
+            b"FGT01 # \x1b[31m\x1b[38;2;255;0;0merror\x1b[31m\x08 \x08\x1b[31mx\r\n",
+        ),
+        (
+            "zsh, a gray suggestion",
+            b"% error\x08\x1b[90mr\r\n",
+            b"% \x1b[38;2;255;0;0merror\x1b[39m\x08\x1b[90mr\r\n",
+        ),
+        (
+            "a device, a color left on, no line end",
+            b"FGT01 # \x1b[31merror\x08 \x08\x1b[31mx",
+            b"FGT01 # \x1b[31merror\x08 \x08\x1b[31mx",
+        ),
+        (
+            "zsh, a gray suggestion, no line end",
+            b"% error\x08\x1b[90mr",
+            b"% error\x08\x1b[90mr",
+        ),
+    ] {
+        let output = render(&[read]);
+        assert_eq!(
+            output,
+            want,
+            "{name}: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+    }
+}
+
 /// zsh goes up to the row a wrapped command line starts on with `CSI A`. When
 /// a read holds only that, or ends with it, the redraw in the reads after it
 /// keeps its colors until the line ends, as after a backspace.

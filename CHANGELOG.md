@@ -46,7 +46,11 @@ All notable changes to PrismTTY are documented here.
   changes with it: a device's prompt, its colored echo of a command, the
   echo of a typed Backspace as BS SP BS and a color after it, all in one
   read, now keep that color, as they already did when the echo came in a
-  read after the prompt. A color left on for a command echoed after a
+  read after the prompt. A line that keeps its colors this way and also
+  ends in that read is then colored by the rules like any line that
+  arrives whole, as the same line sent without a color already was, and
+  each highlight ends on the color the program had on; 1.6.12 wrote such a
+  line without rule colors. A color left on for a command echoed after a
   prompt is still taken out, also when a move-back comes before the prompt
   on that line. `SECURITY.md` says which reads keep their colors. 1.6.12
   has the bug (run on macOS, with a program writing these bytes); older
