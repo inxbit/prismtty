@@ -497,9 +497,11 @@ test('a package list that fails to download fails the update', () => {
 // the compiler and libraries, with stand-ins for apt-get, timeout and sleep
 // that write each call to one log. The stand-in apt-get fails its first
 // `updateFailures` updates and its first `installFailures` installs, the way
-// the snapshot server's 500, 502 and 503 answers make the real one fail. The
-// stand-in sleep returns at once, so no test waits.
-function installPackages({ updateFailures = 0, installFailures = 0 }) {
+// the snapshot server's 500, 502 and 503 answers make the real one fail, and
+// ends an install that does not only download with `finalInstallStatus`. The
+// stand-in sleep returns at once, so no test waits. A last line logs "the rest
+// of the build" when the script gets past the install.
+function installPackages({ updateFailures = 0, installFailures = 0, finalInstallStatus = 0 }) {
   const script = read(linuxScript);
   const start = script.indexOf("IFS= read -r -d '' build <<'CONTAINER' || true\n");
   assert.notEqual(start, -1, `${linuxScript} holds the build container's script`);
@@ -522,13 +524,16 @@ esac
 if (( $(grep -c "^apt-get $1 " calls.log) <= failures )); then
   echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/fixture.deb  503  Service Unavailable" >&2
   exit 100
+fi
+if [[ "$1" == install && " $* " != *" --download-only "* ]]; then
+  exit "$FAKE_FINAL_INSTALL_STATUS"
 fi`,
     };
     for (const [name, body] of Object.entries(tools)) {
       writeFileSync(`${fakeBin}/${name}`, `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`);
       chmodSync(`${fakeBin}/${name}`, 0o755);
     }
-    const downloads = build.slice(0, end + 1).replaceAll('/etc/apt/sources.list', `${directory}/sources.list`);
+    const downloads = `${build.slice(0, end + 1).replaceAll('/etc/apt/sources.list', `${directory}/sources.list`)}echo "the rest of the build" >> calls.log\n`;
     const result = spawnSync('bash', ['-c', downloads], {
       cwd: directory,
       env: {
@@ -538,6 +543,7 @@ fi`,
         HOST_OWNER: `${process.getuid()}:${process.getgid()}`,
         FAKE_UPDATE_FAILURES: String(updateFailures),
         FAKE_INSTALL_FAILURES: String(installFailures),
+        FAKE_FINAL_INSTALL_STATUS: String(finalInstallStatus),
       },
       encoding: 'utf8',
     });
@@ -554,8 +560,7 @@ test('a burst of server errors that ends within six tries does not fail the pack
   // archive failed in CI and in a release. The packages are downloaded
   // first, each try fetching what is still missing, and installed once all of
   // them are here. apt-get update runs before the first download and never
-  // after it: the apt settings of Docker's Ubuntu images can delete
-  // downloaded packages after an update.
+  // after it, so nothing an update does can touch the downloads.
   const result = installPackages({ installFailures: 5 });
   assert.equal(result.status, 0, result.stderr);
   const download = result.calls.find((call) => call.includes(' --download-only '));
@@ -567,6 +572,7 @@ test('a burst of server errors that ends within six tries does not fail the pack
     'timeout 600',
     download,
     download.replace(' --download-only', ''),
+    'the rest of the build',
   ]);
 });
 
@@ -581,6 +587,7 @@ test('a burst of server errors that ends within six tries does not fail the pack
     'timeout 600',
     download,
     download.replace(' --download-only', ''),
+    'the rest of the build',
   ]);
 });
 
@@ -606,6 +613,21 @@ test('the package list update gives up after six tries and downloads nothing', (
     ...Array(5).fill(['timeout 600', 'apt-get update --error-on=any', 'sleep 180']).flat(),
     'timeout 600',
     'apt-get update --error-on=any',
+  ]);
+});
+
+test('an install that fails after the downloads fails the build and is not retried', () => {
+  // The install is not retried: with every package downloaded, a failure
+  // there is not a burst of server errors.
+  const result = installPackages({ finalInstallStatus: 100 });
+  assert.notEqual(result.status, 0);
+  const download = result.calls.find((call) => call.includes(' --download-only '));
+  assert.deepEqual(result.calls, [
+    'timeout 600',
+    'apt-get update --error-on=any',
+    'timeout 600',
+    download,
+    download.replace(' --download-only', ''),
   ]);
 });
 

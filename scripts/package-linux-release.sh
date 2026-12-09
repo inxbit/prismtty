@@ -62,9 +62,10 @@ IFS= read -r -d '' build <<'CONTAINER' || true
 set -euo pipefail
 trap 'chown -R "${HOST_OWNER}" dist 2>/dev/null || true' EXIT
 
-# Runs a download at most six times, ten minutes each, three minutes apart.
-# The snapshot server answers 500, 502 and 503 in bursts that outlast apt's
-# own retries.
+# Runs a download at most six times, three minutes apart. A try is stopped
+# after ten minutes and killed 30 seconds later if it is still running. The
+# snapshot server answers 500, 502 and 503 in bursts that outlast apt's own
+# retries.
 fetch() {
   local attempt
   for attempt in 1 2 3 4 5 6; do
@@ -97,9 +98,9 @@ export DEBIAN_FRONTEND=noninteractive
 fetch apt-get "${apt_options[@]}" update --error-on=any
 # The packages are downloaded first and installed once all of them are here.
 # A try that fails keeps what it downloaded, so the next one fetches only what
-# is missing. No update runs after this point: the image's apt settings can
-# delete downloaded packages after one. And a time limit never stops dpkg
-# halfway through an install.
+# is missing. No update runs after this point, so whatever the image's apt
+# settings do after an update cannot touch the downloads. And the ten-minute
+# limit of a try never stops dpkg halfway through an install.
 packages=(gcc libc6-dev pkg-config libpcre2-dev python3 perl)
 fetch apt-get "${apt_options[@]}" install --yes --no-install-recommends --download-only "${packages[@]}"
 apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"

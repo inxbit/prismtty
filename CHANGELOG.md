@@ -12,12 +12,14 @@ All notable changes to PrismTTY are documented here.
   in bursts that outlasted apt's own retries; the script's three tries, five
   seconds apart, ran out, and the step failed after about 21 minutes, in CI
   and in a release run. Each download in the build container now gets six
-  tries of at most ten minutes, three minutes apart. The packages are
-  downloaded before they are installed: a try fetches only what the tries
-  before it did not, and the time limit of a try no longer falls during an
-  install. The step's time limit is 98 minutes in both workflows, where it
-  was 45. The snapshot is still the only package source, and the step still
-  fails when the last try does. No product behavior changed.
+  tries, three minutes apart, where it got three; a try is still stopped
+  after ten minutes and killed 30 seconds later if it is still running. A try
+  still fetches only what the tries before it did not; the packages are now
+  downloaded before they are installed, so the time limit of a try no longer
+  falls during an install. The step's time limit is 98 minutes in both
+  workflows, where it was 45. The snapshot is still the only package source,
+  and the step still fails when the last try does. No product behavior
+  changed.
 
 ## 1.6.13 - 2026-12-09
 
