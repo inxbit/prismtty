@@ -183,7 +183,22 @@ examples that preserve only the token shape needed to reproduce the issue.
   prompt, in every locale; in a UTF-8 locale a color that
   stands between a character cut short and a byte that could go on with it
   is kept, so taking colors out does not join the two into a character the
-  program did not send. In a UTF-8 locale, when the byte right after a string
+  program did not send. It keeps the colors of a line the program redraws in
+  place, as a line editor such as zsh's does: a read that goes on with a line
+  that so far looks like a prompt, or a prompt and a command, keeps its
+  colors up to its first CR or LF when it moves the cursor back or edits the
+  line in place anywhere there, before or after the colored text (a
+  backspace, `CSI D`, `CSI P`, `CSI X` or `CSI @`), or moves it up with
+  `CSI A`, as to the row a wrapped line goes on from; or when an earlier read
+  did any of these but `CSI A` on that line since its last CR or LF. So one
+  backspace byte keeps the program's colors on its line until the next CR or
+  LF or a switch to or from the alternate screen, and a return to the start
+  of the line by `CSI G` or `CSI H` does not end that: a device that echoes
+  a typed Backspace as BS SP BS keeps its own colors after it on that line,
+  as without PrismTTY. A prompt and a redraw that arrive in one read, and a
+  part of a redraw cut off by a read where neither holds, are still taken as
+  a command echoed after a prompt.
+  In a UTF-8 locale, when the byte right after a string
   dropped for its size is one from 80 to BF, which can only go on with a
   character, PrismTTY writes `?` in front of that byte: with the string gone,
   that byte and a character cut short in front of the string, or in front of

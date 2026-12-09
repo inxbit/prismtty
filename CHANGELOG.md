@@ -122,6 +122,30 @@ All notable changes to PrismTTY are documented here.
   `ConfigError::YamlFile`, is now escaped, a control character written as
   `\x1b` or `\n`; the notice of a refused reload escaped it already. Version
   1.6.11 has this bug (run on macOS).
+- With zsh drawing a history suggestion after the cursor in gray and the
+  command word in color, as zsh-autosuggestions does when it fetches the
+  suggestion in the same redraw (`ZSH_AUTOSUGGEST_USE_ASYNC` unset), on a
+  host reached with `ssh` from `prismtty /bin/zsh` or under `prismtty` itself,
+  Up and then Ctrl+W left the deleted words on the line after the cursor in
+  the normal color, where zsh draws them gray as the new suggestion.
+  Backspace, Alt+Backspace, and Ctrl+W on a line that wraps at the terminal
+  width did the same. When zsh redraws cells already on its line it can
+  leave the gray on for the cells after them, and PrismTTY took that gray
+  out as if it were a color left on for a command echoed after a prompt. A
+  line that the program redraws in place now keeps its colors: a read that
+  moves the cursor back on the line (a backspace or `CSI D`), edits it in
+  place (`CSI P`, `CSI X` or `CSI @`) or moves up with `CSI A`, and a later
+  read on a line that an earlier read moved back on or edited in place since
+  its last CR or LF. So one backspace keeps a program's colors on its line
+  until the next CR or LF: a device that echoes a typed Backspace as
+  BS SP BS keeps its own colors after it on that line, as without PrismTTY.
+  A color left on for a command echoed after a prompt is still taken out
+  (`% ab` and then `ESC[90mxy` still loses its gray), and so is one in a
+  redraw that arrives in the same read as its prompt, or in the part of a
+  redraw that a read ends before the cursor has moved back on the line, such
+  as a suggestion cut off by a read while you type. `SECURITY.md` says which
+  reads keep their colors. 1.5.2, 1.6.10 and 1.6.11 have the bug (run on
+  macOS); older versions were not run.
 
 ### Documentation
 
