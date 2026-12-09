@@ -950,15 +950,18 @@ fn a_profiles_d_file_over_a_limit_of_the_store_is_named() {
 
 // The path a spawn error names starts with the working directory, which the
 // user did not type: a line feed in its name starts no second line. A message
-// of several lines keeps its own.
+// of several lines keeps its own. A command name not found in PATH is escaped
+// too.
 #[test]
 fn a_spawn_error_escapes_the_working_directory() {
     let temp = tempfile::tempdir().expect("tempdir");
     let config = temp.path().join("ok.yml");
     fs::write(&config, OK_CONFIG).expect("config writes");
-    let cwd = temp.path().join("n\u{1b}]0;T\u{7}\nprismtty: forged");
+    let name = "n\u{1b}]0;T\u{7}\nprismtty: forged";
+    let cwd = temp.path().join(name);
     fs::create_dir(&cwd).expect("directory creates");
     fs::create_dir(cwd.join("adir")).expect("directory creates");
+    fs::create_dir(cwd.join("empty")).expect("directory creates");
     for (file, text, mode) in [
         ("noexec", "", 0o644),
         ("script", "#!/nonexistent/interpreter\n", 0o755),
@@ -1037,6 +1040,16 @@ fn a_spawn_error_escapes_the_working_directory() {
                 ),
             ),
         ),
+        (
+            name,
+            Some("empty"),
+            (
+                Some(127),
+                "prismtty: PTY error: Unable to spawn n\\x1b]0;T\\x07\\nprismtty: forged because:\n\
+                 prismtty: No viable candidates found in PATH \"empty\"\n"
+                    .to_string(),
+            ),
+        ),
     ] {
         let mut command = isolated("prismtty", temp.path());
         command
@@ -1055,14 +1068,70 @@ fn a_spawn_error_escapes_the_working_directory() {
                 String::from_utf8_lossy(&output.stderr).into_owned()
             ),
             expected,
-            "{program}"
+            "{program:?}"
         );
     }
 }
 
+// A command whose caller's directory cannot be entered starts in $HOME. A
+// $HOME it cannot enter either is named escaped, and so is the command.
+#[test]
+fn a_home_the_command_cannot_start_in_is_named_escaped() {
+    // Root enters a directory of mode 000.
+    if is_root() {
+        return;
+    }
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = temp.path().join("ok.yml");
+    fs::write(&config, OK_CONFIG).expect("config writes");
+    let name = "n\u{1b}]0;T\u{7}\nprismtty: forged";
+    let shown = "n\\x1b]0;T\\x07\\nprismtty: forged";
+    let dir = temp.path().display();
+    fs::create_dir(temp.path().join(name)).expect("directory creates");
+    let script = temp.path().join(name).join("ok.sh");
+    fs::write(&script, "#!/bin/sh\n").expect("script writes");
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("mode sets");
+    let locked = temp.path().join("locked");
+    fs::create_dir(&locked).expect("directory creates");
+    // The shell enters `locked`, takes away the right to enter it, and starts
+    // prismtty there.
+    let output = Command::new("/bin/sh")
+        .args([
+            "-c",
+            "cd \"$1\" && chmod 0 . && exec \"$2\" -c \"$3\" \"$4\"",
+            "sh",
+        ])
+        .arg(&locked)
+        .arg(assert_cmd::cargo::cargo_bin("prismtty"))
+        .arg(&config)
+        .arg(&script)
+        .env("HOME", temp.path().join(format!("home-{name}")))
+        .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+        .write_stdin("")
+        .output();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).expect("mode sets");
+    let output = output.expect("prismtty runs");
+    assert_eq!(
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        ),
+        (
+            Some(1),
+            format!(
+                "prismtty: cannot enter the current directory; running the command in $HOME\n\
+                 prismtty: PTY error: Unable to enter {dir}/home-{shown} to spawn {dir}/{shown}/ok.sh: {}\n",
+                os_error(libc::ENOENT)
+            )
+        )
+    );
+}
+
 // `--reload` writes an error line by line, so a runtime directory it cannot
 // use is escaped where the message is made. A session writes its notice
-// escaped as a whole, as before: escaped twice, the path reads the same.
+// escaped as a whole, as before: escaped twice, the path reads the same. Only
+// `--reload` writes the reload file, so only it fails on a directory there.
 #[test]
 fn a_runtime_directory_that_cannot_be_used_is_named_escaped() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -1072,9 +1141,11 @@ fn a_runtime_directory_that_cannot_be_used_is_named_escaped() {
     let dir = temp.path().display();
     // A regular file where the directory should be.
     fs::write(temp.path().join(name), "").expect("file writes");
+    // Each case: the runtime directory, the error, whether a session says it.
     let mut cases = vec![(
         temp.path().join(name),
         format!("runtime path is not a directory: {dir}/{shown}"),
+        true,
     )];
     // A missing parent that cannot be created.
     let read_only = temp.path().join("ro");
@@ -1087,11 +1158,45 @@ fn a_runtime_directory_that_cannot_be_used_is_named_escaped() {
                 "cannot create runtime directory {dir}/ro/{shown}: {}",
                 os_error(libc::EACCES)
             ),
+            true,
         ));
     }
+    // A directory other users can write to.
+    let open = temp.path().join("open").join(name);
+    fs::create_dir_all(&open).expect("directory creates");
+    fs::set_permissions(&open, fs::Permissions::from_mode(0o777)).expect("mode sets");
+    cases.push((
+        open,
+        format!(
+            "runtime directory is writable by other users: {dir}/open/{shown} (set PRISMTTY_RUNTIME_DIR to a private directory)"
+        ),
+        true,
+    ));
+    // A FIFO where the pid directory should be.
+    let fifo = temp.path().join("fifo").join(name);
+    fs::create_dir_all(&fifo).expect("directory creates");
+    fs::set_permissions(&fifo, fs::Permissions::from_mode(0o700)).expect("mode sets");
+    let pids = std::ffi::CString::new(fifo.join("pids.d").as_os_str().as_encoded_bytes())
+        .expect("path has no NUL");
+    // SAFETY: `pids` is a valid NUL-terminated path in the test's tempdir.
+    assert_eq!(unsafe { libc::mkfifo(pids.as_ptr(), 0o600) }, 0, "mkfifo");
+    cases.push((
+        fifo,
+        format!("runtime pid path is not a directory: {dir}/fifo/{shown}/pids.d"),
+        true,
+    ));
+    // A directory where the reload file should be.
+    let reload_dir = temp.path().join("reload").join(name);
+    fs::create_dir_all(reload_dir.join("reload")).expect("directory creates");
+    fs::set_permissions(&reload_dir, fs::Permissions::from_mode(0o700)).expect("mode sets");
+    cases.push((
+        reload_dir,
+        format!("runtime path is not a regular file: {dir}/reload/{shown}/reload"),
+        false,
+    ));
 
     let mut results = Vec::new();
-    for (runtime, error) in &cases {
+    for (runtime, error, said_by_session) in &cases {
         let reload = isolated("prismtty", temp.path())
             .env("PRISMTTY_RUNTIME_DIR", runtime)
             .arg("--reload")
@@ -1103,28 +1208,30 @@ fn a_runtime_directory_that_cannot_be_used_is_named_escaped() {
             .write_stdin("hi\n")
             .output()
             .expect("prismtty runs");
-        results.push((error, reload, session));
+        results.push((runtime, error, said_by_session, reload, session));
     }
     fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).expect("mode sets");
-    for (error, reload, session) in results {
+    for (runtime, error, said_by_session, reload, session) in results {
         assert_eq!(
             (
                 reload.status.code(),
                 String::from_utf8_lossy(&reload.stderr).into_owned()
             ),
             (Some(1), format!("prismtty: I/O error: {error}\n")),
-            "--reload"
+            "--reload {runtime:?}"
         );
+        let notice = if *said_by_session {
+            format!("prismtty: live reload disabled for this session: {error}\n")
+        } else {
+            String::new()
+        };
         assert_eq!(
             (
                 session.status.code(),
                 String::from_utf8_lossy(&session.stderr).into_owned()
             ),
-            (
-                Some(0),
-                format!("prismtty: live reload disabled for this session: {error}\n")
-            ),
-            "session"
+            (Some(0), notice),
+            "session {runtime:?}"
         );
     }
 }
@@ -1298,5 +1405,80 @@ fn a_yaml_error_keeps_its_text() {
             Some(1),
             "prismtty: failed to parse YAML in c.yml: did not find expected node content at line 2 column 1, while parsing a flow node\n".to_string()
         )
+    );
+}
+
+// The YAML parser repeats a key it does not know as the file has it, and a
+// profile file can come from someone else. Its message is escaped where the
+// error text is made, so a line feed in the key starts no second line, in a
+// configuration file, a profiles.d file and the library's own error text.
+#[test]
+fn a_key_the_yaml_parser_repeats_is_escaped() {
+    use prismtty::config::{PrismConfig, parse_profile_yaml};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    // A double-quoted YAML key: `\e` is ESC, `\a` is BEL, `\n` is a line feed.
+    let key = r#""x\e]0;T\a\nprismtty: forged""#;
+    let shown = "x\\x1b]0;T\\x07\\nprismtty: forged";
+    let rule_key =
+        format!("rules:\n  - description: d\n    regex: r\n    color: bold\n    {key}: 1\n");
+    let top_key = format!("{key}: 1\nrules: []\n");
+    let profile = "profile:\n  name: evil\n";
+    let rule_fields = "expected one of `description`, `regex`, `color`, `exclusive`";
+    let top_fields = "expected one of `profile`, `palette`, `rules`";
+    let rule_error = format!("rules[0]: unknown field `{shown}`, {rule_fields}");
+    let top_error = format!("unknown field `{shown}`, {top_fields}");
+
+    // The parser gives no position for line 1 column 1.
+    for (file, yaml, error) in [
+        (
+            "rule.yml",
+            &rule_key,
+            format!("{rule_error} at line 5 column 5"),
+        ),
+        ("top.yml", &top_key, top_error.clone()),
+    ] {
+        fs::write(temp.path().join(file), yaml).expect("config writes");
+        assert_eq!(
+            run("prismtty", temp.path(), &["-c", file], "hi\n"),
+            (
+                Some(1),
+                format!("prismtty: failed to parse YAML in {file}: {error}\n")
+            ),
+            "-c {file}"
+        );
+    }
+    let evil = profiles_d(temp.path()).join("evil.yml");
+    for (yaml, error) in [
+        (&rule_key, format!("{rule_error} at line 7 column 5")),
+        (&top_key, format!("{top_error} at line 3 column 1")),
+    ] {
+        fs::write(&evil, format!("{profile}{yaml}")).expect("profile writes");
+        assert_eq!(
+            run("prismtty", temp.path(), &["-c", "ok.yml"], "hi\n"),
+            (
+                Some(1),
+                format!(
+                    "prismtty: failed to parse YAML in {}: {error}\n",
+                    evil.display()
+                )
+            ),
+            "profiles.d {error}"
+        );
+    }
+    assert_eq!(
+        PrismConfig::from_chromaterm_yaml(&rule_key)
+            .expect_err("unknown key")
+            .to_string(),
+        format!("failed to parse YAML: {rule_error} at line 5 column 5"),
+        "PrismConfig::from_chromaterm_yaml"
+    );
+    assert_eq!(
+        parse_profile_yaml(&format!("{profile}{top_key}"))
+            .expect_err("unknown key")
+            .to_string(),
+        format!("failed to parse YAML: {top_error} at line 3 column 1"),
+        "parse_profile_yaml"
     );
 }

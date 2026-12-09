@@ -114,6 +114,14 @@ All notable changes to PrismTTY are documented here.
   maximum 4.82 ms against 1.32 ms over 30 runs each, at a load average of 14
   to 18). macOS only: Linux, pipes and files are not changed. 1.6.11 has the
   bug (run on macOS).
+- The YAML parser repeats some text of the file as it is written there, for
+  example a key it does not know, and a line feed in such a key started a
+  second `prismtty:` line in `failed to parse YAML in FILE: ...` for a file
+  given with `-c`, a file in `profiles.d` and the file `profiles validate`
+  checks. The parser's message, also in the library's `ConfigError::Yaml` and
+  `ConfigError::YamlFile`, is now escaped, a control character written as
+  `\x1b` or `\n`; the notice of a refused reload escaped it already. Version
+  1.6.11 has this bug (run on macOS).
 
 ### Documentation
 
