@@ -32,7 +32,7 @@ use super::stream::{InputSource, PreparedSession, PtyProbe, highlight_stream, pr
 #[cfg(any(target_os = "macos", test))]
 use super::stream::{PROGRAM_OUTPUT_HOLDBACK, provisional_eof_idle};
 use super::trace::IoTrace;
-use crate::terminal_text::escape_untrusted_path;
+use crate::terminal_text::{escape_untrusted, escape_untrusted_path};
 
 const STRIPPED_ITERM_ENV: [&str; 6] = [
     "TERM_PROGRAM",
@@ -2401,10 +2401,10 @@ fn run_session(
         // the command, and with std's exec-error pipe closed an execve
         // failure aborts the child. Where it cannot, it closes none.
         pair.slave
-            .spawn_command(builder)
+            .spawn_command(builder.clone())
             .map_err(|source| CliError::Spawn {
                 code: spawn_failure_exit_code(&program, cwd.as_deref()),
-                source,
+                source: fallback_spawn_error(source, &builder),
             })
     } else {
         spawn_with_pty_slave(&builder, &*pair.master, interactive, &caller_fds)
@@ -2818,11 +2818,7 @@ fn spawn_with_pty_slave(
     use std::process::{Command, Stdio};
 
     let argv = builder.get_argv();
-    let dir = builder
-        .get_cwd()
-        .map(Path::new)
-        .filter(|dir| dir.is_dir())
-        .map_or_else(|| home_dir(builder), Path::to_path_buf);
+    let dir = start_dir(builder);
     let program = resolve_program(&argv[0], &dir).map_err(|source| CliError::Spawn {
         code: spawn_failure_exit_code(&argv[0], Some(&dir)),
         source,
@@ -2929,6 +2925,31 @@ fn spawn_with_pty_slave(
         }
     })?;
     Ok(Box::new(child))
+}
+
+/// The error of the fallback spawn, made after portable-pty's `spawn_command`
+/// failed. portable-pty writes each path in its message as it is. When the
+/// program does not resolve, the error is the main path's for it
+/// (`resolve_program`, with the same inputs), which escapes each path and
+/// keeps each reason on a line of its own. When it resolves, portable-pty
+/// failed for another reason or resolved it otherwise, and its message is
+/// escaped as a whole, since a line feed in a path cannot be told from one
+/// of its own.
+fn fallback_spawn_error(source: anyhow::Error, builder: &CommandBuilder) -> anyhow::Error {
+    match resolve_program(&builder.get_argv()[0], &start_dir(builder)) {
+        Err(error) => error,
+        Ok(_) => anyhow::anyhow!(escape_untrusted(&source.to_string())),
+    }
+}
+
+/// Where the child starts: the builder's directory when it is one, else the
+/// home directory, as portable-pty chooses it.
+fn start_dir(builder: &CommandBuilder) -> PathBuf {
+    builder
+        .get_cwd()
+        .map(Path::new)
+        .filter(|dir| dir.is_dir())
+        .map_or_else(|| home_dir(builder), Path::to_path_buf)
 }
 
 /// Where the child starts when it has no usable directory. See
@@ -7503,6 +7524,53 @@ mod tests {
         assert_eq!(
             super::spawn_failure_exit_code(OsStr::new("/bin/sh"), cwd),
             1
+        );
+    }
+
+    // The fallback spawn, taken when the PTY slave has no name, cannot be
+    // reached here, but portable-pty's error can: it writes a name it does
+    // not find as it is, so a line feed in it would start a second
+    // `prismtty:` line. The fallback reports such a program as the main path
+    // does, with the name escaped and each reason on a line of its own.
+    #[test]
+    fn a_fallback_spawn_that_finds_no_program_fails_as_the_main_path_does() {
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("open PTY");
+        let mut builder = portable_pty::CommandBuilder::new("no-such\nprog");
+        builder.env("PATH", "/usr/bin:/bin");
+        // portable-pty fails in its PATH search, before it forks.
+        let Err(source) = pair.slave.spawn_command(builder.clone()) else {
+            panic!("a program named no-such LF prog started");
+        };
+        assert_eq!(
+            source.to_string(),
+            "Unable to spawn no-such\nprog because:\nNo viable candidates found in PATH \"/usr/bin:/bin\""
+        );
+
+        let message = super::fallback_spawn_error(source, &builder).to_string();
+        assert_eq!(
+            message.lines().next(),
+            Some("Unable to spawn no-such\\nprog because:")
+        );
+        assert_eq!(message.lines().count(), 2, "{message}");
+        let main_path = super::resolve_program(
+            std::ffi::OsStr::new("no-such\nprog"),
+            &super::start_dir(&builder),
+        )
+        .expect_err("no program has that name");
+        assert_eq!(message, main_path.to_string());
+    }
+
+    // When the program resolves, portable-pty failed for another reason, and
+    // its message is escaped as a whole: one line.
+    #[test]
+    fn a_fallback_spawn_that_fails_another_way_escapes_the_whole_message() {
+        let builder = portable_pty::CommandBuilder::new("/bin/sh");
+        let source = anyhow::anyhow!("Unable to spawn /bin/sh:\nprismtty: forged");
+        assert_eq!(
+            super::fallback_spawn_error(source, &builder).to_string(),
+            "Unable to spawn /bin/sh:\\nprismtty: forged"
         );
     }
 
