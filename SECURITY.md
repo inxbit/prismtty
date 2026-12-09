@@ -190,19 +190,29 @@ examples that preserve only the token shape needed to reproduce the issue.
   the colored text, a backspace or a CSI whose last byte is `D`, `P`, `X`,
   `@` or `A`, whatever that control does (these are the controls a line
   editor uses to move back, edit in place, or go up to the row a wrapped
-  line goes on from); or when an earlier read held any of these but a CSI
-  ending in `A` since the last CR or LF or switch to or from the alternate
-  screen. A backspace, CR or LF inside an escape sequence is not counted as
-  one for this, and a read that starts on the alternate screen or switches
-  to it counts none of these controls for the reads after it. So one
-  backspace byte keeps the program's colors until the next CR or LF or a
-  switch to or from the alternate screen, wherever the cursor goes in
-  between: a device that echoes a typed Backspace as BS SP BS keeps the
-  colors it sends after that Backspace and before the next CR or LF, as
-  without PrismTTY; a color it leaves on there stays on past the line end,
-  and a color taken out before the Backspace stays out. A prompt and a
-  redraw that arrive in one read, and a part of a redraw cut off by a read
-  where neither holds, are still taken as a command echoed after a prompt.
+  line goes on from); or when an earlier read held any of these since the
+  last CR or LF or switch to or from the alternate screen. A line of a read
+  that holds its own prompt keeps its colors in the same way when such a
+  control follows the prompt on that line; one before the prompt, on that
+  line or an earlier one, does not count. So does the first line of a read
+  that ends a prompt an earlier read began, as `abc` then `% x`, or that is
+  the first to show that what an earlier read wrote is a prompt, as `r1 %`
+  then ` ab`, when such a control in that read follows the prompt; for that
+  line a CSI in an earlier read does not count. A backspace, CR or LF
+  inside an escape sequence is not counted as one for this, and a read that
+  starts on the alternate screen or switches to it counts none of these
+  controls for the reads after it. So one backspace byte keeps the
+  program's colors until the next CR or LF or a switch to or from the
+  alternate screen, wherever the cursor goes in between: a device that
+  echoes a typed Backspace as BS SP BS keeps the colors it sends after that
+  Backspace and before the next CR or LF, as without PrismTTY, also when
+  its prompt, the echo and the Backspace come in one read (when that read
+  also ends the line and holds no cursor move, that is no CSI whose last
+  byte is one of `A` to `H` or `f`, the rules' own colors come on top, each
+  ending on the program's color); a color it leaves on there stays on past
+  the line end, and a color taken out before the Backspace stays out. A
+  part of a redraw cut off by a read where none of this holds is still
+  taken as a command echoed after a prompt.
   In a UTF-8 locale, when the byte right after a string
   dropped for its size is one from 80 to BF, which can only go on with a
   character, PrismTTY writes `?` in front of that byte: with the string gone,
