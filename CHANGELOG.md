@@ -62,6 +62,28 @@ All notable changes to PrismTTY are documented here.
   echoed after that prompt. `SECURITY.md` says which reads keep their
   colors. 1.6.12 has the bug (run on macOS, with a program writing these
   bytes); older versions were not run.
+- A redraw that a read cut before it moved back over its line lost its
+  colors in that read: alone, that read looks like a command echoed after
+  a prompt. zsh drawing a recalled command of 1205 characters writes 1337
+  bytes, and macOS reads a terminal 1024 bytes at a time, so the gray of
+  the first 1024 bytes was taken out. Such a redraw now keeps its colors
+  when the rest of it already waits as the read ends: when the color
+  removal would act on the end of a read and more output already waits,
+  PrismTTY holds what it has not yet written, up to 4096 bytes and only
+  when no control in it would change something when seen a second time,
+  and judges it with the reads after it as one read. Whether the rest
+  already waits depends on timing, so a cut redraw can still lose its
+  colors, as when the rest has not arrived yet. In the same way a device's
+  colored echo of a command, followed at once by its echo of a typed
+  Backspace, keeps its color far more often. Long colored lines that look
+  like a prompt and a command, written in bulk, may now be drawn as one
+  read of each is, with the rules' colors; such output takes longer, and
+  under load which colors it gets may differ from run to run. Output the
+  color removal would not act on is not held for this and is written as
+  before, except a read right after a held one, which is judged with it.
+  `SECURITY.md` says which reads keep their colors. 1.6.12 has the bug
+  (run on macOS, with a program writing these bytes), and 1.6.11 had it in
+  a zsh session; older versions were not run.
 
 ### Documentation
 
