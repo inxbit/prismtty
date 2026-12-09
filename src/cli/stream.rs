@@ -3434,6 +3434,42 @@ mod tests {
         }
     }
 
+    // The read loop carries a control cut off at the end of a read into the
+    // next read, so a read cut inside a color control reaches the hold
+    // without it. Whether the control starts the write after the prompt or
+    // comes after gray text the color removal would act on, the read up to
+    // any cut inside it writes nothing while the rest waits, and the reads
+    // are drawn as the write in one read.
+    #[test]
+    fn a_read_cut_inside_a_color_control_is_held_while_output_waits() {
+        for control in [
+            b"\x1b[32m".as_slice(),
+            b"\x1b[38;5;196m",
+            b"\x1b[38;2;1;2;3m",
+        ] {
+            for before in [b"".as_slice(), b"\x1b[90mab"] {
+                let write = [before, control, b"cd\x1b[39m\x1b[4D"].concat();
+                let one_read =
+                    stream_writes_over_a_pipe("generic", &[b"% ", &write], &[false], true).concat();
+                for cut in before.len() + 1..before.len() + control.len() {
+                    let (first, rest) = write.split_at(cut);
+                    let writes = stream_writes_over_a_pipe(
+                        "generic",
+                        &[b"% ", first, rest],
+                        &[false, true],
+                        true,
+                    );
+                    assert_eq!(
+                        (writes[1].as_slice(), writes.concat()),
+                        (b"".as_slice(), one_read.clone()),
+                        "cut after {:?}",
+                        String::from_utf8_lossy(first)
+                    );
+                }
+            }
+        }
+    }
+
     // A read held for the output after it, when that output is only the end
     // of input (a closed pipe reads as waiting on macOS), is drawn at the end
     // of input as it is drawn when nothing waits.

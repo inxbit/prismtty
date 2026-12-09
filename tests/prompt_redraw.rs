@@ -2539,10 +2539,12 @@ fn without_sgr(bytes: &[u8]) -> Vec<u8> {
 /// kept, as in one read, and when it does not yet wait, the gray of the cut
 /// read is taken out. On Linux the write arrives in one read. On both, the
 /// text is the program's, whole and in order, and the colors are those of
-/// one read or those of the reads PrismTTY made with nothing held: which one
-/// depends on timing, so this test accepts both.
+/// the reads PrismTTY made, each drawn alone or joined with the reads right
+/// after it: a held read is drawn with the reads after it as one read, and
+/// which reads are held depends on timing, so this test accepts every way
+/// to join consecutive reads.
 #[test]
-fn pty_a_redraw_longer_than_one_read_keeps_its_text_and_colors_of_one_read_or_of_its_reads() {
+fn pty_a_redraw_longer_than_one_read_keeps_its_text_and_colors_of_its_reads_joined_or_not() {
     let prompt: &[u8] = b"% ";
     let mut write = b"\x1b[32me\x1b[39m\x1b[90mcho ".to_vec();
     for _ in 0..130 {
@@ -2553,17 +2555,30 @@ fn pty_a_redraw_longer_than_one_read_keeps_its_text_and_colors_of_one_read_or_of
     let script = format!("{}; {}", printf_script(prompt), printf_script(&write));
     let run = run_in_pty_in("en_US.UTF-8", 40, 120, &[], &script, |_, _| {});
     assert_eq!(run.reads.concat(), [prompt, &write].concat());
-    let reads: Vec<&[u8]> = run.reads.iter().map(Vec::as_slice).collect();
-    let one_read = render_on(40, 120, &[prompt, &write]);
-    let as_read = render_on(40, 120, &reads);
-    let lens: Vec<usize> = reads.iter().map(|read| read.len()).collect();
+    let lens: Vec<usize> = run.reads.iter().map(Vec::len).collect();
     assert_eq!(
         without_sgr(&run.renders),
         without_sgr(&[prompt, &write].concat()),
         "reads of {lens:?} bytes"
     );
     assert!(
-        run.renders == one_read || run.renders == as_read,
+        lens.len() <= 8,
+        "reads of {lens:?} bytes: more than 8 reads, too many ways to join them"
+    );
+    // Bit `n` of `joins` joins read `n + 1` to the read before it.
+    let mut joined_or_not = (0..1usize << (lens.len() - 1)).map(|joins| {
+        let mut groups: Vec<Vec<u8>> = Vec::new();
+        for (index, read) in run.reads.iter().enumerate() {
+            match groups.last_mut() {
+                Some(group) if (joins >> (index - 1)) & 1 == 1 => group.extend_from_slice(read),
+                _ => groups.push(read.clone()),
+            }
+        }
+        let groups: Vec<&[u8]> = groups.iter().map(Vec::as_slice).collect();
+        render_on(40, 120, &groups)
+    });
+    assert!(
+        joined_or_not.any(|drawn| drawn == run.renders),
         "reads of {lens:?} bytes: {:?}",
         String::from_utf8_lossy(&run.renders)
     );

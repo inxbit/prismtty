@@ -215,9 +215,13 @@ examples that preserve only the token shape needed to reproduce the issue.
   of this. So when the color removal would act on the end of a read, after
   its last CR or LF, and more output already waits as the read ends,
   PrismTTY holds what it has not yet written, at most 4096 bytes and only
-  when its controls, one cut off at its end included, change nothing when
-  seen a second time, and judges it with that output as one read: a read
-  cut inside a redraw may so keep its colors. Whether that output already
+  when its controls change nothing when seen a second time, and judges it
+  with that output as one read: a read cut inside a redraw may so keep its
+  colors. Before any of this, PrismTTY carries a character or a control
+  cut off at the end of a read into the next read, a control while it is
+  at most 1 KiB long (a string control, 16 KiB), so a read cut inside a
+  color control is judged without that control and can be held as a read
+  cut just before it. Whether that output already
   waits depends on timing: when it does not, such a read is still taken as
   a command echoed after a prompt. In the same way a device's colored echo
   of a command may keep its color when the echo of a Backspace already
