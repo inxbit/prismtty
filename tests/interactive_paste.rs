@@ -663,8 +663,12 @@ fn pasted_line_is_fully_visible_without_extra_input() {
 
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
+    let config = trace_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("sh");
@@ -756,8 +760,12 @@ fn split_program_output_token_keeps_single_highlight_span() {
         })
         .expect("openpty");
 
+    let config = trace_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("-p");
@@ -826,8 +834,12 @@ fn echo_off_split_stream_while_typing(typed: &'static [u8]) -> Vec<u8> {
         })
         .expect("openpty");
 
+    let config = gate_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", gate_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("-p");
     builder.arg("cisco");
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -916,8 +928,12 @@ fn raw_mode_paste_line_is_visible_without_extra_input() {
 
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
+    let config = trace_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("sh");
@@ -977,8 +993,12 @@ fn raw_mode_typed_chars_are_visible_without_extra_input() {
 
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
+    let config = trace_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.arg("sh");
@@ -1051,8 +1071,12 @@ fn history_recall_redraw_tail_is_visible_without_extra_input() {
 
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
+    let config = trace_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -1120,8 +1144,12 @@ fn split_history_recall_redraw_tail_is_visible_without_extra_input() {
 
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
+    let config = trace_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -1189,8 +1217,12 @@ fn csi_history_recall_redraw_tail_is_visible_without_extra_input() {
 
     let trace_dir = tempfile::tempdir().expect("trace tempdir");
     let trace_path = trace_dir.path().join("echo.trace");
+    let config = trace_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
     builder.env("PRISMTTY_RUNTIME_DIR", trace_dir.path().join("runtime"));
+    builder.arg("--config");
+    builder.arg(&config);
     builder.arg("--trace-io");
     builder.arg(&trace_path);
     builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
@@ -1282,9 +1314,13 @@ fn ends_with_visible(screen: &str, tail: &str) -> bool {
 /// the dots used to stay invisible until the summary line arrived.
 #[test]
 fn quiet_program_output_tail_is_visible_after_holdback() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let visible = shown_while_program_output_is_quiet(
         env!("CARGO_BIN_EXE_ptty"),
         &[
+            "--config",
+            empty_config.path().to_str().expect("UTF-8 path"),
             "-p",
             "cisco",
             "sh",
@@ -1307,11 +1343,14 @@ fn quiet_program_output_tail_is_visible_after_holdback() {
 /// live, so the held tail must be drawn once the program goes quiet.
 #[test]
 fn quiet_program_output_tail_is_visible_after_holdback_with_stdin_redirected() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let script = format!(
-        "exec '{}' -p cisco sh -c \"printf 'Building configuration...'; \
+        "exec '{}' --config '{}' -p cisco sh -c \"printf 'Building configuration...'; \
          while [ ! -f \\\"\\$PRISMTTY_TEST_CONTINUE\\\" ]; do sleep 0.05; done; \
          printf '\\\\r\\\\n[OK]\\\\r\\\\n'\" </dev/null",
-        env!("CARGO_BIN_EXE_ptty")
+        env!("CARGO_BIN_EXE_ptty"),
+        empty_config.path().display()
     );
     let visible = shown_while_program_output_is_quiet("sh", &["-c", &script], |screen| {
         ends_with_visible(screen, "configuration...")
@@ -1327,11 +1366,14 @@ fn quiet_program_output_tail_is_visible_after_holdback_with_stdin_redirected() {
 /// carries the output: `tail -f` of a log that stops mid-token.
 #[test]
 fn quiet_piped_output_tail_is_visible_after_holdback() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let script = format!(
         "{{ printf 'Building configuration...'; \
          while [ ! -f \"$PRISMTTY_TEST_CONTINUE\" ]; do sleep 0.05; done; \
-         printf '\\n[OK]\\n'; }} | '{}' -p cisco",
-        env!("CARGO_BIN_EXE_prismtty")
+         printf '\\n[OK]\\n'; }} | '{}' --config '{}' -p cisco",
+        env!("CARGO_BIN_EXE_prismtty"),
+        empty_config.path().display()
     );
     let visible = shown_while_program_output_is_quiet("sh", &["-c", &script], |screen| {
         ends_with_visible(screen, "configuration...")
@@ -1348,9 +1390,13 @@ fn quiet_piped_output_tail_is_visible_after_holdback() {
 /// program goes quiet there.
 #[test]
 fn quiet_program_output_address_tail_is_visible_after_holdback() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let visible = shown_while_program_output_is_quiet(
         env!("CARGO_BIN_EXE_ptty"),
         &[
+            "--config",
+            empty_config.path().to_str().expect("UTF-8 path"),
             "-p",
             "generic",
             "sh",

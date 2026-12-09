@@ -2035,7 +2035,11 @@ mod tests {
             vec![rule; 513],
         );
 
-        let options = crate::cli::args::Options::default();
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
         let mut session =
             super::HighlightSession::new(&options, store, false, vec!["generic".to_string()])
                 .expect("last-good session builds");
@@ -2104,7 +2108,11 @@ mod tests {
             .observe_output(b"--- JUNOS 22.4R3 Kernel 64-bit\n", &runtime_store)
             .expect("runtime proposes Juniper");
 
-        let options = crate::cli::args::Options::default();
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
         let mut session =
             super::HighlightSession::new(&options, session_store, true, initial.clone())
                 .expect("last-good session builds");
@@ -2154,9 +2162,13 @@ mod tests {
         };
         let local = names(&["generic", "linux-unix"]);
         let cisco = names(&["generic", "cisco"]);
+        let config = tempfile::NamedTempFile::new().expect("config file");
         for bracket in [false, true] {
             let mut runtime = crate::profile_runtime::ProfileRuntime::new(local.clone());
-            let options = crate::cli::args::Options::default();
+            let options = crate::cli::args::Options {
+                config: Some(config.path().to_path_buf()),
+                ..crate::cli::args::Options::default()
+            };
             let mut session =
                 super::HighlightSession::new(&options, session_store.clone(), true, local.clone())
                     .expect("last-good session builds");
@@ -3632,7 +3644,11 @@ mod tests {
     fn dynamic_reload_requires_buildable_retained_profiles() {
         let mut current_store = crate::profiles::ProfileStore::builtin();
         current_store.insert_profile("custom".to_string(), Vec::new(), Vec::new(), Vec::new());
-        let options = crate::cli::args::Options::default();
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
         let mut session =
             super::HighlightSession::new(&options, current_store, true, vec!["custom".to_string()])
                 .expect("current custom profile builds");
@@ -6716,7 +6732,11 @@ mod tests {
     #[test]
     fn slow_rule_warning_fires_once_per_session() {
         let store = crate::profiles::ProfileStore::builtin();
-        let options = crate::cli::args::Options::default();
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
         let mut session = super::HighlightSession::new(
             &options,
             store.clone(),
@@ -7663,8 +7683,10 @@ mod tests {
             b"\x1b[23D\x1b[J\rLAB-N9K-CORE-01# sh log\r\r\nlogging   login     \r\r\n\x1b[J\rLAB-N9K-CORE-01# sh log".to_vec(),
         ]));
         let mut writer: Vec<u8> = Vec::new();
+        let config = tempfile::NamedTempFile::new().expect("config file");
         let options = crate::cli::args::Options {
             profiles: vec!["cisco".to_string()],
+            config: Some(config.path().to_path_buf()),
             no_auto_detect: true,
             no_dynamic_profile: true,
             ..Default::default()
@@ -7748,8 +7770,10 @@ mod tests {
             b"\x08\x08\x08\x08\x08\x08vault login -method=userpass username=operator".to_vec(),
         ]));
         let mut writer: Vec<u8> = Vec::new();
+        let config = tempfile::NamedTempFile::new().expect("config file");
         let options = crate::cli::args::Options {
             profiles: vec!["generic".to_string()],
+            config: Some(config.path().to_path_buf()),
             no_auto_detect: true,
             no_dynamic_profile: true,
             ..Default::default()
@@ -7904,8 +7928,10 @@ mod tests {
     }
 
     fn shown_while_blocked(chunk: &[u8], pty_fd: Option<std::os::fd::RawFd>) -> Vec<u8> {
+        let config = tempfile::NamedTempFile::new().expect("config file");
         let options = crate::cli::args::Options {
             profiles: vec!["cisco".to_string()],
+            config: Some(config.path().to_path_buf()),
             no_auto_detect: true,
             no_dynamic_profile: true,
             ..Default::default()
@@ -7940,8 +7966,10 @@ mod tests {
     #[test]
     fn stdin_mode_closes_the_highlight_color_before_waiting_for_input() {
         let chunk = b"Gi0/1 192.0.2.1 down\r\n";
+        let config = tempfile::NamedTempFile::new().expect("config file");
         let options = crate::cli::args::Options {
             profiles: vec!["cisco".to_string()],
+            config: Some(config.path().to_path_buf()),
             ..Default::default()
         };
         let mut at_eof = Vec::new();
@@ -8152,8 +8180,12 @@ mod tests {
             }
         }
 
+        let config = tempfile::NamedTempFile::new().expect("config file");
         let detection_passes = |output: &[u8]| {
-            let options = crate::cli::args::Options::default();
+            let options = crate::cli::args::Options {
+                config: Some(config.path().to_path_buf()),
+                ..crate::cli::args::Options::default()
+            };
             let input = super::InputSource {
                 interactive: false,
                 pty_fd: None,

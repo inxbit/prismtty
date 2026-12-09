@@ -701,7 +701,11 @@ fn interactive_termination_reaps_a_signal_immune_child_group() {
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.env("PRISMTTY_PID_MARKER", &marker_path);
     builder.arg("sh");
@@ -753,9 +757,13 @@ fn noninteractive_termination_reaps_a_signal_immune_child_group() {
     let marker_path = marker.path().to_path_buf();
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
         .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
+        .arg("-c")
+        .arg(&config)
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -858,9 +866,13 @@ fn inherited_ignored_signals_do_not_terminate_the_wrapped_job() {
     let pid_path = marker_dir.path().join("child.pid");
     let done_path = marker_dir.path().join("done");
     let mut wrapped_guard = PidGuard::from_marker(&pid_path);
+    let config = marker_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
         .env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"))
+        .arg("-c")
+        .arg(&config)
         .env("PRISMTTY_PID_MARKER", &pid_path)
         .env("PRISMTTY_DONE_MARKER", &done_path)
         .arg("sh")
@@ -925,9 +937,13 @@ fn session_leader_without_controlling_terminal_runs_the_command() {
         .open(pair.master.tty_name().expect("outer PTY tty name"))
         .expect("open outer slave tty");
     let capture = CaptureTask::from_master(&*pair.master);
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
         .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
+        .arg("-c")
+        .arg(&config)
         .args(["sh", "-c", "echo CHILD-RAN"])
         .stdin(Stdio::from(tty.try_clone().expect("stdin tty")))
         .stdout(Stdio::from(tty.try_clone().expect("stdout tty")))
@@ -988,7 +1004,11 @@ fn interactive_script_with_unusable_interpreter_exits_127() {
         let pair = native_pty_system()
             .openpty(PtySize::default())
             .expect("openpty");
+        let config = work.path().join("empty.yml");
+        std::fs::write(&config, "rules: []\n").expect("empty config");
         let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+        builder.arg("-c");
+        builder.arg(&config);
         builder.env("PRISMTTY_RUNTIME_DIR", work.path().join("runtime"));
         builder.cwd(work.path());
         builder.arg(format!("./{name}"));
@@ -1467,7 +1487,11 @@ fn assert_pid_file_removed_after(signal: libc::c_int) {
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
+    let config = marker_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", runtime_dir.path());
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.arg("sh");
@@ -1569,7 +1593,11 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
         .expect("open outer slave tty");
     let original = tcgetattr(&tty).expect("original tty attrs");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
+    let config = marker_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.env("PRISMTTY_HEARTBEAT", &heartbeat_path);
@@ -1781,7 +1809,11 @@ fn foreground_stop_near_teardown_does_not_strand_the_wrapper() {
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.arg("sh");
     builder.arg("-c");
@@ -1941,7 +1973,11 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
     let progress_path = marker_dir.path().join("progress");
     let size_path = marker_dir.path().join("size");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
+    let config = marker_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.env("PRISMTTY_CONTINUED", &continue_path);
@@ -2065,8 +2101,9 @@ const JOB_CONTROL_SHELL: &str = "sh";
 /// Runs `script` with `JOB_CONTROL_SHELL -c` as the session leader of a fresh
 /// PTY. With `set -m` the shell does job control like an interactive one: it
 /// can start the wrapper as a background job and move it between foreground
-/// and background. `PTTY` names the wrapper binary, and the script should
-/// write the wrapper's pid to `$PRISMTTY_WRAPPER_PID` and the wrapped child's
+/// and background. `PTTY` names the wrapper binary, `CONFIG` an empty
+/// configuration to pass it with `-c`, and the script should write the
+/// wrapper's pid to `$PRISMTTY_WRAPPER_PID` and the wrapped child's
 /// to `$PRISMTTY_CHILD_PID` so both can be cleaned up.
 struct JobControlShell {
     // Dropped first, so the wrapper and the wrapped child are killed before
@@ -2094,7 +2131,10 @@ impl JobControlShell {
             .expect("openpty");
         let mut builder = CommandBuilder::new(JOB_CONTROL_SHELL);
         builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
+        let config = marker_dir.path().join("empty.yml");
+        std::fs::write(&config, "rules: []\n").expect("empty config");
         builder.env("PTTY", env!("CARGO_BIN_EXE_ptty"));
+        builder.env("CONFIG", &config);
         builder.env("PRISMTTY_WRAPPER_PID", &wrapper_pid_path);
         builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
         builder.arg("-c");
@@ -2159,7 +2199,7 @@ impl JobControlShell {
 #[test]
 fn background_wrapper_keeps_running_after_fg() {
     let shell = JobControlShell::spawn(
-        "set -m; \"$PTTY\" sh -c 'echo $$ > \"$PRISMTTY_CHILD_PID\"; read line; echo \"GOT-$((1+1)):$line\"' & echo $! > \"$PRISMTTY_WRAPPER_PID\"; sleep 1; fg %1; echo \"FG-DONE-$((1+1)):$?\"",
+        "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $$ > \"$PRISMTTY_CHILD_PID\"; read line; echo \"GOT-$((1+1)):$line\"' & echo $! > \"$PRISMTTY_WRAPPER_PID\"; sleep 1; fg %1; echo \"FG-DONE-$((1+1)):$?\"",
     );
     // Typed input waits in the terminal until the wrapper, once in the
     // foreground, reads it.
@@ -2182,7 +2222,7 @@ fn background_wrapper_enters_raw_mode_only_once_in_the_foreground() {
     use nix::sys::termios::{LocalFlags, tcgetattr};
 
     let shell = JobControlShell::spawn(
-        "set -m; \"$PTTY\" sh -c 'echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30' & echo $! > \"$PRISMTTY_WRAPPER_PID\"; sleep 2; fg %1",
+        "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30' & echo $! > \"$PRISMTTY_WRAPPER_PID\"; sleep 2; fg %1",
     );
     let tty = shell.tty();
     let original = tcgetattr(&tty).expect("original tty attrs");
@@ -2220,7 +2260,7 @@ fn wrapper_resumed_with_bg_leaves_the_shells_terminal_settings_alone() {
     use nix::sys::termios::{LocalFlags, tcgetattr};
 
     let shell = JobControlShell::spawn(
-        "set -m; \"$PTTY\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30'; stty -echo; bg %1; echo \"BG-$((1+1))\"; sleep 30",
+        "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30'; stty -echo; bg %1; echo \"BG-$((1+1))\"; sleep 30",
     );
     let wrapper_pid = shell.wrapper_pid();
     let tty = shell.tty();
@@ -2265,7 +2305,7 @@ fn termination_in_the_background_leaves_the_shells_terminal_settings_alone() {
     use nix::sys::termios::{LocalFlags, tcgetattr};
 
     let shell = JobControlShell::spawn(
-        "set -m; trap '' CONT; \"$PTTY\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30'; stty sane -echo; echo \"STOPPED-$((1+1))\"; sleep 30",
+        "set -m; trap '' CONT; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30'; stty sane -echo; echo \"STOPPED-$((1+1))\"; sleep 30",
     );
     let wrapper_pid = shell.wrapper_pid();
     let child_pid = shell.child_pid();
@@ -2321,7 +2361,7 @@ fn termination_in_the_background_leaves_the_shells_terminal_settings_alone() {
 #[test]
 fn resize_while_stopped_reaches_the_wrapped_pty_after_fg() {
     let shell = JobControlShell::spawn(
-        "set -m; \"$PTTY\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; while true; do echo \"SZ=$(stty size)\"; sleep 0.05; done'; echo \"STOPPED-$((1+1))\"; sleep 1; fg %1",
+        "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; while true; do echo \"SZ=$(stty size)\"; sleep 0.05; done'; echo \"STOPPED-$((1+1))\"; sleep 1; fg %1",
     );
     let wrapper_pid = shell.wrapper_pid();
     let output = shell.wait_for_output(b"SZ=24 80");
@@ -2380,7 +2420,11 @@ fn external_signal_is_forwarded_to_wrapped_child() {
         })
         .expect("openpty");
 
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.env("PRISMTTY_SIGNAL_MARKER", marker_path.as_os_str());
     builder.env("PRISMTTY_PID_MARKER", pid_marker_path.as_os_str());
@@ -2462,7 +2506,11 @@ fn signal_after_pty_eof_still_terminates_wrapped_child() {
             pixel_height: 0,
         })
         .expect("openpty");
+    let config = marker_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_PID_MARKER", pid_path.as_os_str());
     builder.env("PRISMTTY_CLOSED_MARKER", closed_path.as_os_str());
@@ -2647,8 +2695,12 @@ fn stream_error_terminates_sighup_immune_child() {
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
 
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let ptty = Command::new(env!("CARGO_BIN_EXE_ptty"))
         .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
+        .arg("-c")
+        .arg(&config)
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -2717,8 +2769,12 @@ fn stream_error_kills_immune_descendant_after_group_leader_exits() {
     std::fs::remove_file(&marker_path).ok();
     let mut wrapped_guard = PidGuard::from_marker(&marker_path);
 
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let ptty = Command::new(env!("CARGO_BIN_EXE_ptty"))
         .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
+        .arg("-c")
+        .arg(&config)
         .env("PRISMTTY_PID_MARKER", &marker_path)
         .arg("sh")
         .arg("-c")
@@ -2769,7 +2825,11 @@ fn input_after_child_exit_preserves_wrapped_exit_code() {
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
+    let config = runtime.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
     builder.arg("sh");
     builder.arg("-c");
@@ -3622,7 +3682,11 @@ fn assert_hangup_exits_cleanly(script: &str, pending_input: usize) {
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
+    let config = marker_dir.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.arg("-c");
+    builder.arg(&config);
     builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
     builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
     builder.arg("sh");
@@ -3728,7 +3792,8 @@ fn open_nonblocking_terminal(master: &dyn portable_pty::MasterPty) -> File {
 /// Runs `ptty sh -c <script>` as the session leader of the PTY that `master`
 /// belongs to, on a terminal file description with O_NONBLOCK set. The
 /// wrapper's stdin, stdout and stderr all share that description, as they do
-/// when it is started from a shell. It registers for reload in `runtime`.
+/// when it is started from a shell. It registers for reload in `runtime` and
+/// reads an empty configuration written beside it.
 fn spawn_ptty_on_nonblocking_terminal(
     master: &dyn portable_pty::MasterPty,
     script: &str,
@@ -3738,9 +3803,13 @@ fn spawn_ptty_on_nonblocking_terminal(
     use std::process::{Command, Stdio};
 
     let tty = open_nonblocking_terminal(master);
+    let config = runtime.with_file_name("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut command = Command::new(env!("CARGO_BIN_EXE_ptty"));
     command
         .env("PRISMTTY_RUNTIME_DIR", runtime)
+        .arg("-c")
+        .arg(&config)
         .args(["sh", "-c", script])
         .stdin(Stdio::from(tty.try_clone().expect("stdin tty")))
         .stdout(Stdio::from(tty.try_clone().expect("stdout tty")))
@@ -3861,9 +3930,13 @@ fn nonblocking_terminal_output_does_not_end_stdin_mode() {
     let mut burst: String = (0..2000).map(|i| format!("burst line {i}\n")).collect();
     burst.push_str("BURSTEND\n");
     std::fs::write(&input, burst).expect("write burst");
+    let config = work.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("empty config");
     let mut ptty = ProcessGuard::new(
         Command::new(env!("CARGO_BIN_EXE_ptty"))
             .env("PRISMTTY_RUNTIME_DIR", work.path().join("runtime"))
+            .arg("-c")
+            .arg(&config)
             .stdin(File::open(&input).expect("open burst"))
             .stdout(Stdio::from(tty.try_clone().expect("stdout tty")))
             .stderr(Stdio::from(tty))
