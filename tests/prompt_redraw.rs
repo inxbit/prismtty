@@ -2072,3 +2072,246 @@ fn pty_resize_rechecks_a_recorded_scroll_region() {
     assert!(!red(record(b"two")), "10 rows: the region is partial");
     assert!(red(record(b"three")), "8 rows again");
 }
+
+/// What zsh 5.9 wrote on a PTY with a history suggestion drawn after the
+/// cursor in color 8 (as zsh-autosuggestions does when it fetches the
+/// suggestion in the same redraw) and the command word in green: its
+/// two-line prompt, whose second line is a box-drawing character, a circle
+/// and a blank, and in `ZSH_RECALLED` the command Up recalled. The words of
+/// the recorded host names are replaced by words of the same length.
+const ZSH_PROMPT: &[u8] = b"\r\x1b[0m\x1b[27m\x1b[24m\x1b[J\x1b[34m\xe2\x95\xad\xe2\x94\x80\x1b[39m \x1b[32muser\x1b[39m@\x1b[33mremote-01\x1b[39m \x1b[36m~\x1b[39m \x1b[35m2026-12-08 17:00:00\x1b[39m\r\n\x1b[34m\xe2\x95\xb0\x1b[39m\x1b[32m\xe2\x97\x8f\x1b[39m \x1b[K\x1b[?2004h";
+const ZSH_RECALLED: &[u8] =
+    b"\x1b[32mssh\x1b[39m u1234567+1@sw008-1035-dr01a.net.core.examplelab.net";
+
+/// Ctrl+W five times, each deleting back to a dot or a dash: zsh moves the
+/// cursor back, draws the deleted word in gray as the new suggestion and
+/// moves the cursor back again. From the second one on the gray stays on at
+/// the end of the write, as the cells after it are gray already.
+const ZSH_CTRL_W: [&[u8]; 5] = [
+    b"\x08\x08\x08\x1b[90mn\x1b[90me\x1b[90mt\x1b[39m\x08\x08\x08",
+    b"\x1b[11D\x1b[90me\x1b[90mx\x1b[90ma\x1b[90mm\x1b[90mp\x1b[90ml\x1b[90me\x1b[90ml\x1b[90ma\x1b[90mb\x1b[90m.\x1b[11D",
+    b"\x08\x08\x08\x08\x08\x1b[90mc\x1b[90mo\x1b[90mr\x1b[90me\x1b[90m.\x08\x08\x08\x08\x08",
+    b"\x08\x08\x08\x08\x1b[90mn\x1b[90me\x1b[90mt\x1b[90m.\x08\x08\x08\x08",
+    b"\x08\x08\x08\x08\x08\x08\x1b[90md\x1b[90mr\x1b[90m0\x1b[90m1\x1b[90ma\x1b[90m.\x08\x08\x08\x08\x08\x08",
+];
+
+/// The cases of `zsh_line_edits`: name, columns, the reads after the prompt.
+fn zsh_line_edits() -> Vec<(&'static str, usize, Vec<&'static [u8]>)> {
+    let mut ctrl_w = vec![ZSH_RECALLED];
+    ctrl_w.extend(ZSH_CTRL_W);
+    let backspace = vec![
+        ZSH_RECALLED,
+        b"\x08\x1b[90mt\x1b[39m\x08".as_slice(),
+        b"\x08\x1b[90me\x08",
+        b"\x08\x1b[90mn\x08",
+        b"\x08\x1b[90m.\x08",
+    ];
+    // Ctrl+W, Left eleven times, Ctrl+K: the gray write that ends it has no
+    // cursor move before it; an earlier write of the line moved back.
+    let mut kill_to_end = vec![ZSH_RECALLED, ZSH_CTRL_W[0]];
+    kill_to_end.extend([b"\x08".as_slice(); 11]);
+    kill_to_end.push(b"\x1b[90me\x1b[90mx\x1b[90ma\x1b[90mm\x1b[90mp\x1b[90ml\x1b[90me\x1b[90ml\x1b[90ma\x1b[90mb\x1b[90m.\x1b[11D");
+    // 40 columns: the command wraps, and zsh goes back up to the first row
+    // with `CSI A` and `CSI C`.
+    let wrapped = vec![
+        b"\x1b[32mssh\x1b[39m u1234567+1@sw008-1035-dr01a.net.core.examplelab.net\x1b[K".as_slice(),
+        ZSH_CTRL_W[0],
+        ZSH_CTRL_W[1],
+        b"\x1b[A\x1b[35C\x1b[90mc\x1b[90mo\x1b[90mr\x1b[90me\x1b[90m.\x1b[A\x1b[35C",
+        ZSH_CTRL_W[3],
+        ZSH_CTRL_W[4],
+    ];
+    // 56 columns: the last word starts on the first row, so the first
+    // Ctrl+W goes back up to it with `CSI A` and `CSI C`, no cursor-back.
+    let across_the_wrap = vec![
+        wrapped[0],
+        b"\x1b[A\x1b[53C\x1b[90mn\x1b[90me\x1b[90mt\x1b[39m\x1b[A\x1b[53C".as_slice(),
+        ZSH_CTRL_W[1],
+    ];
+    vec![
+        ("Ctrl+W five times", 120, ctrl_w),
+        ("Backspace four times", 120, backspace),
+        ("Ctrl+W, Left, Ctrl+K", 120, kill_to_end),
+        ("Ctrl+W five times, wrapped at 40 columns", 40, wrapped),
+        (
+            "Ctrl+W twice, the first across the wrap",
+            56,
+            across_the_wrap,
+        ),
+    ]
+}
+
+/// The columns of `row` whose character is drawn in color 8.
+fn gray_text(screen: &Screen, row: usize) -> Vec<usize> {
+    screen
+        .columns_in(row, Color::Indexed(8))
+        .into_iter()
+        .filter(|col| screen.cell(row, *col).ch != ' ')
+        .collect()
+}
+
+/// Every cell of the screen PrismTTY's output draws looks as the cell the
+/// unchanged reads draw.
+fn assert_shows_the_reads(name: &str, cols: usize, reads: &[&[u8]]) {
+    let output = render_on(ROWS, cols, reads);
+    let shown = Screen::rendered(ROWS, cols, &output);
+    let raw = Screen::rendered(ROWS, cols, &joined(reads));
+    for row in 0..ROWS {
+        for col in 0..cols {
+            assert!(
+                looks_the_same(shown.cell(row, col), raw.cell(row, col)),
+                "{name}: cell {row},{col} is {:?} where the program drew {:?}: {:?}",
+                shown.cell(row, col),
+                raw.cell(row, col),
+                String::from_utf8_lossy(&output)
+            );
+        }
+    }
+}
+
+/// A line editor that redraws its command line in place (zsh drawing a
+/// history suggestion after Ctrl+W or Backspace) keeps its own colors: only
+/// a color left on for a command echoed after a prompt is taken out.
+#[test]
+fn a_line_editor_redrawing_its_command_line_keeps_its_colors() {
+    for (name, cols, edits) in zsh_line_edits() {
+        let mut reads = vec![ZSH_PROMPT];
+        reads.extend(edits);
+        let raw = Screen::rendered(ROWS, cols, &joined(&reads));
+        let gray: usize = (0..ROWS).map(|row| gray_text(&raw, row).len()).sum();
+        assert!(gray > 0, "{name}: the reads draw nothing gray");
+        assert_shows_the_reads(name, cols, &reads);
+    }
+}
+
+/// The owner's report: after Up and Ctrl+W five times the deleted words
+/// stand on the command line in gray after the cursor.
+#[test]
+fn zsh_suggestion_after_ctrl_w_stays_gray() {
+    let mut reads = vec![ZSH_PROMPT, ZSH_RECALLED];
+    reads.extend(ZSH_CTRL_W);
+    let output = render_on(ROWS, 120, &reads);
+    let shown = Screen::rendered(ROWS, 120, &output);
+    assert_eq!(
+        shown.text(1),
+        "\u{2570}\u{25cf} ssh u1234567+1@sw008-1035-dr01a.net.core.examplelab.net"
+    );
+    assert_eq!(
+        gray_text(&shown, 1),
+        (29..58).collect::<Vec<_>>(),
+        "{:?}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
+/// The same writes arriving in two reads, cut at any byte, are drawn as the
+/// program drew them.
+#[test]
+fn a_line_editor_redraw_cut_in_two_reads_keeps_its_colors() {
+    for (name, cols, edits) in zsh_line_edits() {
+        // The recalled command is the first edit; its cut is not a redraw.
+        for edit in 1..edits.len() {
+            for cut in 1..edits[edit].len() {
+                let mut reads = vec![ZSH_PROMPT];
+                reads.extend(&edits[..edit]);
+                reads.push(&edits[edit][..cut]);
+                reads.push(&edits[edit][cut..]);
+                reads.extend(&edits[edit + 1..]);
+                assert_shows_the_reads(&format!("{name}, write {edit} cut at {cut}"), cols, &reads);
+            }
+        }
+    }
+}
+
+/// The smallest forms: the cursor moved back over the command by a
+/// backspace or `CSI D`, by an earlier write of the line, or up to the row
+/// before by `CSI A`, then a cell redrawn gray and the gray left on.
+#[test]
+fn a_cell_redrawn_after_the_cursor_moved_back_keeps_its_color() {
+    let cases: [(&str, usize, &[&[u8]]); 4] = [
+        ("backspace", 80, &[b"% ab", b"\x08\x1b[90mb"]),
+        ("CSI D", 80, &[b"% ab", b"\x1b[D\x1b[90mb"]),
+        ("in an earlier write", 80, &[b"% ab", b"\x08", b"\x1b[90mb"]),
+        (
+            "up to the row before",
+            10,
+            &[b"% ", b"abcdefghijkl", b"\x1b[A\x1b[C\x1b[90mdef"],
+        ),
+    ];
+    for (name, cols, reads) in cases {
+        assert_shows_the_reads(name, cols, reads);
+    }
+}
+
+/// A color a program leaves on for a command it echoes after a prompt is
+/// still taken out, as before.
+#[test]
+fn a_color_left_on_for_an_echo_after_a_prompt_is_still_taken_out() {
+    assert_eq!(render(&[b"% ab", b"\x1b[90mxy"]), b"% ab\x1b[39mxy");
+    // A cursor-back or a backspace after the first CR of the read belongs to
+    // the next line: it does not keep the color of the line before it. With
+    // the `CSI 3 G`, and the prompt drawn again after the CR, the second read
+    // reaches the color planner whole and is not cut at its CR on the way.
+    assert_eq!(
+        render(&[b"% ab", b"\x1b[90mxy\r% \x1b[D"]),
+        b"% ab\x1b[39mxy\r% \x1b[D"
+    );
+    assert_eq!(
+        render(&[b"% ab", b"\x1b[90mxy\r% \x1b[3G\x08"]),
+        b"% ab\x1b[39mxy\r% \x1b[3G\x08"
+    );
+}
+
+/// A device that echoes a typed Backspace as BS SP BS has moved the cursor
+/// back on its line: from there to the end of that line its own colors stay,
+/// as on a line without a prompt. The next line is judged again, also when
+/// its line end comes in the same read as the Backspace or the next echo.
+#[test]
+fn a_device_color_after_its_backspace_echo_stays_until_the_line_ends() {
+    let cases: [&[&[u8]]; 3] = [
+        &[
+            b"FGT01 # ",
+            b"\x1b[31mshow",
+            b"\x08 \x08",
+            b"\x1b[31mx",
+            b"\r\n",
+            b"FGT01 # ",
+            b"\x1b[31mshow",
+        ],
+        &[
+            b"FGT01 # ",
+            b"\x1b[31mshow",
+            b"\x08 \x08",
+            b"\x1b[31mx",
+            b"\r\nFGT01 # \x1b[31mshow",
+        ],
+        &[
+            b"FGT01 # ",
+            b"\x1b[31mshow",
+            b"\x08 \x08\x1b[31mx\r\nFGT01 # \x1b[31mshow",
+        ],
+    ];
+    for reads in cases {
+        let output = render(reads);
+        assert_eq!(
+            output,
+            b"FGT01 # \x1b[39mshow\x08 \x08\x1b[31mx\r\nFGT01 # \x1b[39mshow",
+            "{} reads: {:?}",
+            reads.len(),
+            String::from_utf8_lossy(&output)
+        );
+    }
+}
+
+/// Through the binary on a PTY: the redraw reaches the terminal as written.
+#[test]
+fn pty_a_cell_redrawn_after_a_backspace_keeps_its_color() {
+    let reads: [&[u8]; 2] = [b"% ab", b"\x08\x1b[90mb"];
+    let run = pty_reads(5, 40, &[], &reads);
+    assert_eq!(
+        run.renders,
+        b"% ab\x08\x1b[90mb",
+        "{:?}",
+        String::from_utf8_lossy(&run.renders)
+    );
+}

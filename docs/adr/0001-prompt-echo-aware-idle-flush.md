@@ -103,3 +103,11 @@ When nothing waits, every path is the one described above.
 - **Regular files are unchanged.** A file always polls ready, so it is never asked, and its output does not depend on where its reads end any more than before.
 - **Accepted limitation.** A line whose rest has not arrived when the read ends (a slow link, a program that pauses inside a line) is judged as before.
 - Guards: `a_line_cut_after_text_shaped_like_a_prompt_is_drawn_as_in_one_read_while_output_waits`, `an_address_cut_after_its_first_colon_is_colored_whole_while_output_waits`, `a_bracketed_address_and_its_port_are_colored_as_in_one_read` (red before this change), and `a_prompt_and_the_keys_typed_at_it_are_drawn_with_their_own_read_when_no_output_waits`, `a_prompt_read_while_its_typed_keys_wait_is_drawn_by_the_first_key`, `the_text_of_a_line_cut_in_two_reads_never_changes`, `a_read_held_while_output_waits_leaves_the_layout_modes_as_one_read`.
+
+## Amendment 6: the rewritten-line signal also keeps a redrawn line's colors (2026-12-08)
+
+`line_rewritten_in_place` has a second reader. `prompt_echo_source_sgr_plan_and_controls` no longer takes a program's colors out of the first line of a read that goes on with a prompt line, up to its first CR or LF, in the cases `SECURITY.md` lists (in short: the signal is set, or that part of the read holds a backspace or a CSI ending in `D`, `P`, `X`, `@` or `A`). zsh redrawing cells already on its line leaves its suggestion gray on, and taking that out left deleted words on the screen in the normal color.
+
+- **What sets and clears the signal is unchanged**, so the idle flushes are unchanged.
+- **One cost stated above grew.** The bytes of a read that starts on the alternate screen or switches to it stay unobserved. That could only cost a flush; now a backspace among them also does not keep the colors of a later read on its line.
+- Guards: `tests/prompt_redraw.rs`, the tests from `a_line_editor_redrawing_its_command_line_keeps_its_colors` to `pty_a_cell_redrawn_after_a_backspace_keeps_its_color`: the first three from recorded zsh bytes, the others from short made-up lines (`% ab`, `FGT01 # `).

@@ -233,7 +233,9 @@ pub struct StreamingHighlighter {
     /// either alternate-screen switch. This is the shape half of the line-edit
     /// flush trigger. It is deliberately NOT derived from `visible_line_tail`,
     /// which is capped and can age the control out of a long rewritten line,
-    /// and NOT reset per chunk, since a redraw spans several reads.
+    /// and NOT reset per chunk, since a redraw spans several reads. It also
+    /// keeps the program's colors on the line, see
+    /// `prompt_echo_source_sgr_plan_and_controls`.
     line_rewritten_in_place: bool,
     /// True when the read loop holds bytes cut off at the end of the chunk
     /// being pushed (an unfinished control or character) for the next read.
@@ -1535,7 +1537,11 @@ impl StreamingHighlighter {
             && (contains_prompt_echo_before_lf_visible(
                 &self.visible_line_tail,
                 combined.visible_bytes(),
-            ) || prompt_echo_has_active_source_sgr(combined.bytes(), &self.visible_line_tail))
+            ) || prompt_echo_has_active_source_sgr(
+                combined.bytes(),
+                &self.visible_line_tail,
+                self.line_rewritten_in_place,
+            ))
         {
             let Some(prefix_len) =
                 prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
@@ -1637,7 +1643,9 @@ impl StreamingHighlighter {
         // observed after that clear and re-arm the rewrite signal. Uses the
         // chunk-entry value; `self.alternate_screen` is already false here for a
         // disable chunk. Cost: bytes sharing a read with a screen switch go
-        // unobserved, which at most skips a flush.
+        // unobserved: that can skip a flush, and a backspace among them does
+        // not keep the colors of a later read on its line
+        // (`prompt_echo_source_sgr_plan_and_controls`).
         if !alternate_screen_chunk {
             self.observe_interactive_visible_chunk(&processed);
         }
@@ -2058,6 +2066,7 @@ impl StreamingHighlighter {
         let neutralized = neutralize_prompt_echo_source_sgr_on(
             input,
             &self.visible_line_tail,
+            self.line_rewritten_in_place,
             self.interactive_reset_mode(),
             &self.native_sgr,
         );
@@ -2238,6 +2247,7 @@ struct AnsiRange {
 fn neutralize_prompt_echo_source_sgr_on(
     input: &[u8],
     previous_visible_tail: &[u8],
+    line_rewritten_in_place: bool,
     reset_mode: ResetMode,
     rendition: &NativeSgrState,
 ) -> NeutralizedPromptEcho {
@@ -2245,7 +2255,11 @@ fn neutralize_prompt_echo_source_sgr_on(
         mut remove_ranges,
         mut reset_positions,
         controls,
-    } = prompt_echo_source_sgr_plan_and_controls(input, previous_visible_tail);
+    } = prompt_echo_source_sgr_plan_and_controls(
+        input,
+        previous_visible_tail,
+        line_rewritten_in_place,
+    );
     if remove_ranges.is_empty() {
         return NeutralizedPromptEcho {
             bytes: input.to_vec(),
@@ -2389,8 +2403,13 @@ fn prompt_echo_source_sgr_reset(reset_mode: ResetMode) -> &'static [u8] {
     }
 }
 
-fn prompt_echo_has_active_source_sgr(input: &[u8], previous_visible_tail: &[u8]) -> bool {
-    let (remove_ranges, _) = prompt_echo_source_sgr_plan(input, previous_visible_tail);
+fn prompt_echo_has_active_source_sgr(
+    input: &[u8],
+    previous_visible_tail: &[u8],
+    line_rewritten_in_place: bool,
+) -> bool {
+    let (remove_ranges, _) =
+        prompt_echo_source_sgr_plan(input, previous_visible_tail, line_rewritten_in_place);
     !remove_ranges.is_empty()
 }
 
@@ -2406,14 +2425,23 @@ struct PromptEchoSgrPlan {
 fn prompt_echo_source_sgr_plan(
     input: &[u8],
     previous_visible_tail: &[u8],
+    line_rewritten_in_place: bool,
 ) -> (Vec<(usize, usize)>, Vec<usize>) {
-    let plan = prompt_echo_source_sgr_plan_and_controls(input, previous_visible_tail);
+    let plan = prompt_echo_source_sgr_plan_and_controls(
+        input,
+        previous_visible_tail,
+        line_rewritten_in_place,
+    );
     (plan.remove_ranges, plan.reset_positions)
 }
 
+/// `line_rewritten_in_place` is true when an earlier input moved the cursor
+/// back on the line this input continues, as
+/// `StreamingHighlighter::line_rewritten_in_place` records it.
 fn prompt_echo_source_sgr_plan_and_controls(
     input: &[u8],
     previous_visible_tail: &[u8],
+    line_rewritten_in_place: bool,
 ) -> PromptEchoSgrPlan {
     // Most chunks carry no escape at all; skip building the visible-byte map
     // for them. Any ESC, raw C1 or UTF-8 C1 (`C2 xx`) form contains one of
@@ -2443,8 +2471,17 @@ fn prompt_echo_source_sgr_plan_and_controls(
         let first_line_continues_prompt = line_start == 0
             && (looks_like_prompt_tail(previous_visible_tail)
                 || contains_prompt_echo_in_visible_line(previous_visible_tail));
+        // A line editor redrawing cells already on its line (zsh drawing a
+        // suggestion after Ctrl+W) moves the cursor back over the line, and
+        // may leave its color on for the cells after it. That is not a
+        // command appended after a prompt: its colors stay. A backspace or an
+        // in-line cursor-back, delete or insert counts in this input or in an
+        // earlier one until the line ends; `CSI A` counts in this input only.
+        let line_redrawn_in_place = first_line_continues_prompt
+            && (line_rewritten_in_place
+                || moves_back_on_first_line(input, &visible, line_end, &ansi_ranges));
 
-        if line_start < line_end {
+        if line_start < line_end && !line_redrawn_in_place {
             // The first line goes on what is already written of its line: a
             // prompt starts where that line starts.
             let written = if line_start == 0 && !first_line_continues_prompt {
@@ -2502,6 +2539,33 @@ fn prompt_echo_source_sgr_plan_and_controls(
         reset_positions,
         controls: ansi_ranges,
     }
+}
+
+/// True when the first line of `input`, its visible bytes up to `line_end`
+/// and its controls up to the `\r` or `\n` that ends it, holds a backspace
+/// or a control a line editor uses to move back over the line, edit it in
+/// place or go up to the row a wrapped line goes on from: a CSI ending in
+/// `D`, `P`, `X` or `@` (as [`is_in_place_line_edit_sequence`]) or in `A`.
+/// The control is not read further: its count, an intermediate byte or a
+/// private marker do not matter.
+fn moves_back_on_first_line(
+    input: &[u8],
+    visible: &[VisibleByte],
+    line_end: usize,
+    controls: &[AnsiRange],
+) -> bool {
+    let line_raw_end = visible
+        .get(line_end)
+        .map_or(input.len(), |mapped| mapped.raw);
+    visible[..line_end].iter().any(|mapped| mapped.byte == 0x08)
+        || controls
+            .iter()
+            .take_while(|range| range.start < line_raw_end)
+            .any(|range| {
+                let control = &input[range.start..range.end];
+                is_in_place_line_edit_sequence(control)
+                    || (is_csi_sequence(control) && control.last() == Some(&b'A'))
+            })
 }
 
 fn visible_byte_map_and_ansi_ranges(input: &[u8]) -> (Vec<VisibleByte>, Vec<AnsiRange>) {
@@ -7581,6 +7645,7 @@ fn neutralize_prompt_echo_source_sgr(
     neutralize_prompt_echo_source_sgr_on(
         input,
         previous_visible_tail,
+        false,
         reset_mode,
         &NativeSgrState::default(),
     )
@@ -10843,7 +10908,7 @@ rules:
     fn prompt_source_sgr_plan_is_empty_without_escapes() {
         for input in [b"router# show version".as_slice(), "~/src ❯ ls".as_bytes()] {
             assert_eq!(
-                super::prompt_echo_source_sgr_plan(input, b""),
+                super::prompt_echo_source_sgr_plan(input, b"", false),
                 (Vec::new(), Vec::new())
             );
             assert_eq!(

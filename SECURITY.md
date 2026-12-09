@@ -183,7 +183,27 @@ examples that preserve only the token shape needed to reproduce the issue.
   prompt, in every locale; in a UTF-8 locale a color that
   stands between a character cut short and a byte that could go on with it
   is kept, so taking colors out does not join the two into a character the
-  program did not send. In a UTF-8 locale, when the byte right after a string
+  program did not send. It keeps the colors of a line the program redraws in
+  place, as a line editor such as zsh's does: a read that goes on with a line
+  that so far looks like a prompt, or a prompt and a command, keeps its
+  colors up to its first CR or LF when that part of it holds, before or after
+  the colored text, a backspace or a CSI whose last byte is `D`, `P`, `X`,
+  `@` or `A`, whatever that control does (these are the controls a line
+  editor uses to move back, edit in place, or go up to the row a wrapped
+  line goes on from); or when an earlier read held any of these but a CSI
+  ending in `A` since the last CR or LF or switch to or from the alternate
+  screen. A backspace, CR or LF inside an escape sequence is not counted as
+  one for this, and a read that starts on the alternate screen or switches
+  to it counts none of these controls for the reads after it. So one
+  backspace byte keeps the program's colors until the next CR or LF or a
+  switch to or from the alternate screen, wherever the cursor goes in
+  between: a device that echoes a typed Backspace as BS SP BS keeps the
+  colors it sends after that Backspace and before the next CR or LF, as
+  without PrismTTY; a color it leaves on there stays on past the line end,
+  and a color taken out before the Backspace stays out. A prompt and a
+  redraw that arrive in one read, and a part of a redraw cut off by a read
+  where neither holds, are still taken as a command echoed after a prompt.
+  In a UTF-8 locale, when the byte right after a string
   dropped for its size is one from 80 to BF, which can only go on with a
   character, PrismTTY writes `?` in front of that byte: with the string gone,
   that byte and a character cut short in front of the string, or in front of
