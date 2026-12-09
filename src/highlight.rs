@@ -1643,7 +1643,9 @@ impl StreamingHighlighter {
         // observed after that clear and re-arm the rewrite signal. Uses the
         // chunk-entry value; `self.alternate_screen` is already false here for a
         // disable chunk. Cost: bytes sharing a read with a screen switch go
-        // unobserved, which at most skips a flush.
+        // unobserved: that can skip a flush, and a backspace among them does
+        // not keep the colors of a later read on its line
+        // (`prompt_echo_source_sgr_plan_and_controls`).
         if !alternate_screen_chunk {
             self.observe_interactive_visible_chunk(&processed);
         }

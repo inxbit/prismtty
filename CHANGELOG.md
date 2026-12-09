@@ -134,24 +134,26 @@ All notable changes to PrismTTY are documented here.
   out as if it were a color left on for a command echoed after a prompt. A
   line that the program redraws in place now keeps its colors: a read that
   goes on with a prompt line keeps them up to its first CR or LF when that
-  part of it holds a backspace outside an escape sequence or a CSI whose
-  last byte is `D`, `P`, `X`, `@` or `A`, whatever that control moves (the
-  controls a line editor uses to move back, edit in place, or go up a row),
-  and so does a later read when an earlier one held any of these but a CSI
-  ending in `A` since the last CR or LF or switch to or from the alternate
-  screen. So one backspace keeps a program's colors until the next CR or LF
-  or such a switch, wherever the cursor goes in between: a device that
-  echoes a typed Backspace as BS SP BS keeps the colors it sends after that
-  Backspace and before the next CR or LF, as without PrismTTY; a color it
-  leaves on there stays on past the line end, and a color taken out before
-  the Backspace stays out. A color left on for a command echoed after a
-  prompt is still taken out (`% ab` and then `ESC[90mxy` still loses its
-  gray), and so is one in a redraw that arrives in the same read as its
-  prompt, or in a part of a redraw, cut off by a read, that holds none of
-  these controls when no earlier read held one, such as a suggestion cut off
-  by a read while you type. `SECURITY.md` says which
-  reads keep their colors. 1.5.2, 1.6.10 and 1.6.11 have the bug (run on
-  macOS); older versions were not run.
+  part of it holds a backspace or a CSI whose last byte is `D`, `P`, `X`,
+  `@` or `A`, whatever that control does (the controls a line editor uses to
+  move back, edit in place, or go up a row), and so does a later read when
+  an earlier one held any of these but a CSI ending in `A` since the last CR
+  or LF or switch to or from the alternate screen. A backspace, CR or LF
+  inside an escape sequence is not counted as one for this, and a read that
+  starts on the alternate screen or switches to it counts none of these
+  controls for the reads after it. So one backspace keeps a program's colors
+  until the next CR or LF or such a switch, wherever the cursor goes in
+  between: a device that echoes a typed Backspace as BS SP BS keeps the
+  colors it sends after that Backspace and before the next CR or LF, as
+  without PrismTTY; a color it leaves on there stays on past the line end,
+  and a color taken out before the Backspace stays out. A color left on for
+  a command echoed after a prompt is still taken out (`% ab` and then
+  `ESC[90mxy` still loses its gray), and so is one in a redraw that arrives
+  in the same read as its prompt, or in a part of a redraw, cut off by a
+  read, that holds none of these controls when no earlier read held one,
+  such as a suggestion cut off by a read while you type. `SECURITY.md` says
+  which reads keep their colors. 1.5.2, 1.6.10 and 1.6.11 have the bug (run
+  on macOS); older versions were not run.
 
 ### Documentation
 
