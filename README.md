@@ -547,6 +547,10 @@ Important options:
 - `--no-minimal-reset` uses full SGR resets in interactive streams for terminal
   emulators that ignore minimal foreground/background resets. It can also be
   enabled with `PRISMTTY_NO_MINIMAL_RESET=1` or `PRISMTTY_NO_39_49_RESETS=1`.
+  A rule's `bold` is written on a terminal only with this option: without a
+  full reset, ending bold takes SGR 22, which also ends a faint the program
+  set. The other attributes and the colors of a rule are written either way,
+  and to a pipe or a file `bold` is always written.
 - `--trace-io <file>` appends hex-encoded PTY input/output plus
   rendered-output diagnostics. Trace files include all keystrokes and output
   until the file reaches 64 MiB, including passwords typed during the session.

@@ -35,6 +35,15 @@ All notable changes to PrismTTY are documented here.
   machine; its message was produced on macOS by a direct call of
   portable-pty.
 
+### Documentation
+
+- The README now says when a rule's `bold` is written: on a terminal only
+  with `--no-minimal-reset`, to a pipe or a file always. Without a full
+  reset, ending bold takes SGR 22, which also ends a faint the program set,
+  so a rule whose `color` is only `bold` shows nothing on a terminal by
+  default. No behavior changed; the README's own example uses `bold` and
+  did not say so.
+
 ## 1.6.12 - 2026-12-09
 
 ### Fixed
