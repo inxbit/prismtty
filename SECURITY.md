@@ -211,8 +211,23 @@ examples that preserve only the token shape needed to reproduce the issue.
   byte is one of `A` to `H` or `f`, the rules' own colors come on top, each
   ending on the program's color); a color it leaves on there stays on past
   the line end, and a color taken out before the Backspace stays out. A
-  part of a redraw cut off by a read where none of this holds is still
-  taken as a command echoed after a prompt.
+  read cut inside a redraw, before the control that moves back, holds none
+  of this. So when the color removal would act on the end of a read, after
+  its last CR or LF, and more output already waits as the read ends,
+  PrismTTY holds what it has not yet written, at most 4096 bytes and only
+  when its controls, one cut off at its end included, change nothing when
+  seen a second time, and judges it with that output as one read: a read
+  cut inside a redraw may so keep its colors. Whether that output already
+  waits depends on timing: when it does not, such a read is still taken as
+  a command echoed after a prompt. In the same way a device's colored echo
+  of a command may keep its color when the echo of a Backspace already
+  waits after it, as when the two arrive in one read. What is held is
+  written with a later read, or at the end of input or when the read loop
+  draws held echo. A read that moves the cursor (a CSI whose last byte is
+  one of `A` to `H` or `f`) and in which an earlier line already reads as
+  a prompt and a command can keep the colors of the prompt lines after
+  that line: `% ab`, CR LF, `r1# `, ESC[31m, `show` and ESC[1G in one read
+  are written as they came.
   In a UTF-8 locale, when the byte right after a string
   dropped for its size is one from 80 to BF, which can only go on with a
   character, PrismTTY writes `?` in front of that byte: with the string gone,

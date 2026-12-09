@@ -2509,3 +2509,62 @@ fn a_row_gone_up_counts_only_until_the_line_ends() {
         String::from_utf8_lossy(&after_the_alternate_screen)
     );
 }
+
+/// `bytes` without its SGR sequences.
+fn without_sgr(bytes: &[u8]) -> Vec<u8> {
+    let mut output = Vec::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index..].starts_with(b"\x1b[") {
+            let body = bytes[index + 2..]
+                .iter()
+                .position(|byte| !matches!(byte, b'0'..=b'9' | b';' | b':'))
+                .map(|len| index + 2 + len);
+            if let Some(end) = body.filter(|&end| bytes[end] == b'm') {
+                index = end + 1;
+                continue;
+            }
+        }
+        output.push(bytes[index]);
+        index += 1;
+    }
+    output
+}
+
+/// Through the binary on a PTY: after a prompt, one write of 1337 bytes, as
+/// zsh draws a recalled command in gray after a typed `e` and then goes back
+/// to the line start. On macOS a terminal read holds at most 1024 bytes, so
+/// the write reaches PrismTTY cut before its move-back; when the rest
+/// already waits as the first read ends, the cut read is held and the gray
+/// kept, as in one read, and when it does not yet wait, the gray of the cut
+/// read is taken out. On Linux the write arrives in one read. On both, the
+/// text is the program's, whole and in order, and the colors are those of
+/// one read or those of the reads PrismTTY made with nothing held: which one
+/// depends on timing, so this test accepts both.
+#[test]
+fn pty_a_redraw_longer_than_one_read_keeps_its_text_and_colors_of_one_read_or_of_its_reads() {
+    let prompt: &[u8] = b"% ";
+    let mut write = b"\x1b[32me\x1b[39m\x1b[90mcho ".to_vec();
+    for _ in 0..130 {
+        write.extend_from_slice(b"abcdefghij");
+    }
+    write.extend_from_slice(b"\x1b[39m\x1b[K\x1b[10A\x08\x08\x08\x08");
+    assert_eq!(write.len(), 1337);
+    let script = format!("{}; {}", printf_script(prompt), printf_script(&write));
+    let run = run_in_pty_in("en_US.UTF-8", 40, 120, &[], &script, |_, _| {});
+    assert_eq!(run.reads.concat(), [prompt, &write].concat());
+    let reads: Vec<&[u8]> = run.reads.iter().map(Vec::as_slice).collect();
+    let one_read = render_on(40, 120, &[prompt, &write]);
+    let as_read = render_on(40, 120, &reads);
+    let lens: Vec<usize> = reads.iter().map(|read| read.len()).collect();
+    assert_eq!(
+        without_sgr(&run.renders),
+        without_sgr(&[prompt, &write].concat()),
+        "reads of {lens:?} bytes"
+    );
+    assert!(
+        run.renders == one_read || run.renders == as_read,
+        "reads of {lens:?} bytes: {:?}",
+        String::from_utf8_lossy(&run.renders)
+    );
+}

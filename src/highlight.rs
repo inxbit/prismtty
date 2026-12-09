@@ -77,6 +77,9 @@ const MAX_COMPILED_RULES: usize = 512;
 /// accepts. A prompt candidate end is never ASCII whitespace, so no candidate end
 /// past this offset can begin a prompt echo; scans stop there.
 const MAX_PROMPT_TAIL_BYTES: usize = 180;
+/// The most bytes held for the output after them when the prompt-echo color
+/// removal would act on a read (see `hold_for_color_removal`).
+const MAX_HELD_FOR_COLOR_REMOVAL_BYTES: usize = 4096;
 /// How many runtime match errors a rule may hit on one chunk before the scan
 /// gives up. Each error means PCRE2 spent its whole match budget at that
 /// starting position, so recovery has to stay bounded; a handful is enough to
@@ -225,6 +228,12 @@ pub struct StreamingHighlighter {
     /// tail at a different split site. The shape half lives in the visible line,
     /// not here, so the signal survives a redraw delivered across several reads.
     pending_from_interactive_split: bool,
+    /// True when `pending` holds a whole read that the prompt-echo color
+    /// removal would act on, held because more output already waited after
+    /// it (`hold_for_color_removal`). The next read is pushed after it as one
+    /// read; `finish` and `flush_buffered_echo` write it as if nothing had
+    /// waited.
+    pending_held_for_color_removal: bool,
     /// True when the current visible line has been rewritten in place: a
     /// backspace or a CSI cursor-back / in-line delete moved back over text
     /// already on the line so new text could be written over it. Sticky for the
@@ -1273,6 +1282,7 @@ impl StreamingHighlighter {
             oversized_string_controls: OversizedStringControlFilter::default(),
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
+            pending_held_for_color_removal: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1300,6 +1310,7 @@ impl StreamingHighlighter {
             oversized_string_controls: OversizedStringControlFilter::default(),
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
+            pending_held_for_color_removal: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1327,6 +1338,7 @@ impl StreamingHighlighter {
             oversized_string_controls: OversizedStringControlFilter::default(),
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
+            pending_held_for_color_removal: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1354,6 +1366,7 @@ impl StreamingHighlighter {
             oversized_string_controls: OversizedStringControlFilter::default(),
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
+            pending_held_for_color_removal: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1470,6 +1483,7 @@ impl StreamingHighlighter {
         };
 
         let mut combined = std::mem::take(&mut self.pending);
+        self.pending_held_for_color_removal = false;
         combined.extend_from_slice(&incoming);
         let filtered = self.oversized_string_controls.filter_reassembled(&combined);
         let chunk = AnsiChunk::new(filtered);
@@ -1572,6 +1586,9 @@ impl StreamingHighlighter {
                 // rest, as on every other path: written now, it would be cut
                 // again by whatever the next chunk puts before that rest.
                 let keep = flushable_pending_len(combined.bytes());
+                if self.hold_for_color_removal(&combined, keep) {
+                    return Vec::new();
+                }
                 self.pending = combined.bytes[keep..].to_vec();
                 let output = self.emit_prompt_echo_passthrough(&combined.bytes[..keep]);
                 self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
@@ -1605,6 +1622,9 @@ impl StreamingHighlighter {
                 prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
             else {
                 let keep = flushable_pending_len(combined.bytes());
+                if self.hold_for_color_removal(&combined, keep) {
+                    return Vec::new();
+                }
                 self.pending = combined.bytes[keep..].to_vec();
                 let output = self.emit_prompt_echo_passthrough(&combined.bytes[..keep]);
                 self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
@@ -1675,6 +1695,7 @@ impl StreamingHighlighter {
     /// result is empty when nothing is buffered and no style is active.
     /// Noninteractive streams never append this end-of-input reset.
     pub fn finish(&mut self) -> Vec<u8> {
+        let mut output = self.release_held_for_color_removal();
         let mut pending = std::mem::take(&mut self.pending);
         self.oversized_string_controls
             .drop_unfinished_string(&mut pending);
@@ -1683,7 +1704,7 @@ impl StreamingHighlighter {
             .map(|start| pending.split_off(start))
             .unwrap_or_default();
         let pending = AnsiChunk::new(pending);
-        let mut output = self.highlight_output_chunk(&pending);
+        output.extend(self.highlight_output_chunk(&pending));
         output.extend(incomplete_utf8);
         if self.passthrough_single_byte_chunks {
             self.reset_interactive_overlay(&mut output);
@@ -1748,21 +1769,22 @@ impl StreamingHighlighter {
     /// a token. It is a no-op for noninteractive streams, where speculative
     /// token buffering is required for correct highlighting.
     pub(crate) fn flush_buffered_echo(&mut self) -> Vec<u8> {
+        let mut output = self.release_held_for_color_removal();
         if !self.passthrough_single_byte_chunks || self.pending.is_empty() {
-            return Vec::new();
+            return output;
         }
 
         // Keep only a trailing incomplete escape buffered; its completing bytes
         // arrive in the same burst and emitting a partial escape corrupts output.
         let flush_len = flushable_pending_len(&self.pending);
         if flush_len == 0 {
-            return Vec::new();
+            return output;
         }
 
         let mut flushed = std::mem::take(&mut self.pending);
         self.pending = flushed.split_off(flush_len);
         let processed = AnsiChunk::new(flushed);
-        let mut output = self.highlight_output_chunk(&processed);
+        output.extend(self.highlight_output_chunk(&processed));
         self.observe_interactive_visible_chunk(&processed);
         self.reset_interactive_overlay_after_prompt_tail(&mut output);
         output
@@ -2077,6 +2099,47 @@ impl StreamingHighlighter {
     /// redraws in place.
     fn line_redrawn_so_far(&self) -> bool {
         self.line_rewritten_in_place || self.line_went_up
+    }
+
+    /// Holds `combined`, a read the prompt-echo color removal would act on,
+    /// when more output already waits after it, so that it is judged with
+    /// that output as one read: a read can end inside the first write after
+    /// a prompt, before the write moves back over the line, and its color
+    /// would be taken out where one read keeps it. `keep` is the length of
+    /// `combined` without a control or character cut off at its end. Holds
+    /// at most `MAX_HELD_FOR_COLOR_REMOVAL_BYTES`, and only when seeing the
+    /// controls of all of `combined` again changes no layout mode, as the
+    /// next push sees them again. Returns whether it held.
+    fn hold_for_color_removal(&mut self, combined: &AnsiChunk, keep: usize) -> bool {
+        // The removal is asked about what would be written now, without the
+        // cut-off end, which waits for its rest either way; the controls are
+        // judged on all that the next push reads again, the cut-off end too.
+        if !self.output_waits
+            || combined.bytes().len() > MAX_HELD_FOR_COLOR_REMOVAL_BYTES
+            || !prompt_echo_has_active_source_sgr(
+                &combined.bytes()[..keep],
+                &self.visible_line_tail,
+                self.line_redrawn_so_far(),
+            )
+            || !seen_twice_changes_no_layout_mode(&combined.tokens)
+        {
+            return false;
+        }
+        self.pending = combined.bytes().to_vec();
+        self.pending_held_for_color_removal = true;
+        true
+    }
+
+    /// Writes a read held by `hold_for_color_removal` as it is written when
+    /// no output waits after it, and leaves in `pending` what that leaves.
+    /// `output_waits` is false here: the read loop sets it just before a
+    /// push, and every push clears it.
+    fn release_held_for_color_removal(&mut self) -> Vec<u8> {
+        if !std::mem::take(&mut self.pending_held_for_color_removal) {
+            return Vec::new();
+        }
+        let held = std::mem::take(&mut self.pending);
+        self.push_combined_chunk(AnsiChunk::new(held))
     }
 
     fn emit_prompt_echo_passthrough(&mut self, input: &[u8]) -> Vec<u8> {
@@ -10226,6 +10289,300 @@ rules:
         );
     }
 
+    /// Pushes `reads` into an interactive stream with no rules, with output
+    /// waiting after the reads whose index is in `waiting`, then finishes.
+    /// Returns what each push wrote, and what `finish` wrote last.
+    fn pushed_while_output_waits(reads: &[&[u8]], waiting: &[usize]) -> Vec<Vec<u8>> {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut stream = StreamingHighlighter::new_interactive(highlighter);
+        let mut writes = Vec::new();
+        for (index, read) in reads.iter().enumerate() {
+            stream.set_output_waits(waiting.contains(&index));
+            writes.push(stream.push(read));
+        }
+        writes.push(stream.finish());
+        writes
+    }
+
+    /// Reads cut inside the first write after a prompt, before the write moves
+    /// back over the line, each with the read it was cut from: a recalled
+    /// command cut in its colored word, a suggestion cut before its reset,
+    /// and a redraw cut before its cursor-back.
+    const CUT_AFTER_A_PROMPT: [(&[u8], &[u8], &[u8]); 3] = [
+        (b"% ", b"\x1b[32ms", b"sh\x1b[39m user@host.example.net"),
+        (
+            b"% ",
+            b"s\x1b[90msh user@host.example.net",
+            b"\x1b[39m\x1b[24D",
+        ),
+        (b"% aa bb", b"\x1b[90mb", b"b\x1b[2D"),
+    ];
+
+    // A read that the prompt-echo color removal would act on, and after which
+    // more output already waits, is held and judged with the next read: the
+    // stream writes what it writes when the two come in one read.
+    #[test]
+    fn a_read_the_color_removal_would_act_on_waits_for_the_output_after_it() {
+        for (prompt, cut, rest) in CUT_AFTER_A_PROMPT {
+            let whole = [cut, rest].concat();
+            let one_read = pushed_while_output_waits(&[prompt, &whole], &[]);
+            let held = pushed_while_output_waits(&[prompt, cut, rest], &[1]);
+            assert_eq!(
+                (held[1].as_slice(), held.concat()),
+                (b"".as_slice(), one_read.concat()),
+                "{:?} | {:?}",
+                String::from_utf8_lossy(cut),
+                String::from_utf8_lossy(rest)
+            );
+        }
+    }
+
+    // The same reads with nothing waiting are written at once, the color
+    // taken out as before; and a read after which output waits is written at
+    // once when the removal would not act on it, as on a color followed only
+    // by a character cut off at the end, which waits for its rest anyway.
+    #[test]
+    fn a_read_is_written_at_once_when_nothing_waits_or_the_removal_would_not_act() {
+        let writes = pushed_while_output_waits(&[b"% ab", b"\x1b[90mxy"], &[]);
+        assert_eq!(writes[1], b"\x1b[39mxy");
+        for read in [
+            b"\x1b[90mxy\x1b[39m".as_slice(),
+            b"cd",
+            b"\x1b[90mxy\r\n",
+            b"\x08\x1b[90mb",
+            b"\x1b[90m\xc3",
+        ] {
+            let waiting = pushed_while_output_waits(&[b"% ab", read], &[1]);
+            let not_waiting = pushed_while_output_waits(&[b"% ab", read], &[]);
+            assert!(
+                !waiting[1].is_empty() && waiting == not_waiting,
+                "{:?}: {waiting:?}",
+                String::from_utf8_lossy(read)
+            );
+        }
+    }
+
+    // What the hold keeps is bounded: a read of up to 4096 bytes is held, a
+    // longer one is written at once with the color taken out, as before.
+    #[test]
+    fn a_read_held_for_the_output_after_it_is_bounded() {
+        for (len, held) in [(4095, true), (4096, true), (4097, false)] {
+            let read = [b"\x1b[90m".as_slice(), &vec![b'x'; len - 5]].concat();
+            assert_eq!(read.len(), len);
+            let writes = pushed_while_output_waits(&[b"% ab", &read], &[1]);
+            assert_eq!(writes[1].is_empty(), held, "{len} bytes");
+            let not_waiting = pushed_while_output_waits(&[b"% ab", &read], &[]);
+            assert_eq!(writes.concat(), not_waiting.concat(), "{len} bytes");
+        }
+    }
+
+    // A held read whose rest never comes is written as if nothing had
+    // waited, by whatever drains it: the end of input, or the read loop's
+    // echo flush, which each idle flush and the 250 ms holdback call.
+    #[test]
+    fn a_held_read_whose_rest_never_comes_is_written_as_if_nothing_waited() {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        for (prompt, cut, _) in CUT_AFTER_A_PROMPT.iter().chain([&(
+            b"FGT01 # ".as_slice(),
+            b"\x1b[31mshow".as_slice(),
+            b"".as_slice(),
+        )]) {
+            let mut at_once = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut expected = at_once.push(prompt);
+            expected.extend(at_once.push(cut));
+            let unheld_finish = at_once.finish();
+
+            let mut held = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut ended = held.push(prompt);
+            held.set_output_waits(true);
+            assert_eq!(
+                held.push(cut),
+                b"",
+                "{:?} is held",
+                String::from_utf8_lossy(cut)
+            );
+            ended.extend(held.finish());
+            assert_eq!(
+                ended,
+                [expected.as_slice(), &unheld_finish].concat(),
+                "finish after {:?}",
+                String::from_utf8_lossy(cut)
+            );
+
+            let mut flushed = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut drained = flushed.push(prompt);
+            flushed.set_output_waits(true);
+            assert_eq!(flushed.push(cut), b"");
+            drained.extend(flushed.flush_buffered_echo());
+            assert_eq!(
+                drained,
+                expected,
+                "echo flush after {:?}",
+                String::from_utf8_lossy(cut)
+            );
+            assert_eq!(flushed.finish(), unheld_finish);
+        }
+    }
+
+    // A read with more than one line is cut at its line ends, and only its
+    // last line ends where the read ended: that line alone is held, here one
+    // too long for the hold of a prompt and a typed command (512 bytes).
+    #[test]
+    fn only_the_last_line_of_a_read_is_held_for_the_output_after_it() {
+        let last = [b"% ".as_slice(), &[b'c'; 600], b"\x1b[90mxy"].concat();
+        let read = [b"ab\r\n".as_slice(), &last].concat();
+        let writes = pushed_while_output_waits(&[b"% ", &read, b"z"], &[1]);
+        assert_eq!(super::strip_ansi(&writes[1]), b"ab\r\n");
+        let one_read = pushed_while_output_waits(&[b"% ", &[read.as_slice(), b"z"].concat()], &[]);
+        assert_eq!(writes.concat(), one_read.concat());
+    }
+
+    // A device that echoes a typed Backspace as BS SP BS right after a
+    // command it echoed in color: when the echo of the Backspace already
+    // waits, the two are judged as one read and the color stays, as it does
+    // when they come in one read. With the prompt in a read of its own and
+    // nothing waiting after it, this hold judges them together; with output
+    // waiting after the prompt too, or with the prompt and the echo in one
+    // read, the hold for short reads (#273) already does.
+    #[test]
+    fn a_device_echo_and_the_backspace_waiting_after_it_are_judged_as_one_read() {
+        let one_read =
+            pushed_while_output_waits(&[b"FGT01 # ", b"\x1b[31mshow\x08 \x08\x1b[31mx"], &[])
+                .concat();
+        assert_eq!(one_read, b"FGT01 # \x1b[31mshow\x08 \x08\x1b[31mx");
+        for waiting in [[1].as_slice(), &[0, 1]] {
+            let held = pushed_while_output_waits(
+                &[b"FGT01 # ", b"\x1b[31mshow", b"\x08 \x08\x1b[31mx"],
+                waiting,
+            );
+            assert_eq!(held.concat(), one_read, "waiting after {waiting:?}");
+        }
+        let held =
+            pushed_while_output_waits(&[b"FGT01 # \x1b[31mshow", b"\x08 \x08\x1b[31mx"], &[0]);
+        assert_eq!(
+            (held[0].as_slice(), held.concat()),
+            (b"".as_slice(), one_read),
+            "the prompt and the echo in one read"
+        );
+    }
+
+    // A read the color removal would act on is held only when seeing its
+    // controls a second time, with the next read, is the same as seeing them
+    // once: a cursor save made before insert mode is not, as the second time
+    // it saves the cursor in insert mode. Such a read is written at once.
+    #[test]
+    fn a_read_held_for_the_color_removal_leaves_the_layout_modes_as_one_read() {
+        let (cut, rest) = (
+            b"\x1b7\x1b[4h\x1b[32ms".as_slice(),
+            b"sh\x1b[39m user@host.example.net\x1b[24D".as_slice(),
+        );
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut one = StreamingHighlighter::new_interactive(highlighter.clone());
+        let _ = one.push(b"% ");
+        let _ = one.push(&[cut, rest].concat());
+        let mut two = StreamingHighlighter::new_interactive(highlighter);
+        let _ = two.push(b"% ");
+        two.set_output_waits(true);
+        let written = two.push(cut);
+        let _ = two.push(rest);
+        assert_eq!(
+            (
+                written.is_empty(),
+                one.layout_modes.unlisted_control,
+                two.layout_modes.unlisted_control
+            ),
+            (false, false, false)
+        );
+    }
+
+    // A held read is judged with the highlighter in force when its rest
+    // comes: a profile switch or a reload in between does not lose it.
+    #[test]
+    fn a_read_held_across_a_highlighter_change_is_written_whole() {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        for (prompt, cut, rest) in CUT_AFTER_A_PROMPT {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = stream.push(prompt);
+            stream.set_output_waits(true);
+            output.extend(stream.push(cut));
+            stream.replace_highlighter(highlighter.clone());
+            stream.replace_highlighter_generation(highlighter.clone());
+            stream.set_terminal_size(24, 80);
+            output.extend(stream.push(rest));
+            output.extend(stream.finish());
+            let one_read = pushed_while_output_waits(&[prompt, &[cut, rest].concat()], &[]);
+            assert_eq!(output, one_read.concat());
+        }
+    }
+
+    // A held read is pushed again with the next read, so its controls are
+    // judged on the whole read, the one cut off at its end included. A
+    // string control cut off there, held, would go through the filter of
+    // strings over 16 KiB a second time: once it ran past that size, which
+    // drops it either way, an earlier one of the same kind and the text
+    // between the two were dropped too. Such a read is written at once.
+    #[test]
+    fn a_read_that_ends_in_a_cut_string_control_is_not_held_for_the_color_removal() {
+        let cut = b"\x1b]0;t\x07\x1b[90mab\x1b]0;xxxxxxxx".as_slice();
+        let rest = [vec![b'x'; 16 * 1024].as_slice(), b"\x07cd"].concat();
+        let waiting = pushed_while_output_waits(&[b"% ", cut, &rest], &[1]);
+        let not_waiting = pushed_while_output_waits(&[b"% ", cut, &rest], &[]);
+        assert_eq!(
+            (
+                waiting[1].is_empty(),
+                String::from_utf8_lossy(&waiting.concat())
+            ),
+            (false, String::from_utf8_lossy(&not_waiting.concat()))
+        );
+    }
+
+    // A held read can end inside a character: the part cut off is held with
+    // it, and the next read completes it.
+    #[test]
+    fn a_held_read_cut_inside_a_character_keeps_the_part_cut_off() {
+        let (cut, rest) = (
+            b"\x1b[32ms\xc3".as_slice(),
+            b"\xa9h\x1b[39m user\x1b[5D".as_slice(),
+        );
+        let held = pushed_while_output_waits(&[b"% ", cut, rest], &[1]);
+        let one_read = pushed_while_output_waits(&[b"% ", &[cut, rest].concat()], &[]);
+        assert_eq!(
+            (held[1].as_slice(), held.concat()),
+            (b"".as_slice(), one_read.concat())
+        );
+    }
+
+    // A held read written with the next read is held no longer: a prompt and
+    // a typed command that this push holds while output waits are drawn by
+    // the echo flush with the rules, as when the first read was not held.
+    #[test]
+    fn a_held_read_written_with_the_next_read_leaves_nothing_held() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let mut drawn = Vec::new();
+        for first_waits in [true, false] {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = stream.push(b"% ");
+            stream.set_output_waits(first_waits);
+            output.extend(stream.push(b"\x1b[90mab"));
+            stream.set_output_waits(true);
+            output.extend(stream.push(b"c\r\nrouter# error"));
+            let flushed = stream.flush_buffered_echo();
+            output.extend_from_slice(&flushed);
+            output.extend(stream.finish());
+            drawn.push((flushed, output));
+        }
+        assert_eq!(drawn[0].0, b"router# \x1b[38;2;255;0;0merror");
+        assert_eq!(drawn[0], drawn[1]);
+    }
+
     // Regression: a shell recalling history with an arrow key rewrites the input
     // line by backspacing over it. The rewritten line ends mid-token (no
     // delimiter after `=`), so the tail stays buffered, and the arrow key never
@@ -14284,6 +14641,113 @@ rules:
         assert!(
             failures.is_empty(),
             "{} cases lose or reorder bytes, first: {:#?}",
+            failures.len(),
+            &failures[..failures.len().min(5)]
+        );
+    }
+
+    // The same with output waiting after random reads. A read the prompt-echo
+    // color removal would act on is then held, and written with a later
+    // push, by the echo flush or at the end of input. The bytes are the
+    // program's, whole and in order; and a held read that the echo flush
+    // drains is written as the same read pushed with nothing waiting.
+    #[test]
+    fn interactive_output_keeps_the_program_bytes_when_output_waits_after_random_reads() {
+        let pieces: [&[u8]; 30] = [
+            b"a",
+            b"show run",
+            b" ",
+            b"% ",
+            b"router# ",
+            b"user@host:~$ ",
+            "\u{276f} ".as_bytes(),
+            b"\x1b[32m",
+            b"\x1b[90m",
+            b"\x1b[1;31m",
+            b"\x1b[38;2;1;2;3m",
+            b"\x1b[39m",
+            b"\x1b[0m",
+            b"\x1b[m",
+            b"\x08",
+            b"\x08 \x08",
+            b"\x1b[D",
+            b"\x1b[3D",
+            b"\x1b[A",
+            b"\x1b[P",
+            b"\x1b[K",
+            b"\x1b[J",
+            b"\x1b[24C",
+            b"\x1b[?2004h",
+            b"\x1b[?2004l",
+            b"\r",
+            b"\n",
+            b"\r\n",
+            "\u{e9}".as_bytes(),
+            b"\x1b]0;title\x07",
+        ];
+        let mut state: u64 = 0x9e37_79b9_7f4a_7c15;
+        let mut below = |bound: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % bound as u64) as usize
+        };
+        let highlighters = empty_and_generic_highlighters();
+        let mut failures = Vec::new();
+        let mut held = 0;
+        let mut drained = 0;
+        for case in 0..2000 {
+            let mut line = Vec::new();
+            for _ in 0..1 + below(25) {
+                line.extend_from_slice(pieces[below(pieces.len())]);
+            }
+            let mut reads = Vec::new();
+            let mut start = 0;
+            while start < line.len() {
+                let end = start + 1 + below(12.min(line.len() - start));
+                reads.push((&line[start..end], below(2) == 0, below(3) == 0));
+                start = end;
+            }
+            let expected = terminal_units_without_sgr(&line);
+            for (name, highlighter) in &highlighters {
+                let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+                let mut output = Vec::new();
+                for (read, waiting, flush_after) in &reads {
+                    let before = stream.clone();
+                    stream.set_output_waits(*waiting);
+                    output.extend(stream.push(read));
+                    if !stream.pending_held_for_color_removal {
+                        if *flush_after {
+                            output.extend(stream.flush_buffered_echo());
+                        }
+                        continue;
+                    }
+                    held += 1;
+                    if *flush_after {
+                        drained += 1;
+                        let mut not_held = before;
+                        let mut expected = not_held.push(read);
+                        expected.extend(not_held.flush_buffered_echo());
+                        let flushed = stream.flush_buffered_echo();
+                        if flushed != expected {
+                            failures.push(format!(
+                                "case {case} {name}: drained {} != {}",
+                                flushed.escape_ascii(),
+                                expected.escape_ascii()
+                            ));
+                        }
+                        output.extend(flushed);
+                    }
+                }
+                output.extend(stream.finish());
+                if terminal_units_without_sgr(&output) != expected {
+                    failures.push(format!("case {case} {name}: {}", output.escape_ascii()));
+                }
+            }
+        }
+        assert!(
+            failures.is_empty() && held > 60 && drained > 15,
+            "{held} reads held, {drained} drained; {} failures, first: {:#?}",
             failures.len(),
             &failures[..failures.len().min(5)]
         );

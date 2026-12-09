@@ -2699,6 +2699,18 @@ mod tests {
         waiting: &[bool],
         interactive: bool,
     ) -> Vec<Vec<u8>> {
+        stream_writes_over_a_pipe_quiet(profile, reads, waiting, interactive, false)
+    }
+
+    /// As [`stream_writes_over_a_pipe`]; with `quiet`, the source is quiet
+    /// for the holdback whenever the read loop asks.
+    fn stream_writes_over_a_pipe_quiet(
+        profile: &str,
+        reads: &[&[u8]],
+        waiting: &[bool],
+        interactive: bool,
+        quiet: bool,
+    ) -> Vec<Vec<u8>> {
         use std::cell::{Cell, RefCell};
         use std::io::{Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -2780,7 +2792,7 @@ mod tests {
             idle_fd: Some(source_fd),
             recent_input: None,
             terminal: None,
-            holdback: Some(std::sync::Arc::new(|| false)),
+            holdback: Some(std::sync::Arc::new(move || quiet)),
         };
         let made = Rc::new(Cell::new(0));
         let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
@@ -3393,6 +3405,70 @@ mod tests {
         assert_eq!(super::strip_ansi(&writes[0]), long);
         let writes = stream_writes_over_a_pipe("generic", &[b"a # b", b"c"], &[true], true);
         assert_eq!(super::strip_ansi(&writes.concat()), b"a # bc");
+    }
+
+    // A read can end inside the first write after a prompt, before the write
+    // moves back over the line (zsh drawing a recalled command, then going
+    // back to its start). When the rest already waits, the read is held for
+    // it and the two are drawn as one read, which keeps the program's colors.
+    #[test]
+    fn a_redraw_cut_after_a_prompt_is_drawn_as_in_one_read_while_output_waits() {
+        for (cut, rest) in [
+            (
+                b"\x1b[32ms".as_slice(),
+                b"sh\x1b[39m user@host.example.net\x1b[24D".as_slice(),
+            ),
+            (b"\x1b[90mb", b"b\x1b[2D"),
+        ] {
+            let whole = [cut, rest].concat();
+            let one_read =
+                stream_writes_over_a_pipe("generic", &[b"% ", &whole], &[false], true).concat();
+            let writes =
+                stream_writes_over_a_pipe("generic", &[b"% ", cut, rest], &[false, true], true);
+            assert_eq!(
+                (writes[1].as_slice(), writes.concat()),
+                (b"".as_slice(), one_read),
+                "{:?}",
+                String::from_utf8_lossy(&whole)
+            );
+        }
+    }
+
+    // A read held for the output after it, when that output is only the end
+    // of input (a closed pipe reads as waiting on macOS), is drawn at the end
+    // of input as it is drawn when nothing waits.
+    #[test]
+    fn a_read_held_for_the_output_after_it_is_drawn_at_the_end_of_input() {
+        let reads = [b"% ".as_slice(), b"\x1b[32ms"];
+        let not_waiting = stream_writes_over_a_pipe("generic", &reads, &[false, false], true);
+        let writes = stream_writes_over_a_pipe("generic", &reads, &[false, true], true);
+        assert_eq!(writes.concat(), not_waiting.concat());
+        assert_eq!(super::strip_ansi(&writes.concat()), b"% s");
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (writes[1].as_slice(), writes[2].as_slice()),
+            (b"".as_slice(), b"\x1b[39ms".as_slice())
+        );
+    }
+
+    // A read held for the output after it is drawn by the holdback when the
+    // source reads as quiet before the read loop reads that output, as it is
+    // drawn when nothing waits.
+    #[test]
+    fn a_read_held_for_the_output_after_it_is_drawn_by_the_holdback() {
+        let reads = [
+            b"% ".as_slice(),
+            b"\x1b[32ms",
+            b"sh\x1b[39m user@host.example.net\x1b[24D",
+        ];
+        let held = stream_writes_over_a_pipe_quiet("generic", &reads, &[false, true], true, false);
+        assert_eq!(held[1], b"");
+        let not_waiting =
+            stream_writes_over_a_pipe_quiet("generic", &reads, &[false, false], true, true);
+        let drained =
+            stream_writes_over_a_pipe_quiet("generic", &reads, &[false, true], true, true);
+        assert_eq!(drained, not_waiting);
+        assert_eq!(super::strip_ansi(&drained[1]), b"s");
     }
 
     // A read can end right after the first colon of an address. When the
@@ -7904,6 +7980,91 @@ mod tests {
         assert_eq!(
             super::strip_ansi(&writer.0.borrow()),
             b"PRE\nstatus fail done\n"
+        );
+    }
+
+    /// Supplies a prompt, a read the color removal would act on with output
+    /// waiting after it, one provisional-EOF idle turn, then the rest. Output
+    /// waits from the second read on: a byte is written to the terminal the
+    /// stream checks just before that read returns. Snapshots are taken when
+    /// the stream asks for the idle turn and for the rest.
+    struct HeldReadIdleReader {
+        step: u8,
+        written: SharedWriter,
+        terminal: std::fs::File,
+        shown_before_idle: Option<Vec<u8>>,
+        shown_after_idle: Option<Vec<u8>>,
+    }
+
+    impl std::io::Read for &mut HeldReadIdleReader {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            self.step += 1;
+            let chunk: &[u8] = match self.step {
+                1 => b"% ",
+                2 => {
+                    std::io::Write::write_all(&mut self.terminal, b"x")?;
+                    b"\x1b[32ms"
+                }
+                3 => {
+                    self.shown_before_idle = Some(self.written.0.borrow().clone());
+                    return Err(super::provisional_eof_idle());
+                }
+                4 => {
+                    self.shown_after_idle = Some(self.written.0.borrow().clone());
+                    b"sh\x1b[39m user@host.example.net\x1b[24D"
+                }
+                _ => b"",
+            };
+            buffer[..chunk.len()].copy_from_slice(chunk);
+            Ok(chunk.len())
+        }
+    }
+
+    // A read held for the output after it is drawn at a provisional-EOF idle
+    // turn, as it is drawn when nothing waits.
+    #[test]
+    fn a_read_held_for_the_output_after_it_is_drawn_at_a_provisional_eof_idle_turn() {
+        use std::os::fd::AsRawFd;
+
+        let mut config = tempfile::NamedTempFile::new().expect("temp config");
+        std::io::Write::write_all(&mut config, b"rules: []\n").expect("write config");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut writer = SharedWriter::default();
+        let mut reader = HeldReadIdleReader {
+            step: 0,
+            written: writer.clone(),
+            terminal: std::fs::File::from(pty.slave),
+            shown_before_idle: None,
+            shown_after_idle: None,
+        };
+        let input = super::InputSource {
+            interactive: true,
+            pty_fd: Some(pty.master.as_raw_fd()),
+            idle_fd: Some(pty.master.as_raw_fd()),
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let prepared = super::prepare_session(&options, true).expect("session prepares");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        super::highlight_stream(&mut reader, &mut writer, prepared, input, None, trace, None)
+            .expect("stream succeeds");
+
+        assert_eq!(reader.shown_before_idle.expect("held snapshot"), b"% ");
+        assert_eq!(
+            reader.shown_after_idle.expect("idle snapshot"),
+            b"% \x1b[39ms"
+        );
+        assert_eq!(
+            super::strip_ansi(&writer.0.borrow()),
+            b"% ssh user@host.example.net"
         );
     }
 
