@@ -31,13 +31,13 @@ pub enum ConfigError {
         source: std::io::Error,
     },
     /// YAML decoding failed.
-    #[error("failed to parse YAML: {}", cut_parser_message(&.0.to_string()))]
+    #[error("failed to parse YAML: {}", escape_untrusted(&cut_parser_message(&.0.to_string())))]
     Yaml(#[from] serde_norway::Error),
     /// YAML decoding failed for a specific file.
     #[error(
         "failed to parse YAML in {}: {}",
         escape_untrusted_path(.path),
-        cut_parser_message(&.source.to_string())
+        escape_untrusted(&cut_parser_message(&.source.to_string()))
     )]
     YamlFile {
         /// Path that failed to parse.
