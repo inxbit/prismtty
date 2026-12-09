@@ -10,8 +10,18 @@ use std::time::Duration;
 /// folder of its own, removed with the command. Without them a run uses the
 /// default runtime folder of whoever runs the tests, which their live sessions
 /// share, and reads their config files.
+///
+/// A run that loads rules must still name its config with `-c`: without one
+/// it also reads /etc/chromaterm on machines that have it. The unusable
+/// config in the home makes such a run fail.
 fn bin(name: &str) -> BinCommand {
     let scratch = tempfile::tempdir().expect("scratch folder");
+    fs::create_dir(scratch.path().join("home")).expect("home folder");
+    fs::write(
+        scratch.path().join("home").join(".chromaterm.yml"),
+        "rules: a test run must pass its own config with -c\n",
+    )
+    .expect("guard config");
     let mut command = Command::cargo_bin(name).expect("binary exists");
     command
         .env("PRISMTTY_RUNTIME_DIR", scratch.path().join("runtime"))
@@ -40,6 +50,13 @@ impl std::ops::DerefMut for BinCommand {
     fn deref_mut(&mut self) -> &mut Command {
         &mut self.command
     }
+}
+
+/// Whether this machine has a system configuration file, which a run without
+/// `-c` reads after the test's own files.
+fn system_config_exists() -> bool {
+    let dir = std::path::Path::new("/etc/chromaterm");
+    dir.join("chromaterm.yml").exists() || dir.join("chromaterm.yaml").exists()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -226,9 +243,13 @@ fn cli_usage_errors_preserve_lines_and_prefix_untrusted_continuations() {
 
 #[test]
 fn stdin_mode_highlights_with_forced_profile() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("prismtty");
     cmd.arg("--profile")
         .arg("generic")
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("192.0.2.1 down\n");
 
     cmd.assert()
@@ -621,10 +642,14 @@ fn stdin_mode_colors_an_address_and_a_port_that_a_full_read_cuts() {
 #[test]
 fn wrapped_command_can_trace_pty_output_bytes() {
     let trace = tempfile::NamedTempFile::new().expect("trace file");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let mut cmd = bin("ptty");
     cmd.arg("--trace-io")
         .arg(trace.path())
+        .arg("--config")
+        .arg(empty_config.path())
         .arg("printf")
         .arg("echo-trace\n");
 
@@ -648,7 +673,10 @@ fn wrapped_command_can_trace_pty_output_bytes() {
 #[test]
 #[cfg(unix)]
 fn wrapped_child_killed_by_signal_reports_128_plus_signal() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("ptty");
+    cmd.arg("--config").arg(empty_config.path());
     cmd.arg("sh").arg("-c").arg("kill -TERM $$");
     cmd.assert().code(143);
 }
@@ -657,7 +685,10 @@ fn wrapped_child_killed_by_signal_reports_128_plus_signal() {
 #[test]
 #[cfg(unix)]
 fn wrapped_child_nonzero_exit_code_is_preserved() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("ptty");
+    cmd.arg("--config").arg(empty_config.path());
     cmd.arg("sh").arg("-c").arg("exit 7");
     cmd.assert().code(7);
 }
@@ -670,9 +701,13 @@ fn wrapped_exit_code_survives_an_inherited_ignored_sigchld() {
     use std::os::unix::process::CommandExt;
 
     let runtime = tempfile::tempdir().expect("runtime directory");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut command = StdCommand::new(assert_cmd::cargo::cargo_bin("ptty"));
     command
         .env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"))
+        .arg("--config")
+        .arg(empty_config.path())
         .args(["sh", "-c", "exit 3"])
         .stdin(Stdio::null());
     // SAFETY: signal is async-signal-safe and runs in the forked child before exec.
@@ -705,6 +740,8 @@ fn wrapped_command_spawn_failures_use_shell_exit_codes() {
     fs::set_permissions(&script, fs::Permissions::from_mode(0o644))
         .expect("script is not executable");
     fs::create_dir(work.path().join("subdir")).expect("directory");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let cases = [
         ("prismtty-no-such-command", 127, "No viable candidates"),
@@ -718,6 +755,8 @@ fn wrapped_command_spawn_failures_use_shell_exit_codes() {
         let output = bin("ptty")
             .current_dir(work.path())
             .env("PATH", work.path())
+            .arg("--config")
+            .arg(empty_config.path())
             .arg(program)
             .output()
             .expect("ptty runs");
@@ -763,6 +802,8 @@ fn wrapped_script_with_unusable_interpreter_uses_shell_exit_codes() {
     noexec.extend_from_slice(b" -x\necho ran\n");
     write("noexec.sh", &noexec, 0o755);
     write("ok.sh", b"#! /bin/sh -e\necho scriptran\n", 0o755);
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let crlf = crlf.to_str().expect("utf-8 path").to_owned();
     let cases: [(&str, i32); 6] = [
@@ -777,6 +818,8 @@ fn wrapped_script_with_unusable_interpreter_uses_shell_exit_codes() {
         let output = bin("ptty")
             .current_dir(work.path())
             .env("PATH", work.path())
+            .arg("--config")
+            .arg(empty_config.path())
             .arg(program)
             .timeout(Duration::from_secs(10))
             .output()
@@ -815,7 +858,11 @@ fn wrapped_script_with_unusable_interpreter_uses_shell_exit_codes() {
 #[test]
 #[cfg(unix)]
 fn wrapped_command_gets_end_of_input_when_stdin_is_not_a_terminal() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     bin("ptty")
+        .arg("--config")
+        .arg(empty_config.path())
         .args([
             "sh",
             "-c",
@@ -828,6 +875,8 @@ fn wrapped_command_gets_end_of_input_when_stdin_is_not_a_terminal() {
         .stdout(predicate::str::contains("stdin-eof"));
 
     let output = bin("ptty")
+        .arg("--config")
+        .arg(empty_config.path())
         .arg("cat")
         .write_stdin("")
         .timeout(Duration::from_secs(10))
@@ -850,7 +899,11 @@ fn wrapped_command_gets_end_of_input_when_stdin_is_not_a_terminal() {
 #[test]
 #[cfg(unix)]
 fn wrapped_command_sees_end_of_input_on_every_read_when_stdin_is_not_a_terminal() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let output = bin("ptty")
+        .arg("--config")
+        .arg(empty_config.path())
         .args([
             "sh",
             "-c",
@@ -876,7 +929,11 @@ fn wrapped_command_sees_end_of_input_on_every_read_when_stdin_is_not_a_terminal(
 #[test]
 #[cfg(unix)]
 fn wrapped_command_in_raw_mode_reads_no_fabricated_input_when_stdin_is_not_a_terminal() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let output = bin("ptty")
+        .arg("--config")
+        .arg(empty_config.path())
         .args([
             "sh",
             "-c",
@@ -902,7 +959,11 @@ fn wrapped_command_in_raw_mode_reads_no_fabricated_input_when_stdin_is_not_a_ter
 #[test]
 #[cfg(unix)]
 fn wrapped_command_reads_piped_stdin() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let output = bin("ptty")
+        .arg("--config")
+        .arg(empty_config.path())
         .args([
             "sh",
             "-c",
@@ -940,9 +1001,13 @@ fn wrapped_command_exec_failure_after_the_fork_uses_shell_exit_codes() {
     let outer = work.path().join("outer.sh");
     fs::write(&outer, format!("#!{}\necho ran\n", inner.display())).expect("write outer");
     fs::set_permissions(&outer, fs::Permissions::from_mode(0o755)).expect("outer is executable");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let output = bin("ptty")
         .current_dir(work.path())
+        .arg("--config")
+        .arg(empty_config.path())
         .arg("./outer.sh")
         .write_stdin("")
         .timeout(Duration::from_secs(10))
@@ -1124,6 +1189,8 @@ fn wrapped_command_runs_in_callers_working_directory() {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).expect("probe is executable");
     }
     let expected = format!("marker-{}\n", work_path.display());
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let commands: [&[&str]; 3] = [
         &["sh", "-c", "echo \"marker-$(pwd -P)\""],
@@ -1134,6 +1201,8 @@ fn wrapped_command_runs_in_callers_working_directory() {
         let output = bin("ptty")
             .current_dir(&work_path)
             .env("HOME", home.path())
+            .arg("--config")
+            .arg(empty_config.path())
             .args(command)
             .output()
             .expect("ptty runs");
@@ -1165,6 +1234,8 @@ fn wrapped_command_in_deleted_directory_does_not_run_in_home() {
     fs::write(&tool, "#!/bin/sh\necho ran-home-tool\n").expect("write tool");
     fs::set_permissions(&tool, fs::Permissions::from_mode(0o755)).expect("tool is executable");
     let ptty = assert_cmd::cargo::cargo_bin("ptty");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let run = |command: &[&str]| {
         let work = base.path().join("work");
@@ -1175,6 +1246,8 @@ fn wrapped_command_in_deleted_directory_does_not_run_in_home() {
             .arg("sh")
             .arg(&work)
             .arg(&ptty)
+            .arg("--config")
+            .arg(empty_config.path())
             .args(command)
             .env("HOME", &home)
             .env("PRISMTTY_RUNTIME_DIR", base.path().join("runtime"))
@@ -1234,13 +1307,17 @@ fn wrapped_command_starts_when_the_working_directory_cannot_be_searched() {
         return;
     }
 
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
+
     // Enter the directory first, then take away search permission.
     let output = StdCommand::new("sh")
         .arg("-c")
-        .arg(r#"cd "$1" && chmod 0600 . && exec "$2" sh -c 'echo "marker-$(pwd -P)"'"#)
+        .arg(r#"cd "$1" && chmod 0600 . && exec "$2" -c "$3" sh -c 'echo "marker-$(pwd -P)"'"#)
         .arg("sh")
         .arg(&locked)
         .arg(assert_cmd::cargo::cargo_bin("ptty"))
+        .arg(empty_config.path())
         .env("HOME", home.path())
         .env("PRISMTTY_RUNTIME_DIR", base.path().join("runtime"))
         .stdin(Stdio::null())
@@ -1292,13 +1369,16 @@ fn wrapped_command_reports_a_home_fallback_it_cannot_enter() {
         return;
     }
     let missing_home = base.path().join("missing-home");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let output = StdCommand::new("sh")
         .arg("-c")
-        .arg(r#"cd "$1" && chmod 0600 . && exec "$2" sh -c 'echo ran'"#)
+        .arg(r#"cd "$1" && chmod 0600 . && exec "$2" -c "$3" sh -c 'echo ran'"#)
         .arg("sh")
         .arg(&locked)
         .arg(assert_cmd::cargo::cargo_bin("ptty"))
+        .arg(empty_config.path())
         .env("HOME", &missing_home)
         .env("PRISMTTY_RUNTIME_DIR", base.path().join("runtime"))
         .stdin(Stdio::null())
@@ -1343,8 +1423,13 @@ rules:
 
 #[test]
 fn sanitize_preserves_trailing_partial_utf8_as_binary_output() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("prismtty");
-    cmd.arg("--sanitize").write_stdin(vec![b'a', 0xe2]);
+    cmd.arg("--sanitize")
+        .arg("--config")
+        .arg(empty_config.path())
+        .write_stdin(vec![b'a', 0xe2]);
 
     let output = cmd.output().expect("command runs");
     assert!(output.status.success(), "{output:?}");
@@ -2285,9 +2370,13 @@ rules:
 
 #[test]
 fn ptty_alias_supports_stdin_mode() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("ptty");
     cmd.arg("--profile")
         .arg("generic")
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("198.51.100.7 up\n");
 
     cmd.assert()
@@ -2298,10 +2387,14 @@ fn ptty_alias_supports_stdin_mode() {
 
 #[test]
 fn no_dynamic_profile_flag_is_accepted() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("ptty");
     cmd.arg("--no-dynamic-profile")
         .arg("--profile")
         .arg("generic")
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("198.51.100.8 up\n");
 
     cmd.assert()
@@ -3215,11 +3308,15 @@ fn show_profile_promotes_after_delayed_nexus_banner() {
 /// what it reported on stderr.
 fn show_profile_for_paced_input(chunks: &[&[u8]]) -> String {
     let temp = tempfile::tempdir().expect("tempdir");
+    let empty_config = temp.path().join("empty.yml");
+    fs::write(&empty_config, "rules: []\n").expect("write empty config");
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
         .env("HOME", temp.path())
         .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
         .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
         .arg("--show-profile")
+        .arg("--config")
+        .arg(&empty_config)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -3304,9 +3401,13 @@ fn reload_flag_requests_reload_without_reading_stdin() {
 
 #[test]
 fn wrapped_command_output_is_highlighted() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("ptty");
     cmd.arg("--profile")
         .arg("generic")
+        .arg("--config")
+        .arg(empty_config.path())
         .arg("printf")
         .arg("192.0.2.44 down\n");
 
@@ -3319,8 +3420,13 @@ fn wrapped_command_output_is_highlighted() {
 
 #[test]
 fn wrapped_command_preserves_utf8_terminal_glyphs() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut cmd = bin("ptty");
-    cmd.arg("printf").arg("CPU: ━━━━━━━ ã é 🚀 \n");
+    cmd.arg("--config")
+        .arg(empty_config.path())
+        .arg("printf")
+        .arg("CPU: ━━━━━━━ ã é 🚀 \n");
 
     cmd.assert()
         .success()
@@ -3338,9 +3444,13 @@ fn profiles_d_override_of_a_builtin_warns_on_stderr() {
         "profile:\n  name: cisco\n  inherits: [generic]\nrules: []\n",
     )
     .expect("write shadowing profile");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     let mut cmd = bin("prismtty");
     cmd.env("XDG_CONFIG_HOME", xdg.path())
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("router up\n");
 
     cmd.assert().success().stderr(predicate::str::contains(
@@ -3364,9 +3474,13 @@ const WRITE_MARKER: &str = "echo ran > \"$PRISMTTY_TEST_MARKER\"";
 fn unknown_forced_profile_is_rejected_before_wrapped_command_runs() {
     let temp = tempfile::tempdir().expect("tempdir");
     let marker = temp.path().join("marker");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("ptty", temp.path())
         .env("PRISMTTY_TEST_MARKER", &marker)
+        .arg("--config")
+        .arg(empty_config.path())
         .args(["-p", "nosuch", "sh", "-c", WRITE_MARKER])
         .assert()
         .failure()
@@ -3417,9 +3531,13 @@ fn malformed_profiles_d_is_rejected_before_wrapped_command_runs() {
 fn trace_path_is_rejected_before_wrapped_command_runs() {
     let temp = tempfile::tempdir().expect("tempdir");
     let marker = temp.path().join("marker");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("ptty", temp.path())
         .env("PRISMTTY_TEST_MARKER", &marker)
+        .arg("--config")
+        .arg(empty_config.path())
         .arg("--trace-io")
         .arg(temp.path().join("missing-dir").join("trace"))
         .args(["sh", "-c", WRITE_MARKER])
@@ -3439,11 +3557,15 @@ fn traced_run_under_umask(
 ) -> std::process::Output {
     use std::os::unix::process::CommandExt;
 
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut ptty = StdCommand::new(assert_cmd::cargo::cargo_bin("ptty"));
     ptty.env("HOME", dir)
         .env("XDG_CONFIG_HOME", dir.join("xdg"))
         .env("PRISMTTY_RUNTIME_DIR", dir.join("runtime"))
         .env("PRISMTTY_TEST_MARKER", dir.join("marker"))
+        .arg("--config")
+        .arg(empty_config.path())
         .arg("--trace-io")
         .arg(trace)
         .args(command)
@@ -3573,7 +3695,11 @@ fn bad_config_is_reported_in_stdin_mode_without_input() {
         .assert()
         .failure()
         .stderr(predicate::str::contains("failed to read"));
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     isolated("prismtty", temp.path())
+        .arg("--config")
+        .arg(empty_config.path())
         .args(["-p", "nosuch"])
         .write_stdin("")
         .assert()
@@ -3591,8 +3717,12 @@ fn broken_profile_detected_in_first_chunk_keeps_last_good_rules() {
         "profile:\n  name: brokenos\n  inherits: [generic]\n  detection:\n    - BrokenOS\nrules:\n  - description: broken\n    regex: '('\n    color: f#ff0000\n",
     )
     .expect("profile writes");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("prismtty", temp.path())
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("BrokenOS version 1\nline2\n")
         .assert()
         .success()
@@ -3668,10 +3798,26 @@ fn closed_stdout_exits_quietly_with_sigpipe_status() {
     let unterminated = temp.path().join("unterminated");
     fs::write(&unterminated, "interface Gi0/1 192.0.2.1 up").expect("fixture writes");
     let unterminated = unterminated.to_str().expect("utf-8 path");
+    let empty_config = temp.path().join("empty.yml");
+    fs::write(&empty_config, "rules: []\n").expect("config writes");
+    let empty_config = empty_config.to_str().expect("utf-8 path");
 
     let cases: &[(&str, &[&str])] = &[
-        ("prismtty", &["--profile", "cisco"]),
-        ("ptty", &["--profile", "cisco", "printf", "192.0.2.1 up\\n"]),
+        (
+            "prismtty",
+            &["--profile", "cisco", "--config", empty_config],
+        ),
+        (
+            "ptty",
+            &[
+                "--profile",
+                "cisco",
+                "--config",
+                empty_config,
+                "printf",
+                "192.0.2.1 up\\n",
+            ],
+        ),
         ("prismtty", &["--version"]),
         ("prismtty", &["--help"]),
         ("prismtty", &["--reload"]),
@@ -3703,11 +3849,15 @@ fn closed_stdout_exits_quietly_with_sigpipe_status() {
 #[test]
 fn closed_stderr_does_not_stop_highlighting() {
     let temp = tempfile::tempdir().expect("tempdir");
+    let empty_config = temp.path().join("empty.yml");
+    fs::write(&empty_config, "rules: []\n").expect("config writes");
     let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
         .env("HOME", temp.path())
         .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
         .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
         .args(["-b", "--show-profile", "-p", "cisco"])
+        .arg("--config")
+        .arg(&empty_config)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(output_with_no_reader())
@@ -3737,10 +3887,14 @@ fn unusable_runtime_dir_only_disables_reload() {
     let temp = tempfile::tempdir().expect("tempdir");
     let squatted = temp.path().join("runtime-is-a-file");
     fs::write(&squatted, "").expect("plain file writes");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("prismtty", temp.path())
         .env("PRISMTTY_RUNTIME_DIR", &squatted)
         .args(["--profile", "generic"])
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("192.0.2.44 down\n")
         .assert()
         .success()
@@ -3749,7 +3903,10 @@ fn unusable_runtime_dir_only_disables_reload() {
         .stderr(predicate::str::contains("reload disabled"));
     isolated("ptty", temp.path())
         .env("PRISMTTY_RUNTIME_DIR", &squatted)
-        .args(["--profile", "generic", "printf", "192.0.2.44 down\\n"])
+        .args(["--profile", "generic"])
+        .arg("--config")
+        .arg(empty_config.path())
+        .args(["printf", "192.0.2.44 down\\n"])
         .assert()
         .success()
         .stdout(predicate::str::contains("192.0.2.44"))
@@ -3791,9 +3948,13 @@ fn runtime_dir_override_keeps_its_permissions() {
     fs::create_dir(&shared).expect("dir creates");
     fs::set_permissions(&readable, fs::Permissions::from_mode(0o755)).expect("mode sets");
     fs::set_permissions(&shared, fs::Permissions::from_mode(0o1777)).expect("mode sets");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("prismtty", temp.path())
         .env("PRISMTTY_RUNTIME_DIR", &readable)
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("192.0.2.44 down\n")
         .assert()
         .success()
@@ -3808,6 +3969,8 @@ fn runtime_dir_override_keeps_its_permissions() {
 
     isolated("prismtty", temp.path())
         .env("PRISMTTY_RUNTIME_DIR", &shared)
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("192.0.2.44 down\n")
         .assert()
         .success()
@@ -3824,6 +3987,8 @@ fn runtime_dir_override_keeps_its_permissions() {
     let missing = temp.path().join("new").join("runtime");
     isolated("prismtty", temp.path())
         .env("PRISMTTY_RUNTIME_DIR", &missing)
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("192.0.2.44 down\n")
         .assert()
         .success();
@@ -3840,11 +4005,15 @@ fn new_runtime_dirs_are_repaired_under_a_strict_umask() {
 
     let temp = tempfile::tempdir().expect("tempdir");
     let runtime = temp.path().join("new").join("runtime");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     let mut process = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"));
     process
         .env("HOME", temp.path())
         .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
-        .env("PRISMTTY_RUNTIME_DIR", &runtime);
+        .env("PRISMTTY_RUNTIME_DIR", &runtime)
+        .arg("--config")
+        .arg(empty_config.path());
     // SAFETY: umask is async-signal-safe and runs in the forked child before exec.
     unsafe {
         process.pre_exec(|| {
@@ -3881,8 +4050,12 @@ fn registration_prunes_pid_files_of_dead_sessions() {
     // Above any pid_max, so no live process can have this id.
     fs::write(pid_dir.join("999999999"), "").expect("stale pid file writes");
     fs::write(pid_dir.join("not-a-pid"), "").expect("stray file writes");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("prismtty", temp.path())
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("192.0.2.44 down\n")
         .assert()
         .success();
@@ -3899,6 +4072,10 @@ fn registration_prunes_pid_files_of_dead_sessions() {
 // directory prismtty happened to run in, such as an untrusted checkout.
 #[test]
 fn relative_xdg_config_home_is_ignored() {
+    if system_config_exists() {
+        eprintln!("skipped: this test would also read the config file in /etc/chromaterm");
+        return;
+    }
     let temp = tempfile::tempdir().expect("tempdir");
     let checkout = temp.path().join("checkout");
     let planted = checkout.join("rel").join("prismtty");
@@ -3946,12 +4123,16 @@ fn empty_runtime_dir_variable_is_named_as_the_reason_reload_is_off() {
     // The default runtime directory would be made under TMPDIR. An empty
     // override is not taken as unset, so nothing may appear there either.
     let system_temp = tempfile::tempdir().expect("tempdir");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("prismtty", temp.path())
         .current_dir(temp.path())
         .env("TMPDIR", system_temp.path())
         .env("PRISMTTY_RUNTIME_DIR", "")
         .arg("--no-auto-detect")
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("hello\n")
         .assert()
         .success()
@@ -3984,6 +4165,8 @@ fn runtime_dir_that_is_not_absolute_is_named_and_nothing_is_created() {
         ("TMPDIR", "", DEFAULT),
         ("TMPDIR", "tmp", DEFAULT),
     ];
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
     for (variable, value, reason) in cases {
         let temp = tempfile::tempdir().expect("tempdir");
         let system_temp = tempfile::tempdir().expect("tempdir");
@@ -3998,6 +4181,8 @@ fn runtime_dir_that_is_not_absolute_is_named_and_nothing_is_created() {
 
         command()
             .arg("--no-auto-detect")
+            .arg("--config")
+            .arg(empty_config.path())
             .write_stdin("hello\n")
             .assert()
             .success()
@@ -4032,6 +4217,10 @@ fn runtime_dir_that_is_not_absolute_is_named_and_nothing_is_created() {
 // absolute XDG_CONFIG_HOME still applies beside it.
 #[test]
 fn relative_home_is_ignored_for_config_and_profile_lookup() {
+    if system_config_exists() {
+        eprintln!("skipped: this test would also read the config file in /etc/chromaterm");
+        return;
+    }
     let temp = tempfile::tempdir().expect("tempdir");
     let checkout = temp.path().join("checkout");
     let planted_home = checkout.join("rel");
@@ -4122,8 +4311,12 @@ fn registration_prunes_a_pid_file_named_above_any_process_id() {
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700)).expect("mode sets");
     }
     fs::write(pid_dir.join("4294967295"), "").expect("pid file writes");
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
 
     isolated("prismtty", temp.path())
+        .arg("--config")
+        .arg(empty_config.path())
         .write_stdin("192.0.2.44 down\n")
         .assert()
         .success();

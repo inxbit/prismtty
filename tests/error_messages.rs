@@ -54,6 +54,13 @@ fn is_root() -> bool {
     unsafe { libc::geteuid() == 0 }
 }
 
+/// Whether this machine has a system configuration file, which a run without
+/// `-c` reads after the test's own files.
+fn system_config_exists() -> bool {
+    let dir = Path::new("/etc/chromaterm");
+    dir.join("chromaterm.yml").exists() || dir.join("chromaterm.yaml").exists()
+}
+
 // A file name can hold any byte but `/` and NUL. It is written escaped: an
 // ESC in it starts no escape sequence and a line feed starts no second line.
 // One bad file in profiles.d fails every run, as before, and the error now
@@ -317,6 +324,7 @@ fn an_error_in_a_configuration_file_names_the_file() {
 
 // Without `-c`, every default configuration file that exists is read and
 // their rules are merged: the error names the one that is bad.
+// Reading stops at the bad file: /etc/chromaterm, searched last, is not read.
 #[test]
 fn an_error_in_one_of_two_default_configuration_files_names_that_file() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -694,31 +702,35 @@ fn the_limit_on_all_rules_together_names_no_file() {
         );
     }
 
-    // Two default files of 150,000 pattern bytes each: each one alone is
-    // refused too, by PCRE2, with another error than the session's.
-    let temp = tempfile::tempdir().expect("tempdir");
-    let (home, xdg) = (
-        one_long_pattern("h", 150_000),
-        one_long_pattern("x", 150_000),
-    );
-    fs::create_dir_all(temp.path().join("home")).expect("home creates");
-    fs::write(temp.path().join("home").join(".chromaterm.yml"), &home).expect("config writes");
-    let config = temp.path().join("xdg").join("prismtty");
-    fs::create_dir_all(&config).expect("config dir creates");
-    fs::write(config.join("config.yml"), &xdg).expect("config writes");
-    assert_eq!(
-        run("prismtty", temp.path(), &[], "hi\n"),
-        limit(totals(true, &[&home, &xdg]))
-    );
+    if system_config_exists() {
+        eprintln!("skipped: the default runs would also read the config file in /etc/chromaterm");
+    } else {
+        // Two default files of 150,000 pattern bytes each: each one alone is
+        // refused too, by PCRE2, with another error than the session's.
+        let temp = tempfile::tempdir().expect("tempdir");
+        let (home, xdg) = (
+            one_long_pattern("h", 150_000),
+            one_long_pattern("x", 150_000),
+        );
+        fs::create_dir_all(temp.path().join("home")).expect("home creates");
+        fs::write(temp.path().join("home").join(".chromaterm.yml"), &home).expect("config writes");
+        let config = temp.path().join("xdg").join("prismtty");
+        fs::create_dir_all(&config).expect("config dir creates");
+        fs::write(config.join("config.yml"), &xdg).expect("config writes");
+        assert_eq!(
+            run("prismtty", temp.path(), &[], "hi\n"),
+            limit(totals(true, &[&home, &xdg]))
+        );
 
-    // The first file's rules alone fail with another error, a missing
-    // capture: that is not the error that refused the session.
-    let home = format!("{home}  - regex: x\n    color:\n      1: bold\n");
-    fs::write(temp.path().join("home").join(".chromaterm.yml"), &home).expect("config writes");
-    assert_eq!(
-        run("prismtty", temp.path(), &[], "hi\n"),
-        limit(totals(true, &[&home, &xdg]))
-    );
+        // The first file's rules alone fail with another error, a missing
+        // capture: that is not the error that refused the session.
+        let home = format!("{home}  - regex: x\n    color:\n      1: bold\n");
+        fs::write(temp.path().join("home").join(".chromaterm.yml"), &home).expect("config writes");
+        assert_eq!(
+            run("prismtty", temp.path(), &[], "hi\n"),
+            limit(totals(true, &[&home, &xdg]))
+        );
+    }
 
     // A profile without rules: the file's counts are the session's.
     let temp = tempfile::tempdir().expect("tempdir");
@@ -767,6 +779,10 @@ fn the_override_notice_escapes_both_file_names() {
 // the first file's, and the first file is named.
 #[test]
 fn of_two_configuration_files_that_fail_alike_the_first_is_named() {
+    if system_config_exists() {
+        eprintln!("skipped: this test would also read the config file in /etc/chromaterm");
+        return;
+    }
     let temp = tempfile::tempdir().expect("tempdir");
     let bad = "rules:\n  - description: word\n    regex: \"gam(ma\"\n    color: bold\n";
     let first = temp.path().join("home").join(".chromaterm.yml");

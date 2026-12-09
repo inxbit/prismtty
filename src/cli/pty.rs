@@ -9150,6 +9150,8 @@ mod tests {
         let (outer_pty, terminal, original) = setup_thread_failure_terminal();
         let scratch = tempfile::tempdir().expect("probe scratch directory");
         let marker = scratch.path().join("command-pid");
+        let config = scratch.path().join("config.yml");
+        std::fs::write(&config, "rules: []\n").expect("empty config");
         let is_raw = || {
             nix::sys::termios::tcgetattr(&terminal)
                 .is_ok_and(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
@@ -9188,6 +9190,7 @@ mod tests {
             let result = super::run_session(
                 super::Options {
                     no_auto_detect: true,
+                    config: Some(config),
                     ..super::Options::default()
                 },
                 command,
@@ -9479,10 +9482,12 @@ mod tests {
             return;
         }
         let (outer_pty, terminal, original) = setup_thread_failure_terminal();
+        let config = tempfile::NamedTempFile::new().expect("config file");
         super::fail_thread_start(super::ThreadStart::InputWorker);
         let error = thread_start_error(super::run_session(
             super::Options {
                 no_auto_detect: true,
+                config: Some(config.path().to_path_buf()),
                 ..super::Options::default()
             },
             thread_failure_command(&format!("exec /bin/sleep {THREAD_FAILURE_COMMAND_SECONDS}")),
@@ -9532,10 +9537,12 @@ mod tests {
             libc::signal(libc::SIGWINCH, prior as libc::sighandler_t);
         }
         let before = signal_action(libc::SIGWINCH);
+        let config = tempfile::NamedTempFile::new().expect("config file");
         super::fail_thread_start(super::ThreadStart::ResizeWatcher);
         let error = thread_start_error(super::run_session(
             super::Options {
                 no_auto_detect: true,
+                config: Some(config.path().to_path_buf()),
                 ..super::Options::default()
             },
             thread_failure_command(&format!("exec /bin/sleep {THREAD_FAILURE_COMMAND_SECONDS}")),
@@ -9596,10 +9603,12 @@ mod tests {
         assert_eq!(unsafe { libc::dup2(write_fd, libc::STDOUT_FILENO) }, 1);
         super::close_fd(write_fd);
 
+        let config = tempfile::NamedTempFile::new().expect("config file");
         super::fail_thread_start(super::ThreadStart::StreamErrorDrain);
         let result = super::run_session(
             super::Options {
                 no_auto_detect: true,
+                config: Some(config.path().to_path_buf()),
                 ..super::Options::default()
             },
             thread_failure_command(&format!(
