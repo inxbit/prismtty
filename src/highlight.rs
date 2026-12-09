@@ -2540,10 +2540,12 @@ fn prompt_echo_source_sgr_plan_and_controls(
 }
 
 /// True when the first line of `input`, its visible bytes up to `line_end`
-/// and its controls up to the `\r` or `\n` that ends it, moves the cursor
-/// back over the line: a backspace, a cursor-back or in-line delete or insert
-/// (as [`is_in_place_line_edit_sequence`]), or `CSI A` up to the row a
-/// wrapped line goes on from.
+/// and its controls up to the `\r` or `\n` that ends it, holds a backspace
+/// or a control a line editor uses to move back over the line, edit it in
+/// place or go up to the row a wrapped line goes on from: a CSI ending in
+/// `D`, `P`, `X` or `@` (as [`is_in_place_line_edit_sequence`]) or in `A`.
+/// The control is not read further: its count, an intermediate byte or a
+/// private marker do not matter.
 fn moves_back_on_first_line(
     input: &[u8],
     visible: &[VisibleByte],
