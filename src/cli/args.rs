@@ -3,7 +3,9 @@ use std::ffi::OsString;
 use std::io::{self, Write};
 use std::path::PathBuf;
 
-use clap::{ArgAction, CommandFactory, Parser};
+use clap::builder::{StyledStr, Styles};
+use clap::error::ContextValue;
+use clap::{ArgAction, CommandFactory, FromArgMatches, Parser};
 
 use crate::terminal_text::{cut_untrusted, escape_untrusted};
 
@@ -111,8 +113,14 @@ pub(super) fn parse_args(args: Vec<OsString>) -> Result<(Options, Action), CliEr
         .iter()
         .position(|arg| arg == "--")
         .map(|idx| args[idx + 1..].to_vec());
-    let raw = RawArgs::try_parse_from(std::iter::once(OsString::from("prismtty")).chain(args))
-        .map_err(|error| CliError::Usage(error.to_string()))?;
+    // `RawArgs::try_parse_from`, with a command that has no styles, so that
+    // the tips in a usage error hold only text (see `usage_error`).
+    let mut command = RawArgs::command().styles(Styles::plain());
+    let mut matches = command
+        .try_get_matches_from_mut(std::iter::once(OsString::from("prismtty")).chain(args))
+        .map_err(usage_error)?;
+    let raw = RawArgs::from_arg_matches_mut(&mut matches)
+        .map_err(|error| usage_error(error.format(&mut command)))?;
 
     if raw.help {
         return Ok((Options::default(), Action::Help));
@@ -155,6 +163,37 @@ pub(super) fn parse_args(args: Vec<OsString>) -> Result<(Options, Action), CliEr
     }
 
     Ok((options, Action::Run(raw.command)))
+}
+
+/// clap writes an argument it cannot use into its error as it was typed: an
+/// unknown flag, also in the tips under the error, which are made with it
+/// when the error is, and a value given to a flag that takes none. Every
+/// text value of the error and every tip is escaped before clap puts the
+/// message together (clap's own names in it, such as a similar flag, are
+/// printable and stay as they are), so that the message keeps clap's lines
+/// and the argument starts none of its own. A tip is read with `ansi()`,
+/// which holds no style codes when the command that made the error has no
+/// styles.
+fn usage_error(mut error: clap::Error) -> CliError {
+    let escaped: Vec<_> = error
+        .context()
+        .filter_map(|(kind, value)| {
+            let value = match value {
+                ContextValue::String(text) => ContextValue::String(escape_untrusted(text)),
+                ContextValue::StyledStrs(tips) => ContextValue::StyledStrs(
+                    tips.iter()
+                        .map(|tip| StyledStr::from(escape_untrusted(&tip.ansi().to_string())))
+                        .collect(),
+                ),
+                _ => return None,
+            };
+            Some((kind, value))
+        })
+        .collect();
+    for (kind, value) in escaped {
+        error.insert(kind, value);
+    }
+    CliError::Usage(error.to_string())
 }
 
 fn detect_no_minimal_reset_env() -> bool {

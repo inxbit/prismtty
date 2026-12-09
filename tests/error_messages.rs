@@ -1498,3 +1498,90 @@ fn a_key_the_yaml_parser_repeats_is_escaped() {
         "parse_profile_yaml"
     );
 }
+
+// The parser of the command line repeats an argument it cannot use as it
+// was typed: an unknown flag, in the error and in the tip under it, and a
+// value given to a flag that takes none. A line feed in it started a second
+// `prismtty:` line, and the parser's own clean-up dropped an escape sequence
+// from it, so the message named an argument nobody typed. The argument is
+// now escaped where the parser writes it, and the message keeps its lines.
+#[test]
+fn an_argument_the_usage_error_repeats_is_escaped() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let unknown = |shown: &str, usage: &str| {
+        format!(
+            "prismtty: error: unexpected argument '{shown}' found\nprismtty: \nprismtty:   tip: to pass '{shown}' as a value, use '-- {shown}'\nprismtty: \nprismtty: Usage: prismtty {usage} [COMMAND]...\n"
+        )
+    };
+
+    for (arg, error) in [
+        ("--bo\ngus", unknown("--bo\\ngus", "--config <FILE>")),
+        (
+            "--bo\u{1b}]0;T\u{7}gus",
+            unknown("--bo\\x1b]0;T\\x07gus", "--config <FILE>"),
+        ),
+        ("-b\n", unknown("-\\n", "[OPTIONS]")),
+        (
+            "--benchmar\n",
+            "prismtty: error: unexpected argument '--benchmar\\n' found\nprismtty: \nprismtty:   tip: a similar argument exists: '--benchmark'\nprismtty:   tip: to pass '--benchmar\\n' as a value, use '-- --benchmar\\n'\nprismtty: \nprismtty: Usage: prismtty --config <FILE> --benchmark [COMMAND]...\n".to_string(),
+        ),
+        (
+            "--benchmark=x\ny",
+            "prismtty: error: unexpected value 'x\\ny' for '--benchmark' found; no more were expected\nprismtty: \nprismtty: Usage: prismtty --benchmark [COMMAND]...\n".to_string(),
+        ),
+    ] {
+        assert_eq!(
+            run("prismtty", temp.path(), &["-c", "ok.yml", arg], ""),
+            (Some(1), error),
+            "{arg:?}"
+        );
+    }
+}
+
+// With no control character in the arguments, the usage error is the
+// parser's, as in 1.6.11, byte for byte, and a long argument is repeated
+// whole, not cut.
+#[test]
+fn the_usage_error_for_printable_arguments_is_unchanged() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    fs::write(temp.path().join("ok.yml"), OK_CONFIG).expect("config writes");
+    let long = format!("--{}", "x".repeat(300));
+    let long_error = format!(
+        "prismtty: error: unexpected argument '{long}' found\nprismtty: \nprismtty:   tip: to pass '{long}' as a value, use '-- {long}'\nprismtty: \nprismtty: Usage: prismtty --config <FILE> [COMMAND]...\n"
+    );
+
+    for (args, error) in [
+        (vec!["-c", "ok.yml", long.as_str()], long_error.as_str()),
+        (
+            vec!["-c", "ok.yml", "--bo'gus"],
+            "prismtty: error: unexpected argument '--bo'gus' found\nprismtty: \nprismtty:   tip: to pass '--bo'gus' as a value, use '-- --bo'gus'\nprismtty: \nprismtty: Usage: prismtty --config <FILE> [COMMAND]...\n",
+        ),
+        (
+            vec!["-c", "ok.yml", "--benchmar"],
+            "prismtty: error: unexpected argument '--benchmar' found\nprismtty: \nprismtty:   tip: a similar argument exists: '--benchmark'\nprismtty:   tip: to pass '--benchmar' as a value, use '-- --benchmar'\nprismtty: \nprismtty: Usage: prismtty --config <FILE> --benchmark [COMMAND]...\n",
+        ),
+        (
+            vec!["-c", "ok.yml", "-bx"],
+            "prismtty: error: unexpected argument '-x' found\nprismtty: \nprismtty:   tip: to pass '-x' as a value, use '-- -x'\nprismtty: \nprismtty: Usage: prismtty [OPTIONS] [COMMAND]...\n",
+        ),
+        (
+            vec!["-c", "ok.yml", "--benchmark=x"],
+            "prismtty: error: unexpected value 'x' for '--benchmark' found; no more were expected\nprismtty: \nprismtty: Usage: prismtty --benchmark [COMMAND]...\n",
+        ),
+        (
+            vec!["--config"],
+            "prismtty: error: a value is required for '--config <FILE>' but none was supplied\n",
+        ),
+        (
+            vec!["-c", "ok.yml", "-c", "ok.yml"],
+            "prismtty: error: the argument '--config <FILE>' cannot be used multiple times\nprismtty: \nprismtty: Usage: prismtty [OPTIONS] [COMMAND]...\n",
+        ),
+    ] {
+        assert_eq!(
+            run("prismtty", temp.path(), &args, ""),
+            (Some(1), error.to_string()),
+            "{args:?}"
+        );
+    }
+}

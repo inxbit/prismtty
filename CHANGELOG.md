@@ -2,6 +2,39 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- The parser of the command line repeats an argument it cannot use as it
+  was typed: an unknown flag, in the error and in the tip under it
+  (`to pass '--bo' as a value, use '-- --bo'`), and a value given to a flag
+  that takes none, as in `--benchmark=x`. A line feed in it started a second
+  `prismtty:` line, and the parser took an escape sequence and some other
+  control characters out of it, so that `--bo` ESC `]0;T` BEL `gus` was
+  reported as `unexpected argument '--bogus' found`, an argument nobody
+  typed. The argument is now escaped in these messages, a control character
+  written as `\x1b` or `\n`; the message keeps its lines, and for an
+  argument with no control character it is as before, byte for byte, also
+  when the argument is long. Versions 1.6.11 and 1.6.12 have this bug (run on
+  macOS).
+- When the command is interactive and its terminal has no name, as seen
+  with musl in a chroot without /proc, PrismTTY starts the command through
+  portable-pty, whose error about a command it cannot start wrote each path
+  as it is, so a line feed in it started a second `prismtty:` line. A
+  command that cannot be found or used is now reported there as on every
+  other start: a name looked up in `PATH` as
+  `Unable to spawn NAME because:` with each reason on a line of its own, as
+  before, and an absolute path that does not exist or is not executable
+  without the system's error after it, as
+  `Unable to spawn PATH because it does not exist` where it was
+  `... doesn't exist on the filesystem (ENOENT: ...)`; each path is
+  escaped, a line feed written as `\n`. Any other failure of portable-pty
+  there is escaped as a whole and printed on one line. Exit codes are
+  unchanged. The branch cannot be reached on macOS or on the Linux test
+  machine; its message was produced on macOS by a direct call of
+  portable-pty.
+
 ## 1.6.12 - 2026-12-09
 
 ### Fixed
