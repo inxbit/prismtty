@@ -2315,3 +2315,131 @@ fn pty_a_cell_redrawn_after_a_backspace_keeps_its_color() {
         String::from_utf8_lossy(&run.renders)
     );
 }
+
+/// A redraw that reaches PrismTTY in the same read as its prompt keeps its
+/// colors as when the two arrive apart: a line of a read that holds its own
+/// prompt, and moves back after the prompt, is redrawn in place.
+#[test]
+fn a_prompt_and_its_redraw_in_one_read_keep_their_colors() {
+    for (name, cols, edits) in zsh_line_edits() {
+        for joined_writes in 1..=edits.len() {
+            let mut first = ZSH_PROMPT.to_vec();
+            for edit in &edits[..joined_writes] {
+                first.extend_from_slice(edit);
+            }
+            let mut reads: Vec<&[u8]> = vec![&first];
+            reads.extend(&edits[joined_writes..]);
+            assert_shows_the_reads(
+                &format!("{name}, the prompt and {joined_writes} writes in one read"),
+                cols,
+                &reads,
+            );
+        }
+    }
+    let cases: [(&str, &[u8]); 3] = [
+        ("backspace", b"% ab\x08\x1b[90mb"),
+        ("CSI D", b"% ab\x1b[D\x1b[90mb"),
+        ("on the line after a CR LF", b"out\r\n% ab\x08\x1b[90mb"),
+    ];
+    for (name, read) in cases {
+        assert_shows_the_reads(name, 80, &[read]);
+    }
+}
+
+/// Only a move-back after the prompt counts: one before it, on the same line
+/// or on an earlier line of the read, does not keep a color left on for the
+/// command echoed after that prompt.
+#[test]
+fn a_move_back_before_the_prompt_keeps_no_color_left_on_for_its_echo() {
+    assert_eq!(
+        render(&[b"r1\x1b[3D% ab\x1b[90mxy"]),
+        b"r1\x1b[3D% \x1b[39mabxy"
+    );
+    assert_eq!(
+        render(&[b"x\x08y\r\n% ab\x1b[90mxy"]),
+        b"x\x08y\r\n% \x1b[39mabxy"
+    );
+    assert_eq!(
+        render(&[b"x\x1b[Dy\r\n% ab\x1b[90mxy"]),
+        b"x\x1b[Dy\r\n% \x1b[39mabxy"
+    );
+}
+
+/// A device that sends its prompt, the echo of a command, the BS SP BS of a
+/// typed Backspace and a color in one read keeps that color, as when the
+/// echo and the Backspace come in one read after the prompt. The next line
+/// is judged again.
+#[test]
+fn a_device_prompt_echo_and_backspace_in_one_read_keep_the_color() {
+    let one_read = render(&[b"FGT01 # \x1b[31mshow\x08 \x08\x1b[31mx\r\nFGT01 # \x1b[31mshow"]);
+    let after_the_prompt = render(&[
+        b"FGT01 # ",
+        b"\x1b[31mshow\x08 \x08\x1b[31mx\r\nFGT01 # \x1b[31mshow",
+    ]);
+    assert_eq!(
+        one_read,
+        b"FGT01 # \x1b[31mshow\x08 \x08\x1b[31mx\r\nFGT01 # \x1b[39mshow",
+        "{:?}",
+        String::from_utf8_lossy(&one_read)
+    );
+    assert_eq!(one_read, after_the_prompt);
+}
+
+/// zsh goes up to the row a wrapped command line starts on with `CSI A`. When
+/// a read holds only that, or ends with it, the redraw in the reads after it
+/// keeps its colors until the line ends, as after a backspace.
+#[test]
+fn a_redraw_after_a_read_that_went_up_a_row_keeps_its_colors() {
+    assert_shows_the_reads(
+        "up to the row before, alone in a read",
+        10,
+        &[b"% ", b"abcdefghijkl", b"\x1b[A", b"\x1b[C\x1b[90mdef"],
+    );
+    for (name, cols, edits) in zsh_line_edits() {
+        for (index, edit) in edits.iter().enumerate() {
+            if !edit.starts_with(b"\x1b[A") {
+                continue;
+            }
+            let second_up = 3 + edit[3..]
+                .windows(3)
+                .position(|window| window == b"\x1b[A")
+                .expect("the redraw goes up again");
+            for cut in 4..second_up {
+                let mut reads = vec![ZSH_PROMPT];
+                reads.extend(&edits[..index]);
+                reads.extend([&edit[..3], &edit[3..cut], &edit[cut..]]);
+                reads.extend(&edits[index + 1..]);
+                assert_shows_the_reads(
+                    &format!("{name}, write {index} cut at 3 and {cut}"),
+                    cols,
+                    &reads,
+                );
+            }
+        }
+    }
+}
+
+/// A row gone up counts until the line ends, or until a switch to or from
+/// the alternate screen: a prompt after that has its echo judged again.
+#[test]
+fn a_row_gone_up_counts_only_until_the_line_ends() {
+    let after_a_line_end = render(&[b"% ab", b"\x1b[A\r\n", b"% cd", b"\x1b[90mxy"]);
+    assert!(
+        after_a_line_end.ends_with(b"% cd\x1b[39mxy"),
+        "{:?}",
+        String::from_utf8_lossy(&after_a_line_end)
+    );
+    let after_the_alternate_screen = render(&[
+        b"% ab",
+        b"\x1b[A",
+        b"\x1b[?1049h",
+        b"\x1b[?1049l",
+        b"% cd",
+        b"\x1b[90mxy",
+    ]);
+    assert!(
+        after_the_alternate_screen.ends_with(b"% cd\x1b[39mxy"),
+        "{:?}",
+        String::from_utf8_lossy(&after_the_alternate_screen)
+    );
+}

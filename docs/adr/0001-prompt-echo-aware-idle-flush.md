@@ -111,3 +111,10 @@ When nothing waits, every path is the one described above.
 - **What sets and clears the signal is unchanged**, so the idle flushes are unchanged.
 - **One cost stated above grew.** The bytes of a read that starts on the alternate screen or switches to it stay unobserved. That could only cost a flush; now a backspace among them also does not keep the colors of a later read on its line.
 - Guards: `tests/prompt_redraw.rs`, the tests from `a_line_editor_redrawing_its_command_line_keeps_its_colors` to `pty_a_cell_redrawn_after_a_backspace_keeps_its_color`: the first three from recorded zsh bytes, the others from short made-up lines (`% ab`, `FGT01 # `).
+
+### Extended (2026-12-09): a line with its own prompt, and `CSI A` in an earlier read
+
+- **A line that holds its own prompt.** The planner also keeps the colors of a line of a read that holds its own prompt, rather than going on a prompt line from an earlier read, when that line holds a backspace or a CSI ending in `D`, `P`, `X`, `@` or `A` after the prompt. zsh writes its prompt and a redraw in separate writes; when PrismTTY reads late, they arrive in one read, and the redraw was taken for a command echoed after the prompt. Only a control after the prompt counts: in `r1 ESC[3D% ab ESC[90m xy` the `ESC[3D` comes before the prompt, and the color is still taken out.
+- **`CSI A` in an earlier read.** A second signal, `line_went_up`, is set by a CSI ending in `A` and cleared where `line_rewritten_in_place` is. Only the planner reads it. The line-edit flush does not, so what starts a flush is unchanged: a progress display that moves up does not start one.
+- **One documented case changes.** A device's prompt, echo, BS SP BS and color in one read now keep the color, as they do when the echo and the Backspace come in a read after the prompt.
+- Guards: `a_prompt_and_its_redraw_in_one_read_keep_their_colors`, `a_move_back_before_the_prompt_keeps_no_color_left_on_for_its_echo`, `a_device_prompt_echo_and_backspace_in_one_read_keep_the_color`, `a_redraw_after_a_read_that_went_up_a_row_keeps_its_colors`, `a_row_gone_up_counts_only_until_the_line_ends`.

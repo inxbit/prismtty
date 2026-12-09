@@ -34,6 +34,23 @@ All notable changes to PrismTTY are documented here.
   unchanged. The branch cannot be reached on macOS or on the Linux test
   machine; its message was produced on macOS by a direct call of
   portable-pty.
+- A line editor's redraw that reached PrismTTY in the same read as its
+  prompt, or in a read after one that held only a `CSI A` (zsh going up to
+  the first row of a command line that wraps at the terminal width), lost
+  the colors of the cells it redrew, such as zsh's gray suggestion after
+  Ctrl+W: PrismTTY took them out as if they were left on for a command
+  echoed after a prompt. A line of a read that holds its own prompt now
+  keeps its colors when a backspace or a CSI whose last byte is `D`, `P`,
+  `X`, `@` or `A` follows the prompt on that line, and a `CSI A` now counts
+  for the later reads of its line as those other controls do. One case
+  changes with it: a device's prompt, its colored echo of a command, the
+  echo of a typed Backspace as BS SP BS and a color after it, all in one
+  read, now keep that color, as they already did when the echo came in a
+  read after the prompt. A color left on for a command echoed after a
+  prompt is still taken out, also when a move-back comes before the prompt
+  on that line. `SECURITY.md` says which reads keep their colors. 1.6.12
+  has the bug (run on macOS, with a program writing these bytes); older
+  versions were not run.
 
 ## 1.6.12 - 2026-12-09
 

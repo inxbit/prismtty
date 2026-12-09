@@ -237,6 +237,12 @@ pub struct StreamingHighlighter {
     /// keeps the program's colors on the line, see
     /// `prompt_echo_source_sgr_plan_and_controls`.
     line_rewritten_in_place: bool,
+    /// True when a CSI ending in `A` went up a row since the line began: a
+    /// line editor goes up to the row a wrapped command line starts on before
+    /// it redraws it. Set and cleared where `line_rewritten_in_place` is, and
+    /// read only by the color planner, not by the line-edit flush trigger: a
+    /// progress display that moves up is not a line edit.
+    line_went_up: bool,
     /// True when the read loop holds bytes cut off at the end of the chunk
     /// being pushed (an unfinished control or character) for the next read.
     read_ends_mid_sequence: bool,
@@ -1272,6 +1278,7 @@ impl StreamingHighlighter {
             output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
+            line_went_up: false,
             alternate_screen: false,
             passthrough_single_byte_chunks: false,
             prompt_echo_passthrough: false,
@@ -1298,6 +1305,7 @@ impl StreamingHighlighter {
             output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
+            line_went_up: false,
             alternate_screen: false,
             passthrough_single_byte_chunks: true,
             prompt_echo_passthrough: false,
@@ -1324,6 +1332,7 @@ impl StreamingHighlighter {
             output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
+            line_went_up: false,
             alternate_screen: false,
             passthrough_single_byte_chunks: false,
             prompt_echo_passthrough: false,
@@ -1350,6 +1359,7 @@ impl StreamingHighlighter {
             output_waits: false,
             layout_modes: LayoutModes::default(),
             line_rewritten_in_place: false,
+            line_went_up: false,
             alternate_screen: false,
             passthrough_single_byte_chunks: true,
             prompt_echo_passthrough: false,
@@ -1540,7 +1550,7 @@ impl StreamingHighlighter {
             ) || prompt_echo_has_active_source_sgr(
                 combined.bytes(),
                 &self.visible_line_tail,
-                self.line_rewritten_in_place,
+                self.line_redrawn_so_far(),
             ))
         {
             let Some(prefix_len) =
@@ -1984,6 +1994,7 @@ impl StreamingHighlighter {
                     // carry into (or back out of) the app's own drawing.
                     self.visible_line_tail.clear();
                     self.line_rewritten_in_place = false;
+                    self.line_went_up = false;
                     output.extend_from_slice(bytes);
                 }
                 // RIS resets the terminal, which puts it back on the normal
@@ -1998,6 +2009,7 @@ impl StreamingHighlighter {
                     self.alternate_screen = false;
                     self.visible_line_tail.clear();
                     self.line_rewritten_in_place = false;
+                    self.line_went_up = false;
                     output.extend_from_slice(bytes);
                 }
                 Token::Ansi(bytes)
@@ -2060,13 +2072,20 @@ impl StreamingHighlighter {
         }
     }
 
+    /// Whether an earlier read moved back over the current line or went up a
+    /// row on it, so the color planner reads the line as one a program
+    /// redraws in place.
+    fn line_redrawn_so_far(&self) -> bool {
+        self.line_rewritten_in_place || self.line_went_up
+    }
+
     fn emit_prompt_echo_passthrough(&mut self, input: &[u8]) -> Vec<u8> {
         let mut output = Vec::new();
         self.reset_interactive_overlay(&mut output);
         let neutralized = neutralize_prompt_echo_source_sgr_on(
             input,
             &self.visible_line_tail,
-            self.line_rewritten_in_place,
+            self.line_redrawn_so_far(),
             self.interactive_reset_mode(),
             &self.native_sgr,
         );
@@ -2115,13 +2134,18 @@ impl StreamingHighlighter {
                 Token::Ansi(bytes) => {
                     if is_in_place_line_edit_sequence(bytes) {
                         self.line_rewritten_in_place = true;
+                    } else if is_cursor_up_sequence(bytes) {
+                        self.line_went_up = true;
                     }
                 }
                 Token::Text(text) => {
                     for byte in text.iter() {
                         match *byte {
                             0x08 => self.line_rewritten_in_place = true,
-                            b'\r' | b'\n' => self.line_rewritten_in_place = false,
+                            b'\r' | b'\n' => {
+                                self.line_rewritten_in_place = false;
+                                self.line_went_up = false;
+                            }
                             _ => {}
                         }
                     }
@@ -2436,8 +2460,8 @@ fn prompt_echo_source_sgr_plan(
 }
 
 /// `line_rewritten_in_place` is true when an earlier input moved the cursor
-/// back on the line this input continues, as
-/// `StreamingHighlighter::line_rewritten_in_place` records it.
+/// back on the line this input continues, or went up a row on it, as
+/// `StreamingHighlighter::line_redrawn_so_far` reports it.
 fn prompt_echo_source_sgr_plan_and_controls(
     input: &[u8],
     previous_visible_tail: &[u8],
@@ -2474,12 +2498,12 @@ fn prompt_echo_source_sgr_plan_and_controls(
         // A line editor redrawing cells already on its line (zsh drawing a
         // suggestion after Ctrl+W) moves the cursor back over the line, and
         // may leave its color on for the cells after it. That is not a
-        // command appended after a prompt: its colors stay. A backspace or an
-        // in-line cursor-back, delete or insert counts in this input or in an
-        // earlier one until the line ends; `CSI A` counts in this input only.
+        // command appended after a prompt: its colors stay. A backspace, an
+        // in-line cursor-back, delete or insert, or a `CSI A` counts in this
+        // input or in an earlier one until the line ends.
         let line_redrawn_in_place = first_line_continues_prompt
             && (line_rewritten_in_place
-                || moves_back_on_first_line(input, &visible, line_end, &ansi_ranges));
+                || moves_back_on_line(input, &visible, line_end, &ansi_ranges, 0));
 
         if line_start < line_end && !line_redrawn_in_place {
             // The first line goes on what is already written of its line: a
@@ -2521,7 +2545,22 @@ fn prompt_echo_source_sgr_plan_and_controls(
                     .map(|range| (range.start, range.end))
                     .collect::<Vec<_>>();
 
-                if prompt_echo_source_sgr_leaves_active_style(input, &ranges_for_line) {
+                // A line that holds its own prompt and moves back after it is
+                // that prompt and its redraw in one read: its colors stay too.
+                // A move-back before the prompt, on this line or an earlier
+                // one, does not count.
+                let line_raw_start = line_start
+                    .checked_sub(1)
+                    .map_or(0, |end| visible[end].raw + 1);
+                if prompt_echo_source_sgr_leaves_active_style(input, &ranges_for_line)
+                    && !moves_back_on_line(
+                        input,
+                        &visible,
+                        line_end,
+                        &ansi_ranges,
+                        sgr_start_raw.max(line_raw_start),
+                    )
+                {
                     remove_ranges.extend(ranges_for_line);
                     reset_positions.push(command_start_raw);
                 }
@@ -2541,30 +2580,34 @@ fn prompt_echo_source_sgr_plan_and_controls(
     }
 }
 
-/// True when the first line of `input`, its visible bytes up to `line_end`
-/// and its controls up to the `\r` or `\n` that ends it, holds a backspace
-/// or a control a line editor uses to move back over the line, edit it in
-/// place or go up to the row a wrapped line goes on from: a CSI ending in
-/// `D`, `P`, `X` or `@` (as [`is_in_place_line_edit_sequence`]) or in `A`.
-/// The control is not read further: its count, an intermediate byte or a
-/// private marker do not matter.
-fn moves_back_on_first_line(
+/// True when `input` from its raw offset `from` up to the `\r` or `\n` at
+/// visible index `line_end` (or its end), its visible bytes and its
+/// controls, holds a backspace or a control a line editor uses to move back
+/// over the line, edit it in place or go up to the row a wrapped line goes
+/// on from: a CSI ending in `D`, `P`, `X` or `@` (as
+/// [`is_in_place_line_edit_sequence`]) or in `A`. The control is not read
+/// further: its count, an intermediate byte or a private marker do not
+/// matter.
+fn moves_back_on_line(
     input: &[u8],
     visible: &[VisibleByte],
     line_end: usize,
     controls: &[AnsiRange],
+    from: usize,
 ) -> bool {
     let line_raw_end = visible
         .get(line_end)
         .map_or(input.len(), |mapped| mapped.raw);
-    visible[..line_end].iter().any(|mapped| mapped.byte == 0x08)
+    visible[..line_end]
+        .iter()
+        .any(|mapped| mapped.byte == 0x08 && mapped.raw >= from)
         || controls
             .iter()
+            .skip_while(|range| range.start < from)
             .take_while(|range| range.start < line_raw_end)
             .any(|range| {
                 let control = &input[range.start..range.end];
-                is_in_place_line_edit_sequence(control)
-                    || (is_csi_sequence(control) && control.last() == Some(&b'A'))
+                is_in_place_line_edit_sequence(control) || is_cursor_up_sequence(control)
             })
 }
 
@@ -3032,6 +3075,12 @@ fn first_line_has_prompt_echo(line_tail: &[u8], line: &[u8]) -> bool {
 /// emits on every update.
 fn is_in_place_line_edit_sequence(bytes: &[u8]) -> bool {
     is_csi_sequence(bytes) && matches!(bytes.last(), Some(b'D' | b'P' | b'X' | b'@'))
+}
+
+/// A CSI ending in `A`: the cursor goes up. A line editor uses it to go back
+/// to the row a wrapped command line starts on.
+fn is_cursor_up_sequence(bytes: &[u8]) -> bool {
+    is_csi_sequence(bytes) && bytes.last() == Some(&b'A')
 }
 
 fn contains_prompt_echo_in_visible_line(line: &[u8]) -> bool {
@@ -10519,6 +10568,51 @@ rules:
                 String::from_utf8_lossy(control)
             );
         }
+    }
+
+    // A row gone up counts as a move back also where a read is first judged.
+    // A shell turns bracketed paste off when it accepts a command line; seen
+    // while more output waits, the line is no longer taken for a prompt and
+    // its echo, and a read that redraws and ends it gets the rules' colors
+    // after a move back. After a row gone up it gets the same, not its bytes
+    // passed through without them.
+    #[test]
+    fn a_row_gone_up_counts_as_a_move_back_where_a_read_is_first_judged() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: 'error'\n    color: f#ff0000\n",
+        )
+        .expect("rules parse");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let render = |control: &[u8]| {
+            let mut streaming = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = streaming.push(b"% ab");
+            streaming.set_output_waits(true);
+            output.extend(streaming.push(&[control, b"\x1b[?2004l"].concat()));
+            output.extend(streaming.push(b"x error \x1b[90mdef\r\n"));
+            output.extend(streaming.finish());
+            output
+        };
+        let after_a_move_back = render(b"\x1b[D");
+        assert!(
+            after_a_move_back.starts_with(b"% ab\x1b[D")
+                && after_a_move_back
+                    .windows(b"\x1b[38;2;255;0;0merror".len())
+                    .any(|window| window == b"\x1b[38;2;255;0;0merror"),
+            "{:?}",
+            String::from_utf8_lossy(&after_a_move_back)
+        );
+        let drawn_as_after_a_move_back = [
+            b"% ab\x1b[A".as_slice(),
+            &after_a_move_back[b"% ab\x1b[D".len()..],
+        ]
+        .concat();
+        let after_a_row_gone_up = render(b"\x1b[A");
+        assert_eq!(
+            after_a_row_gone_up,
+            drawn_as_after_a_move_back,
+            "{:?}",
+            String::from_utf8_lossy(&after_a_row_gone_up)
+        );
     }
 
     // Order decides the outcome, so the controls must be read in stream order
