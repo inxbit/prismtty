@@ -104,7 +104,9 @@ jobs:
         # runs the binaries. The pull request CI runs it too, so nothing here
         # happens for the first time on a tag.
         if: matrix.target_name == 'linux-x86_64'
-        timeout-minutes: 45
+        # One download in the script at its worst, six tries of ten and a half
+        # minutes three minutes apart (78), and the rest of a healthy run (20).
+        timeout-minutes: 98
         run: bash scripts/package-linux-release.sh
 
       - name: Upload artifact

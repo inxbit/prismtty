@@ -2,6 +2,23 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Release and QA
+
+- The Linux archive step, which pull request CI and the release workflow both
+  run, rides out longer bursts of server errors from the dated Ubuntu
+  snapshot. On 2026-12-09 that server was slow and answered 500, 502 and 503
+  in bursts that outlasted apt's own retries; the script's three tries, five
+  seconds apart, ran out, and the step failed after about 21 minutes, in CI
+  and in a release run. Each download in the build container now gets six
+  tries of at most ten minutes, three minutes apart. The packages are
+  downloaded before they are installed: a try fetches only what the tries
+  before it did not, and the time limit of a try no longer falls during an
+  install. The step's time limit is 98 minutes in both workflows, where it
+  was 45. The snapshot is still the only package source, and the step still
+  fails when the last try does. No product behavior changed.
+
 ## 1.6.13 - 2026-12-09
 
 ### Fixed

@@ -62,15 +62,19 @@ IFS= read -r -d '' build <<'CONTAINER' || true
 set -euo pipefail
 trap 'chown -R "${HOST_OWNER}" dist 2>/dev/null || true' EXIT
 
-# Runs a download at most three times, ten minutes each.
+# Runs a download at most six times, ten minutes each, three minutes apart.
+# The snapshot server answers 500, 502 and 503 in bursts that outlast apt's
+# own retries.
 fetch() {
   local attempt
-  for attempt in 1 2 3; do
+  for attempt in 1 2 3 4 5 6; do
     if timeout --kill-after=30 600 "$@"; then
       return 0
     fi
     echo "attempt ${attempt} failed: $*"
-    sleep 5
+    if (( attempt < 6 )); then
+      sleep 180
+    fi
   done
   echo "giving up: $*" >&2
   return 1
@@ -91,8 +95,14 @@ export DEBIAN_FRONTEND=noninteractive
 # Without --error-on=any a pocket whose list could not be fetched is a
 # warning, and the build would go on with part of the snapshot.
 fetch apt-get "${apt_options[@]}" update --error-on=any
-fetch apt-get "${apt_options[@]}" install --yes --no-install-recommends \
-  gcc libc6-dev pkg-config libpcre2-dev python3 perl
+# The packages are downloaded first and installed once all of them are here.
+# A try that fails keeps what it downloaded, so the next one fetches only what
+# is missing. No update runs after this point: the image's apt settings can
+# delete downloaded packages after one. And a time limit never stops dpkg
+# halfway through an install.
+packages=(gcc libc6-dev pkg-config libpcre2-dev python3 perl)
+fetch apt-get "${apt_options[@]}" install --yes --no-install-recommends --download-only "${packages[@]}"
+apt-get "${apt_options[@]}" install --yes --no-install-recommends "${packages[@]}"
 
 export PATH="/opt/rust/bin:${PATH}"
 export CARGO_HTTP_CAINFO=/host/ca-certificates.crt

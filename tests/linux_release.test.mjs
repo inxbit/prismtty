@@ -493,6 +493,122 @@ test('a package list that fails to download fails the update', () => {
   assert.match(script, /apt-get "\$\{apt_options\[@\]\}" update --error-on=any\n/);
 });
 
+// Runs the part of the build container's script that downloads and installs
+// the compiler and libraries, with stand-ins for apt-get, timeout and sleep
+// that write each call to one log. The stand-in apt-get fails its first
+// `updateFailures` updates and its first `installFailures` installs, the way
+// the snapshot server's 500, 502 and 503 answers make the real one fail. The
+// stand-in sleep returns at once, so no test waits.
+function installPackages({ updateFailures = 0, installFailures = 0 }) {
+  const script = read(linuxScript);
+  const start = script.indexOf("IFS= read -r -d '' build <<'CONTAINER' || true\n");
+  assert.notEqual(start, -1, `${linuxScript} holds the build container's script`);
+  const build = script.slice(script.indexOf('\n', start) + 1);
+  const end = build.indexOf('\nexport PATH="/opt/rust/bin:${PATH}"\n');
+  assert.notEqual(end, -1, 'the packages are installed before the toolchain is put on PATH');
+  const directory = mkdtempSync(`${tmpdir()}/prismtty-linux-apt-`);
+  const fakeBin = `${directory}/bin`;
+  try {
+    mkdirSync(fakeBin);
+    const tools = {
+      timeout: 'while [[ "$1" == -* ]]; do shift; done\necho "timeout $1" >> calls.log\nshift\nexec "$@"',
+      sleep: 'echo "sleep $*" >> calls.log',
+      'apt-get': `while [[ "$1" == -o ]]; do shift 2; done
+echo "apt-get $*" >> calls.log
+case "$1" in
+  update) failures="$FAKE_UPDATE_FAILURES" ;;
+  *) failures="$FAKE_INSTALL_FAILURES" ;;
+esac
+if (( $(grep -c "^apt-get $1 " calls.log) <= failures )); then
+  echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/fixture.deb  503  Service Unavailable" >&2
+  exit 100
+fi`,
+    };
+    for (const [name, body] of Object.entries(tools)) {
+      writeFileSync(`${fakeBin}/${name}`, `#!/usr/bin/env bash\nset -euo pipefail\n${body}\n`);
+      chmodSync(`${fakeBin}/${name}`, 0o755);
+    }
+    const downloads = build.slice(0, end + 1).replaceAll('/etc/apt/sources.list', `${directory}/sources.list`);
+    const result = spawnSync('bash', ['-c', downloads], {
+      cwd: directory,
+      env: {
+        ...process.env,
+        PATH: `${fakeBin}:${process.env.PATH}`,
+        SNAPSHOT: '20261115T000000Z',
+        HOST_OWNER: `${process.getuid()}:${process.getgid()}`,
+        FAKE_UPDATE_FAILURES: String(updateFailures),
+        FAKE_INSTALL_FAILURES: String(installFailures),
+      },
+      encoding: 'utf8',
+    });
+    const log = existsSync(`${directory}/calls.log`) ? read(`${directory}/calls.log`) : '';
+    return { status: result.status, stderr: result.stderr, calls: log.split('\n').filter(Boolean) };
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+test('a burst of server errors that ends within six tries does not fail the package download', () => {
+  // On 2026-12-09 the snapshot server was slow and answered 500, 502 and 503
+  // in bursts, three tries five seconds apart were not enough, and the Linux
+  // archive failed in CI and in a release. The packages are downloaded
+  // first, each try fetching what is still missing, and installed once all of
+  // them are here. apt-get update runs before the first download and never
+  // after it: the apt settings of Docker's Ubuntu images can delete
+  // downloaded packages after an update.
+  const result = installPackages({ installFailures: 5 });
+  assert.equal(result.status, 0, result.stderr);
+  const download = result.calls.find((call) => call.includes(' --download-only '));
+  assert.match(download, /^apt-get install --yes --no-install-recommends --download-only( [a-z0-9.+-]+)+$/);
+  assert.deepEqual(result.calls, [
+    'timeout 600',
+    'apt-get update --error-on=any',
+    ...Array(5).fill(['timeout 600', download, 'sleep 180']).flat(),
+    'timeout 600',
+    download,
+    download.replace(' --download-only', ''),
+  ]);
+});
+
+test('a burst of server errors that ends within six tries does not fail the package list update', () => {
+  const result = installPackages({ updateFailures: 5 });
+  assert.equal(result.status, 0, result.stderr);
+  const download = result.calls.find((call) => call.includes(' --download-only '));
+  assert.deepEqual(result.calls, [
+    ...Array(5).fill(['timeout 600', 'apt-get update --error-on=any', 'sleep 180']).flat(),
+    'timeout 600',
+    'apt-get update --error-on=any',
+    'timeout 600',
+    download,
+    download.replace(' --download-only', ''),
+  ]);
+});
+
+test('the package download gives up after six tries and installs nothing', () => {
+  const result = installPackages({ installFailures: 1000 });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^giving up: apt-get .* install --yes --no-install-recommends --download-only /m);
+  const download = result.calls.find((call) => call.includes(' --download-only '));
+  assert.deepEqual(result.calls, [
+    'timeout 600',
+    'apt-get update --error-on=any',
+    ...Array(5).fill(['timeout 600', download, 'sleep 180']).flat(),
+    'timeout 600',
+    download,
+  ]);
+});
+
+test('the package list update gives up after six tries and downloads nothing', () => {
+  const result = installPackages({ updateFailures: 1000 });
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^giving up: apt-get .* update --error-on=any$/m);
+  assert.deepEqual(result.calls, [
+    ...Array(5).fill(['timeout 600', 'apt-get update --error-on=any', 'sleep 180']).flat(),
+    'timeout 600',
+    'apt-get update --error-on=any',
+  ]);
+});
+
 // A program that answers the smoke test's three questions the way a healthy
 // binary does, unless told otherwise.
 const smokeStandIn = ({ versionStatus = 0, line = '\\033[38;5;51m192.0.2.1\\033[0m down' } = {}) => `case "$1" in
