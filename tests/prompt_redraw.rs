@@ -2363,12 +2363,21 @@ fn a_move_back_before_the_prompt_keeps_no_color_left_on_for_its_echo() {
         render(&[b"x\x1b[Dy\r\n% ab\x1b[90mxy"]),
         b"x\x1b[Dy\r\n% \x1b[39mabxy"
     );
+    // A read that holds a cursor move is judged whole, its earlier lines with
+    // the prompt line: there too a backspace before the prompt does not count.
+    assert_eq!(
+        render(&[b"x\x08y\r\n\x1b[1G% ab\x1b[90mxy"]),
+        b"x\x08y\r\n\x1b[1G% \x1b[39mabxy"
+    );
 }
 
 /// A device that sends its prompt, the echo of a command, the BS SP BS of a
 /// typed Backspace and a color in one read keeps that color, as when the
 /// echo and the Backspace come in one read after the prompt. The next line
-/// is judged again.
+/// is judged again. No rule matches here. Where one does, the line that ends
+/// in the read of its prompt, here with no cursor move, also gets the rules'
+/// colors, and the line whose prompt came in an earlier read does not (see
+/// `a_line_that_ends_in_the_read_of_its_prompt_and_redraw_gets_the_rules_colors`).
 #[test]
 fn a_device_prompt_echo_and_backspace_in_one_read_keep_the_color() {
     let one_read = render(&[b"FGT01 # \x1b[31mshow\x08 \x08\x1b[31mx\r\nFGT01 # \x1b[31mshow"]);
@@ -2385,11 +2394,14 @@ fn a_device_prompt_echo_and_backspace_in_one_read_keep_the_color() {
     assert_eq!(one_read, after_the_prompt);
 }
 
-/// A line that keeps its colors this way and also ends in that read is a
-/// whole line like any other: the rules color it, as they color the same line
-/// sent without a color, and each highlight ends on the color the program had
-/// on, so no rule color goes past its match and no program color is lost.
-/// Without a line end in the read the bytes are written as they came.
+/// A read in which a line keeps its colors this way and also ends is drawn as
+/// the same read sent without that color. With no cursor move in it (a CSI
+/// whose last byte is one of `A` to `H` or `f`), the rules color that line,
+/// and each highlight ends on the color the program had on, so no rule color
+/// goes past its match and no program color is lost. With one, as zsh's
+/// `CSI D` after Ctrl+W, the read here is written as it came, the line after
+/// the redraw included, as the same read without the color is. Without a
+/// line end in the read the bytes are written as they came.
 #[test]
 fn a_line_that_ends_in_the_read_of_its_prompt_and_redraw_gets_the_rules_colors() {
     for (name, read, want) in [
@@ -2417,6 +2429,16 @@ fn a_line_that_ends_in_the_read_of_its_prompt_and_redraw_gets_the_rules_colors()
             "zsh, a gray suggestion, no line end",
             b"% error\x08\x1b[90mr",
             b"% error\x08\x1b[90mr",
+        ),
+        (
+            "zsh, a gray suggestion after CSI D, a line after",
+            b"% error\x1b[D\x1b[90mr\r\nlink error\r\n",
+            b"% error\x1b[D\x1b[90mr\r\nlink error\r\n",
+        ),
+        (
+            "zsh, no color after CSI D, a line after",
+            b"% error\x1b[Dr\r\nlink error\r\n",
+            b"% error\x1b[Dr\r\nlink error\r\n",
         ),
     ] {
         let output = render(&[read]);

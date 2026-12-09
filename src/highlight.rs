@@ -2549,17 +2549,8 @@ fn prompt_echo_source_sgr_plan_and_controls(
                 // that prompt and its redraw in one read: its colors stay too.
                 // A move-back before the prompt, on this line or an earlier
                 // one, does not count.
-                let line_raw_start = line_start
-                    .checked_sub(1)
-                    .map_or(0, |end| visible[end].raw + 1);
                 if prompt_echo_source_sgr_leaves_active_style(input, &ranges_for_line)
-                    && !moves_back_on_line(
-                        input,
-                        &visible,
-                        line_end,
-                        &ansi_ranges,
-                        sgr_start_raw.max(line_raw_start),
-                    )
+                    && !moves_back_on_line(input, &visible, line_end, &ansi_ranges, sgr_start_raw)
                 {
                     remove_ranges.extend(ranges_for_line);
                     reset_positions.push(command_start_raw);
@@ -10613,6 +10604,19 @@ rules:
             "{:?}",
             String::from_utf8_lossy(&after_a_row_gone_up)
         );
+    }
+
+    // A row gone up counts for the prompt-echo planner only: a progress display
+    // that goes up a row for each update starts no line-edit flush.
+    #[test]
+    fn a_row_gone_up_starts_no_line_edit_flush() {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut streaming = StreamingHighlighter::new_interactive(highlighter);
+        let _ = streaming.push(b"\x1b[A");
+        let _ = streaming.push(b"downloading 42 of 96 blocks eta=0012");
+        assert!(!streaming.buffered_echo().is_empty());
+        assert!(!streaming.buffered_echo_completes_line_edit_redraw());
     }
 
     // Order decides the outcome, so the controls must be read in stream order

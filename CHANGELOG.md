@@ -35,8 +35,10 @@ All notable changes to PrismTTY are documented here.
   machine; its message was produced on macOS by a direct call of
   portable-pty.
 - A line editor's redraw that reached PrismTTY in the same read as its
-  prompt, or in a read after one that held only a `CSI A` (zsh going up to
-  the first row of a command line that wraps at the terminal width), lost
+  prompt, or in a read after one that went up a row with a `CSI A` and
+  held no CR or LF after it and none of the other controls named below
+  (zsh going up to the first row of a command line that wraps at the
+  terminal width, alone or with a `CSI C`), lost
   the colors of the cells it redrew, such as zsh's gray suggestion after
   Ctrl+W: PrismTTY took them out as if they were left on for a command
   echoed after a prompt. A line of a read that holds its own prompt now
@@ -46,15 +48,20 @@ All notable changes to PrismTTY are documented here.
   changes with it: a device's prompt, its colored echo of a command, the
   echo of a typed Backspace as BS SP BS and a color after it, all in one
   read, now keep that color, as they already did when the echo came in a
-  read after the prompt. A line that keeps its colors this way and also
-  ends in that read is then colored by the rules like any line that
-  arrives whole, as the same line sent without a color already was, and
-  each highlight ends on the color the program had on; 1.6.12 wrote such a
-  line without rule colors. A color left on for a command echoed after a
-  prompt is still taken out, also when a move-back comes before the prompt
-  on that line. `SECURITY.md` says which reads keep their colors. 1.6.12
-  has the bug (run on macOS, with a program writing these bytes); older
-  versions were not run.
+  read after the prompt. A read in which a line keeps its colors this way
+  and also ends is then drawn as the same read sent without that color
+  already was. With no cursor move in the read (a CSI whose last byte is
+  one of `A` to `H` or `f`), the rules color that line, each highlight
+  ending on the color the program had on, where 1.6.12 wrote the line
+  without rule colors. With one, such a read can be written as it came,
+  the lines after that line included, and so lose rule colors 1.6.12 gave
+  those lines: `% error` ESC[D ESC[90m `r` CR LF `link error` CR LF, in
+  one read, is now written as it came, where 1.6.12 colored the second
+  `error`. A CSI ending in `D`, `P`, `X`, `@` or `A` before the prompt on
+  its line does not count: it keeps no color left on for the command
+  echoed after that prompt. `SECURITY.md` says which reads keep their
+  colors. 1.6.12 has the bug (run on macOS, with a program writing these
+  bytes); older versions were not run.
 
 ### Documentation
 
