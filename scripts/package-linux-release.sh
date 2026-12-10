@@ -86,7 +86,11 @@ fetch() {
     fi
     sleep 180
   done
-  echo "giving up after ${attempt} tries in a window of ${window_minutes} minutes: $*" >&2
+  if (( attempt == 0 )); then
+    echo "giving up after 0 tries: the window of ${window_minutes} minutes ended before this download could start: $*" >&2
+  else
+    echo "giving up after ${attempt} tries in a window of ${window_minutes} minutes: $*" >&2
+  fi
   return 1
 }
 

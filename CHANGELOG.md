@@ -2,6 +2,16 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Release and QA
+
+- When the Linux archive step's download window has ended before a
+  download could start, the step now says so: "giving up after 0 tries:
+  the window of 65 minutes ended before this download could start", where
+  it said "giving up after 0 tries in a window of 65 minutes". The other
+  give-up lines are unchanged. No product behavior changed.
+
 ## 1.6.14 - 2026-12-10
 
 ### Fixed

@@ -718,18 +718,18 @@ test('tries that each run into their time limit stop when the window ends', () =
 });
 
 test('fast failures go on past six tries, and the download passes when the server answers inside the window', () => {
-  // Pull request #302 met an outage. By apt's own figures (its `Fetched ...
-  // in` time or, for the two tries that print none, the time from `Need to
-  // get` to the failure), the update failed once after 77 s and passed in
-  // 38 s, and the downloads failed after 36, 24, 9, 98, 216 and 231 s. Six
-  // tries ended after 31 minutes of a 98-minute step. Here the same tries go
-  // on; in this test the server answers the ninth download, which starts at
-  // 2409 s.
+  // Pull request #302 met an outage. By apt's `Fetched ... in` time or, for
+  // the two tries that print none, the time from the try's first line,
+  // `Reading package lists...`, to the failure, the update failed once after
+  // 77 s and passed in 38 s, and the downloads failed after 36, 55, 10, 98,
+  // 216 and 231 s. Six tries ended after 31 minutes of a 98-minute step. Here
+  // the same tries go on; in this test the server answers the ninth
+  // download, which starts at 2441 s.
   const result = installPackages({
     updateFailures: 1,
     updateSeconds: [77, 38],
     installFailures: 8,
-    downloadSeconds: [36, 24, 9, 98, 216, 231, 30, 30, 120],
+    downloadSeconds: [36, 55, 10, 98, 216, 231, 30, 30, 120],
   });
   assert.equal(result.status, 0, result.stderr);
   const download = result.calls.find((call) => call.includes(' --download-only '));
@@ -745,7 +745,7 @@ test('fast failures go on past six tries, and the download passes when the serve
     download.replace(' --download-only', ''),
     'the rest of the build',
   ]);
-  assert.deepEqual(result.starts, [0, 257, 295, 511, 715, 904, 1182, 1578, 1989, 2199, 2409]);
+  assert.deepEqual(result.starts, [0, 257, 295, 511, 746, 936, 1214, 1610, 2021, 2231, 2441]);
 });
 
 test('the update and the download share one window', () => {
@@ -768,7 +768,10 @@ test('the update and the download share one window', () => {
   ]);
   assert.equal(result.starts.at(-1), 3900);
   assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /^giving up after 0 tries in a window of 65 minutes: apt-get .* --download-only /m);
+  assert.match(
+    result.stderr,
+    /^giving up after 0 tries: the window of 65 minutes ended before this download could start: apt-get .* --download-only /m,
+  );
 });
 
 test('the wait before a try is skipped when it would end after the window', () => {
