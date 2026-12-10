@@ -344,8 +344,9 @@ A command typed ahead or pasted that the device echoes in the same burst as
 its output can get the colors of output: when a read ends inside the echoed
 command and the rest of the line is already waiting, the line is colored by
 the rules as one. When the program has already exited by the time its last
-line is read, or piped input has ended, that line is colored by the rules
-too, even when it looks like a prompt and a typed command.
+line is read, or piped input has ended, and that line looks like a prompt
+and a typed command, it is drawn as such a line is when no more output is
+waiting.
 
 Use stdin mode for noninteractive output from files or pipes:
 

@@ -4,6 +4,29 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- On macOS, a last line of output that looks like a prompt and a typed
+  command in the program's color, such as `router# ` ESC[31m `show`, kept
+  that color on the terminal when nothing came after it: output piped into
+  PrismTTY that had ended, or a program that wrote the line at the end of a
+  long write and exited. On Linux the same line was already written with the
+  color taken out, ESC[39m. PrismTTY holds such a read, up to 512 bytes,
+  while more output waits after it, and on macOS a closed pipe or terminal
+  reads as if more output waited; the held read was then written at the end
+  of input as program output. It is now written as the same read with
+  nothing waiting after it. A held read whose rest comes is written as
+  before. The rules' colors no longer go on that command either: with a rule
+  for `error`, `router# error` was drawn in the rule's color and now is not,
+  as on Linux. For a program that wrote only that line and exited it
+  depended on timing: the published 1.6.13 held it in at most 4 of 20 runs
+  (the release gate). Both READMEs said that such a last line is colored by
+  the rules too; they now say it is drawn as such a line is when no more
+  output is waiting. On macOS the published 1.6.13 kept the color in 20 of
+  20 runs of each of the two cases above (the release gate); on Linux it
+  already took it out (10 of 10 with the line piped in; held in 0 of 5 runs
+  of each case). Older versions were not run.
+
 ### Release and QA
 
 - The Linux archive step, which pull request CI and the release workflow both

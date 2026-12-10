@@ -3507,6 +3507,38 @@ mod tests {
         assert_eq!(super::strip_ansi(&drained[1]), b"s");
     }
 
+    // A prompt and a typed command in one read, held for the output after
+    // them (the hold of at most 512 bytes) when that output is only the end
+    // of input (a closed pipe reads as waiting on macOS), are drawn at the
+    // end of input as they are drawn when nothing waits.
+    #[test]
+    fn a_prompt_and_command_held_for_the_output_after_them_are_drawn_at_the_end_of_input() {
+        let reads = [b"router# \x1b[31mshow".as_slice()];
+        let not_waiting = stream_writes_over_a_pipe("generic", &reads, &[false], true);
+        assert_eq!(not_waiting.concat(), b"router# \x1b[39mshow");
+        let writes = stream_writes_over_a_pipe("generic", &reads, &[true], true);
+        assert_eq!(writes.concat(), not_waiting.concat());
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            (writes[0].as_slice(), writes[1].as_slice()),
+            (b"".as_slice(), b"router# \x1b[39mshow".as_slice())
+        );
+    }
+
+    // A prompt and a typed command in one read, held for the output after
+    // them, are drawn by the holdback when the source reads as quiet before
+    // the read loop reads that output, as they are drawn when nothing waits.
+    #[test]
+    fn a_prompt_and_command_held_for_the_output_after_them_are_drawn_by_the_holdback() {
+        let reads = [b"router# \x1b[31mshow".as_slice(), b"\x08 \x08\x1b[31mx"];
+        let held = stream_writes_over_a_pipe_quiet("generic", &reads, &[true], true, false);
+        assert_eq!(held[0], b"");
+        let not_waiting = stream_writes_over_a_pipe_quiet("generic", &reads, &[false], true, true);
+        let drained = stream_writes_over_a_pipe_quiet("generic", &reads, &[true], true, true);
+        assert_eq!(drained, not_waiting);
+        assert_eq!(drained[0], b"router# \x1b[39mshow");
+    }
+
     // A read can end right after the first colon of an address. When the
     // rest is already waiting to be read, the address is held for it and
     // colored whole, to a file as on a terminal.
@@ -8019,12 +8051,13 @@ mod tests {
         );
     }
 
-    /// Supplies a prompt, a read the color removal would act on with output
-    /// waiting after it, one provisional-EOF idle turn, then the rest. Output
-    /// waits from the second read on: a byte is written to the terminal the
-    /// stream checks just before that read returns. Snapshots are taken when
-    /// the stream asks for the idle turn and for the rest.
+    /// Supplies `reads[0]`, then `reads[1]`, a read held with output waiting
+    /// after it, one provisional-EOF idle turn, then the rest, `reads[2]`.
+    /// Output waits from the second read on: a byte is written to the
+    /// terminal the stream checks just before that read returns. Snapshots
+    /// are taken when the stream asks for the idle turn and for the rest.
     struct HeldReadIdleReader {
+        reads: [&'static [u8]; 3],
         step: u8,
         written: SharedWriter,
         terminal: std::fs::File,
@@ -8036,10 +8069,10 @@ mod tests {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
             self.step += 1;
             let chunk: &[u8] = match self.step {
-                1 => b"% ",
+                1 => self.reads[0],
                 2 => {
                     std::io::Write::write_all(&mut self.terminal, b"x")?;
-                    b"\x1b[32ms"
+                    self.reads[1]
                 }
                 3 => {
                     self.shown_before_idle = Some(self.written.0.borrow().clone());
@@ -8047,7 +8080,7 @@ mod tests {
                 }
                 4 => {
                     self.shown_after_idle = Some(self.written.0.borrow().clone());
-                    b"sh\x1b[39m user@host.example.net\x1b[24D"
+                    self.reads[2]
                 }
                 _ => b"",
             };
@@ -8074,6 +8107,11 @@ mod tests {
         let pty = nix::pty::openpty(None, None).expect("openpty");
         let mut writer = SharedWriter::default();
         let mut reader = HeldReadIdleReader {
+            reads: [
+                b"% ",
+                b"\x1b[32ms",
+                b"sh\x1b[39m user@host.example.net\x1b[24D",
+            ],
             step: 0,
             written: writer.clone(),
             terminal: std::fs::File::from(pty.slave),
@@ -8101,6 +8139,57 @@ mod tests {
         assert_eq!(
             super::strip_ansi(&writer.0.borrow()),
             b"% ssh user@host.example.net"
+        );
+    }
+
+    // A prompt and a typed command in one read, held for the output after
+    // them, are drawn at a provisional-EOF idle turn as they are drawn when
+    // nothing waits.
+    #[test]
+    fn a_prompt_and_command_held_for_the_output_after_them_are_drawn_at_a_provisional_eof_idle_turn()
+     {
+        use std::os::fd::AsRawFd;
+
+        let mut config = tempfile::NamedTempFile::new().expect("temp config");
+        std::io::Write::write_all(&mut config, b"rules: []\n").expect("write config");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut writer = SharedWriter::default();
+        let mut reader = HeldReadIdleReader {
+            reads: [b"\r\n", b"router# \x1b[31mshow", b"\x08 \x08\x1b[31mx"],
+            step: 0,
+            written: writer.clone(),
+            terminal: std::fs::File::from(pty.slave),
+            shown_before_idle: None,
+            shown_after_idle: None,
+        };
+        let input = super::InputSource {
+            interactive: true,
+            pty_fd: Some(pty.master.as_raw_fd()),
+            idle_fd: Some(pty.master.as_raw_fd()),
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let prepared = super::prepare_session(&options, true).expect("session prepares");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        super::highlight_stream(&mut reader, &mut writer, prepared, input, None, trace, None)
+            .expect("stream succeeds");
+
+        assert_eq!(reader.shown_before_idle.expect("held snapshot"), b"\r\n");
+        assert_eq!(
+            reader.shown_after_idle.expect("idle snapshot"),
+            b"\r\nrouter# \x1b[39mshow"
+        );
+        assert_eq!(
+            super::strip_ansi(&writer.0.borrow()),
+            b"\r\nrouter# show\x08 \x08x"
         );
     }
 
