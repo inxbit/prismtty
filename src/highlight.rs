@@ -2607,13 +2607,7 @@ fn prompt_echo_source_sgr_plan_and_controls(
                     };
                 let command_start_raw =
                     visible[line_start + command_start_visible - written.len()].raw;
-                let ranges_for_line = ansi_ranges
-                    .iter()
-                    .copied()
-                    .filter(|range| range.is_sgr && !range.ends_open_control)
-                    .filter(|range| range.start >= sgr_start_raw && range.start < line_raw_end)
-                    .map(|range| (range.start, range.end))
-                    .collect::<Vec<_>>();
+                let ranges_for_line = sgr_ranges_on_line(&ansi_ranges, sgr_start_raw, line_raw_end);
 
                 // A line that holds its own prompt and moves back after it is
                 // that prompt and its redraw in one read: its colors stay too.
@@ -2659,17 +2653,40 @@ fn moves_back_on_line(
     let line_raw_end = visible
         .get(line_end)
         .map_or(input.len(), |mapped| mapped.raw);
-    visible[..line_end]
+    // Both are in input order, so the walk starts at `from`. The planner asks
+    // about the first line of a read that goes on a prompt line, and about
+    // each line that holds a prompt and a color the removal would take out;
+    // a walk from the start of the read for each of them made a read cost
+    // its lines times its bytes.
+    let visible = &visible[..line_end];
+    visible[visible.partition_point(|mapped| mapped.raw < from)..]
         .iter()
-        .any(|mapped| mapped.byte == 0x08 && mapped.raw >= from)
-        || controls
+        .any(|mapped| mapped.byte == 0x08)
+        || controls[controls.partition_point(|range| range.start < from)..]
             .iter()
-            .skip_while(|range| range.start < from)
             .take_while(|range| range.start < line_raw_end)
             .any(|range| {
                 let control = &input[range.start..range.end];
                 is_in_place_line_edit_sequence(control) || is_cursor_up_sequence(control)
             })
+}
+
+/// The SGRs among `controls`, the controls of a read in input order, that
+/// start at raw offset `from` or after it and before `line_raw_end`, as
+/// `(start, end)`, leaving out one that ends an open control. As in
+/// [`moves_back_on_line`], the walk starts at `from`, not at the start of the
+/// read, so a read of many lines is not walked again for each of them.
+fn sgr_ranges_on_line(
+    controls: &[AnsiRange],
+    from: usize,
+    line_raw_end: usize,
+) -> Vec<(usize, usize)> {
+    controls[controls.partition_point(|range| range.start < from)..]
+        .iter()
+        .take_while(|range| range.start < line_raw_end)
+        .filter(|range| range.is_sgr && !range.ends_open_control)
+        .map(|range| (range.start, range.end))
+        .collect()
 }
 
 fn visible_byte_map_and_ansi_ranges(input: &[u8]) -> (Vec<VisibleByte>, Vec<AnsiRange>) {
@@ -11158,6 +11175,368 @@ rules:
         let _ = streaming.push(b"downloading 42 of 96 blocks eta=0012");
         assert!(!streaming.buffered_echo().is_empty());
         assert!(!streaming.buffered_echo_completes_line_edit_redraw());
+    }
+
+    // `moves_back_on_line` starts its walk at `from`. The walk of 1.6.13,
+    // kept here as the reference, went over the read from its start for
+    // every line. Both give the same answer at every line end of fuzzed
+    // reads, for `from` at every offset of the line and around it, and at
+    // every 16th offset of the read. The seed is fixed, so a failure names a
+    // case that replays.
+    #[test]
+    fn moves_back_on_line_answers_as_the_walk_from_the_start_of_the_read() {
+        fn walk_from_the_start(
+            input: &[u8],
+            visible: &[super::VisibleByte],
+            line_end: usize,
+            controls: &[super::AnsiRange],
+            from: usize,
+        ) -> bool {
+            let line_raw_end = visible
+                .get(line_end)
+                .map_or(input.len(), |mapped| mapped.raw);
+            visible[..line_end]
+                .iter()
+                .any(|mapped| mapped.byte == 0x08 && mapped.raw >= from)
+                || controls
+                    .iter()
+                    .skip_while(|range| range.start < from)
+                    .take_while(|range| range.start < line_raw_end)
+                    .any(|range| {
+                        let control = &input[range.start..range.end];
+                        super::is_in_place_line_edit_sequence(control)
+                            || super::is_cursor_up_sequence(control)
+                    })
+        }
+
+        const FRAGMENTS: &[&[u8]] = &[
+            b"% ",
+            b"r1# ",
+            b"FGT01 # ",
+            b"user@host:~$ ",
+            "~/src \u{276f} ".as_bytes(),
+            b"ab",
+            b"show",
+            b"x",
+            b" ",
+            b"abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi ",
+            b"\x08",
+            b"\x08 \x08",
+            b"\x1b[D",
+            b"\x1b[3D",
+            b"\x1b[P",
+            b"\x1b[2X",
+            b"\x1b[@",
+            b"\x1b[A",
+            b"\x1b[10A",
+            b"\x1b[?1D",
+            b"\x1b[1 D",
+            b"\x1b[C",
+            b"\x1b[H",
+            b"\x1b[1;1f",
+            b"\x1b[K",
+            b"\x9b2D",
+            b"\x9bA",
+            b"\xc2\x9bD",
+            b"\xc2\x9bP",
+            b"\r",
+            b"\n",
+            b"\r\n",
+            b"\x1b[31m",
+            b"\x1b[90m",
+            b"\x1b[0m",
+            b"\x1b[39m",
+            b"\x1b[38;5;244m",
+            b"\xc2\x9b31m",
+            b"\x9b1m",
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b[3",
+            b"\x1b\x08[D",
+            b"\x1b]0;t\x08\x07",
+            b"\x1b]0;t",
+            b"\x1bP\x08\x1b\\",
+            "\u{2500}".as_bytes(),
+            b"\xe2",
+            b"\xe2\x94",
+            b"\xc3",
+            b"\xff",
+        ];
+
+        let mut seed = 0x5eed_0bac_4a1c_0de5_u64;
+        let mut below = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let (mut reads, mut answers, mut moved_back, mut cut_by_from) = (0, 0, 0, 0);
+        for case in 0..10_000 {
+            // One read in 20 is long: many lines, or long ones.
+            let fragments = if case % 20 == 0 {
+                1 + below(400)
+            } else {
+                1 + below(40)
+            };
+            let mut input = Vec::new();
+            for _ in 0..fragments {
+                input.extend_from_slice(FRAGMENTS[below(FRAGMENTS.len())]);
+            }
+            // A raw byte from 80 to 9F starts a control only on a terminal
+            // that does not read UTF-8: every other read is mapped as there.
+            super::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(case % 2 == 0)));
+            let (visible, controls) = super::visible_byte_map_and_ansi_ranges(&input);
+            assert!(
+                visible.windows(2).all(|pair| pair[0].raw < pair[1].raw)
+                    && controls
+                        .windows(2)
+                        .all(|pair| pair[0].start < pair[1].start),
+                "{input:02x?}"
+            );
+            reads += 1;
+
+            let line_ends = visible
+                .iter()
+                .enumerate()
+                .filter(|(_, mapped)| matches!(mapped.byte, b'\r' | b'\n'))
+                .map(|(idx, _)| idx)
+                .chain([visible.len()]);
+            let mut line_raw_start = 0usize;
+            for line_end in line_ends {
+                let line_raw_end = visible
+                    .get(line_end)
+                    .map_or(input.len(), |mapped| mapped.raw);
+                let at_read_start = walk_from_the_start(&input, &visible, line_end, &controls, 0);
+                for from in 0..=input.len() + 1 {
+                    if from % 16 != 0
+                        && !(line_raw_start.saturating_sub(4)..=line_raw_end + 1).contains(&from)
+                    {
+                        continue;
+                    }
+                    let expected = walk_from_the_start(&input, &visible, line_end, &controls, from);
+                    assert_eq!(
+                        super::moves_back_on_line(&input, &visible, line_end, &controls, from),
+                        expected,
+                        "line end {line_end}, from {from}: {input:02x?}"
+                    );
+                    answers += 1;
+                    moved_back += usize::from(expected);
+                    cut_by_from += usize::from(expected != at_read_start);
+                }
+                line_raw_start = line_raw_end + 1;
+            }
+        }
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        println!(
+            "{reads} reads, {answers} answers: {moved_back} true, {} false, {cut_by_from} changed by from",
+            answers - moved_back
+        );
+        assert_eq!(reads, 10_000);
+        assert!(answers > 1_000_000, "{answers} answers");
+        assert!(moved_back > 100_000, "{moved_back} true");
+        assert!(
+            answers - moved_back > 100_000,
+            "{} false",
+            answers - moved_back
+        );
+        assert!(cut_by_from > 100_000, "{cut_by_from} changed by from");
+    }
+
+    // `sgr_ranges_on_line` starts its walk at `from`. The filter of 1.6.13,
+    // kept here as the reference, went over every control of the read for
+    // every line. The answer depends only on where `from` and `line_raw_end`
+    // fall among the starts of the controls, so both are taken at 0, at the
+    // end of the read and past it, and at every start and the offset after
+    // it: every pair for a short read, and for a long one each `from` with
+    // itself, the next six of them and the end. The seed is fixed, so a
+    // failure names a case that replays.
+    #[test]
+    fn sgr_ranges_on_line_answers_as_the_filter_over_every_control() {
+        fn filter_over_every_control(
+            ansi_ranges: &[super::AnsiRange],
+            sgr_start_raw: usize,
+            line_raw_end: usize,
+        ) -> Vec<(usize, usize)> {
+            ansi_ranges
+                .iter()
+                .copied()
+                .filter(|range| range.is_sgr && !range.ends_open_control)
+                .filter(|range| range.start >= sgr_start_raw && range.start < line_raw_end)
+                .map(|range| (range.start, range.end))
+                .collect::<Vec<_>>()
+        }
+
+        const FRAGMENTS: &[&[u8]] = &[
+            b"% ",
+            b"r1# ",
+            b"FGT01 # ",
+            b"ab",
+            b"show",
+            b" ",
+            b"abcdefghi abcdefghi abcdefghi abcdefghi abcdefghi ",
+            b"\x08",
+            b"\x1b[D",
+            b"\x1b[3D",
+            b"\x1b[2P",
+            b"\x1b[A",
+            b"\x1b[K",
+            b"\x1b[1;1H",
+            b"\r",
+            b"\n",
+            b"\r\n",
+            b"\x1b[31m",
+            b"\x1b[90m",
+            b"\x1b[0m",
+            b"\x1b[m",
+            b"\x1b[39m",
+            b"\x1b[1;4m",
+            b"\x1b[38;5;244m",
+            b"\x1b[38:5:42m",
+            b"\x1b[3\r1m",
+            b"\xc2\x9b31m",
+            b"\x9b1m",
+            b"\x1b",
+            b"\x1b[",
+            b"\x1b[3",
+            b"\x1b[31",
+            b"\x1b]0;t",
+            b"\x1b]0;t\x07",
+            b"\x1bP1",
+            b"\x1b\\",
+            "\u{2500}".as_bytes(),
+            b"\xe2\x94",
+            b"\xff",
+        ];
+
+        let mut seed = 0x5eed_5a9e_0f11_7e57_u64;
+        let mut below = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let (mut reads, mut answers, mut with_sgrs, mut cut_short) = (0, 0, 0, 0);
+        for case in 0..10_000 {
+            // One read in 50 is long: many lines, or long ones.
+            let long = case % 50 == 0;
+            let fragments = if long { 1 + below(400) } else { 1 + below(24) };
+            let mut input = Vec::new();
+            for _ in 0..fragments {
+                input.extend_from_slice(FRAGMENTS[below(FRAGMENTS.len())]);
+            }
+            // A raw byte from 80 to 9F starts a control only on a terminal
+            // that does not read UTF-8: every other read is mapped as there.
+            super::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(case % 2 == 0)));
+            let (_, controls) = super::visible_byte_map_and_ansi_ranges(&input);
+            assert!(
+                controls
+                    .windows(2)
+                    .all(|pair| pair[0].start < pair[1].start),
+                "{input:02x?}"
+            );
+            reads += 1;
+
+            let whole_read = filter_over_every_control(&controls, 0, input.len());
+            let mut bounds = vec![0, input.len(), input.len() + 1];
+            for range in &controls {
+                bounds.extend([range.start, range.start + 1]);
+            }
+            bounds.sort_unstable();
+            bounds.dedup();
+            for (idx, &from) in bounds.iter().enumerate() {
+                let ends = if long {
+                    let mut ends = bounds[idx..bounds.len().min(idx + 7)].to_vec();
+                    ends.push(input.len());
+                    ends
+                } else {
+                    bounds.clone()
+                };
+                for line_raw_end in ends {
+                    let expected = filter_over_every_control(&controls, from, line_raw_end);
+                    assert_eq!(
+                        super::sgr_ranges_on_line(&controls, from, line_raw_end),
+                        expected,
+                        "from {from}, line end {line_raw_end}: {input:02x?}"
+                    );
+                    answers += 1;
+                    with_sgrs += usize::from(!expected.is_empty());
+                    cut_short += usize::from(!expected.is_empty() && expected != whole_read);
+                }
+            }
+        }
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        println!(
+            "{reads} reads, {answers} answers: {with_sgrs} with SGRs, {} without, {cut_short} \
+             with some of the read's SGRs only",
+            answers - with_sgrs
+        );
+        assert_eq!(reads, 10_000);
+        assert!(answers > 1_000_000, "{answers} answers");
+        assert!(with_sgrs > 100_000, "{with_sgrs} with SGRs");
+        assert!(
+            answers - with_sgrs > 100_000,
+            "{} without",
+            answers - with_sgrs
+        );
+        assert!(cut_short > 100_000, "{cut_short} with some SGRs only");
+    }
+
+    // The edges of `sgr_ranges_on_line`, on the controls of one read:
+    // `% ` ESC[31m `ab` CR LF ESC[90m `% ` ESC[1m `xy`, and ESC[3 cut off at
+    // its end. The SGRs are at 2..7, 11..16 and 18..22.
+    #[test]
+    fn sgr_ranges_on_line_takes_the_sgrs_from_where_it_is_asked_to_the_line_end() {
+        let input = b"% \x1b[31mab\r\n\x1b[90m% \x1b[1mxy\x1b[3";
+        let (_, controls) = super::visible_byte_map_and_ansi_ranges(input);
+        let ranges = |from, line_raw_end| super::sgr_ranges_on_line(&controls, from, line_raw_end);
+        // A control that starts before `from` and ends after it is not taken.
+        assert!(ranges(4, 9).is_empty());
+        // One that starts at `from` is.
+        assert_eq!(ranges(2, 9), [(2, 7)]);
+        // The second line starts with an SGR; the cut-off ESC[3 at the end of
+        // the last line, which has no line end, is no SGR.
+        assert_eq!(ranges(11, input.len()), [(11, 16), (18, 22)]);
+        assert_eq!(ranges(17, input.len()), [(18, 22)]);
+        // An empty line, between CR and LF.
+        assert!(ranges(10, 10).is_empty());
+        // A control that starts at the line end is not on the line.
+        assert_eq!(ranges(0, 11), [(2, 7)]);
+        assert_eq!(ranges(0, 12), [(2, 7), (11, 16)]);
+        assert!(ranges(input.len() + 1, input.len() + 1).is_empty());
+
+        // An SGR that ends an OSC left open is not taken.
+        let input = b"% \x1b]0;t\x1b[31mab";
+        let (_, controls) = super::visible_byte_map_and_ansi_ranges(input);
+        assert!(super::sgr_ranges_on_line(&controls, 0, input.len()).is_empty());
+    }
+
+    // The planner over reads of several lines: each prompt line loses the
+    // SGRs after its prompt, and nothing before it.
+    #[test]
+    fn the_planner_takes_each_lines_sgrs_after_its_prompt() {
+        let plan = |input: &[u8], written: &[u8]| {
+            super::prompt_echo_source_sgr_plan(input, written, false)
+        };
+        // Two prompt lines with empty lines between them, the last one with
+        // no line end.
+        assert_eq!(
+            plan(b"% \x1b[31mab\r\n\r\n% \x1b[90mxy", b""),
+            (vec![(2, 7), (15, 20)], vec![7, 20])
+        );
+        // An SGR that holds a CR: the CR does not end the line.
+        assert_eq!(plan(b"% \x1b[3\r1mab", b""), (vec![(2, 8)], vec![8]));
+        // A line that starts with an SGR before its prompt keeps it.
+        assert_eq!(
+            plan(b"x\r\n\x1b[31m% \x1b[90mab", b""),
+            (vec![(10, 15)], vec![15])
+        );
+        // A control cut off at the end of the read is no SGR.
+        assert_eq!(plan(b"% \x1b[31mab\x1b[3", b""), (vec![(2, 7)], vec![7]));
+        // A read that goes on a prompt from an earlier one, with an SGR at its
+        // first byte.
+        assert_eq!(plan(b"\x1b[31mab", b"% "), (vec![(0, 5)], vec![5]));
     }
 
     // Order decides the outcome, so the controls must be read in stream order
