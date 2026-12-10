@@ -93,7 +93,11 @@ jobs:
         with:
           toolchain: 1.85.0
       - name: Package for Linux
-        timeout-minutes: 45
+        # The script's window for apt (65 minutes) and the apt try that starts
+        # last (10.5), cargo's own window (14) and the cargo try that starts
+        # last (10.5), and the rest of a healthy run (20):
+        # 65 + 10.5 + 14 + 10.5 + 20 = 120 minutes.
+        timeout-minutes: 120
         run: bash scripts/package-linux-release.sh
 
   test:
