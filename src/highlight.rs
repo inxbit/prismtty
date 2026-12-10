@@ -228,11 +228,12 @@ pub struct StreamingHighlighter {
     /// tail at a different split site. The shape half lives in the visible line,
     /// not here, so the signal survives a redraw delivered across several reads.
     pending_from_interactive_split: bool,
-    /// True when `pending` holds a whole read that the prompt-echo color
-    /// removal would act on, held because more output already waited after
-    /// it (`hold_for_color_removal`). The next read is pushed after it as one
-    /// read; `finish` and `flush_buffered_echo` write it as if nothing had
-    /// waited.
+    /// True when `pending` holds a whole read held because more output
+    /// already waited after it: one that the prompt-echo color removal would
+    /// act on (`hold_for_color_removal`), or one that ends in what looks like
+    /// a prompt and a typed command (the hold of at most 512 bytes in
+    /// `push_combined_chunk`). The next read is pushed after it as one read;
+    /// `finish` and `flush_buffered_echo` write it as if nothing had waited.
     pending_held_for_color_removal: bool,
     /// True when the current visible line has been rewritten in place: a
     /// backspace or a CSI cursor-back / in-line delete moved back over text
@@ -1572,14 +1573,16 @@ impl StreamingHighlighter {
             else {
                 // The read ends in what looks like a prompt and a typed
                 // command. While more output waits, the line goes on in it:
-                // it is held, at most 512 bytes, and judged with the rest.
-                // The next push sees its controls again, so only controls
-                // that change nothing when seen twice are held.
+                // it is held, at most 512 bytes, and judged with the rest,
+                // or as if nothing waited if a drain comes first. The next
+                // push sees its controls again, so only controls that change
+                // nothing when seen twice are held.
                 if self.output_waits
                     && combined.bytes().len() <= 512
                     && seen_twice_changes_no_layout_mode(&combined.tokens)
                 {
                     self.pending = combined.bytes().to_vec();
+                    self.pending_held_for_color_removal = true;
                     return Vec::new();
                 }
                 // A control or character cut off at the end waits for its
@@ -2130,8 +2133,9 @@ impl StreamingHighlighter {
         true
     }
 
-    /// Writes a read held by `hold_for_color_removal` as it is written when
-    /// no output waits after it, and leaves in `pending` what that leaves.
+    /// Writes a read held while output waited (see
+    /// `pending_held_for_color_removal`) as it is written when no output
+    /// waits after it, and leaves in `pending` what that leaves.
     /// `output_waits` is false here: the read loop sets it just before a
     /// push, and every push clears it.
     fn release_held_for_color_removal(&mut self) -> Vec<u8> {
@@ -10426,6 +10430,160 @@ rules:
         }
     }
 
+    // A read that ends in a prompt and a typed command, held while output
+    // waits (the hold of at most 512 bytes), whose rest never comes, is
+    // written as the same read with nothing waiting after it: the end of
+    // input and the echo flush take the program's color out of the command.
+    // The prompt starts the read, follows a line end in an earlier read, or
+    // follows a line end in the same read, which writes the line before it.
+    #[test]
+    fn a_prompt_and_command_held_whose_rest_never_comes_are_written_as_if_nothing_waited() {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let cases: [(&[&[u8]], &[u8]); 3] = [
+            (&[], b"router# \x1b[31mshow"),
+            (&[b"ok\r\n"], b"router# \x1b[31mshow"),
+            (&[], b"ok\r\nrouter# \x1b[31mshow"),
+        ];
+        let mut drawn = Vec::new();
+        for (earlier, read) in cases {
+            for (waits, flush) in [(false, false), (true, false), (true, true)] {
+                let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+                for before in earlier {
+                    assert_eq!(stream.push(before), *before);
+                }
+                stream.set_output_waits(waits);
+                let mut writes = vec![stream.push(read)];
+                if flush {
+                    writes.push(stream.flush_buffered_echo());
+                }
+                writes.push(stream.finish());
+                drawn.push(
+                    writes
+                        .iter()
+                        .map(|write| String::from_utf8_lossy(write).into_owned())
+                        .collect::<Vec<_>>(),
+                );
+            }
+        }
+        assert_eq!(
+            drawn,
+            [
+                ["router# \u{1b}[39mshow", ""].as_slice(),
+                &["", "router# \u{1b}[39mshow"],
+                &["", "router# \u{1b}[39mshow", ""],
+                &["router# \u{1b}[39mshow", ""],
+                &["", "router# \u{1b}[39mshow"],
+                &["", "router# \u{1b}[39mshow", ""],
+                &["ok\r\nrouter# \u{1b}[39mshow", ""],
+                &["ok\r\n", "router# \u{1b}[39mshow"],
+                &["ok\r\n", "router# \u{1b}[39mshow", ""],
+            ]
+        );
+    }
+
+    // The same with a rule that colors the typed command: a drain writes the
+    // command as the same read with nothing waiting does, passed through as
+    // typed echo without the rule's color.
+    #[test]
+    fn a_prompt_and_command_held_whose_rest_never_comes_get_the_colors_of_one_read() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let mut drawn = Vec::new();
+        for (waits, flush) in [(false, false), (true, false), (true, true)] {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            stream.set_output_waits(waits);
+            let mut writes = vec![stream.push(b"c\r\nrouter# error")];
+            if flush {
+                writes.push(stream.flush_buffered_echo());
+            }
+            writes.push(stream.finish());
+            drawn.push(
+                writes
+                    .iter()
+                    .map(|write| String::from_utf8_lossy(write).into_owned())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            drawn,
+            [
+                ["c\r\nrouter# error", ""].as_slice(),
+                &["c\r\n", "router# error"],
+                &["c\r\n", "router# error", ""],
+            ]
+        );
+    }
+
+    // Held while output waits, a prompt and a command cut inside a character
+    // keep the part cut off when a drain writes them, as the same read with
+    // nothing waiting does: the end of input writes it last, the echo flush
+    // leaves it for the read that completes it. One that ends in a cut-off
+    // control is not held, and is written at once with the control kept for
+    // its rest.
+    #[test]
+    fn a_prompt_and_command_held_and_cut_keep_the_part_cut_off_when_drained() {
+        let cut = b"router# \x1b[31msh\xc3".as_slice();
+        assert_eq!(
+            pushed_while_output_waits(&[cut], &[0]),
+            [b"".as_slice(), b"router# \x1b[39msh\xc3"]
+        );
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut stream = StreamingHighlighter::new_interactive(highlighter);
+        stream.set_output_waits(true);
+        let mut writes = vec![stream.push(cut)];
+        writes.push(stream.flush_buffered_echo());
+        writes.push(stream.push(b"\xa9w"));
+        writes.push(stream.finish());
+        assert_eq!(&writes[..2], [b"".as_slice(), b"router# \x1b[39msh"]);
+        let one_read = pushed_while_output_waits(&[cut, b"\xa9w"], &[]);
+        assert_eq!(writes.concat(), one_read.concat());
+
+        let control = b"router# \x1b[31mshow\x1b[".as_slice();
+        let waiting = pushed_while_output_waits(&[control, b"K"], &[0]);
+        assert_eq!(waiting[0], b"router# \x1b[39mshow");
+        assert_eq!(waiting, pushed_while_output_waits(&[control, b"K"], &[]));
+    }
+
+    // A prompt and a typed command held while the filter of strings over
+    // 16 KiB drops the rest of a string after them are drained as one read:
+    // the drain judges them again without that filter, which would take them
+    // for more of the string it drops.
+    #[test]
+    fn a_prompt_and_command_held_before_a_long_string_dropped_are_drained_as_one_read() {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let read = [b"router# \x1b[31mshow\x1b]0;".as_slice(), &[b'x'; 17_000]].concat();
+        let mut drawn = Vec::new();
+        for (waits, flush) in [(false, false), (true, false), (true, true)] {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            stream.set_output_waits(waits);
+            let mut writes = vec![stream.push(&read)];
+            if flush {
+                writes.push(stream.flush_buffered_echo());
+            }
+            writes.push(stream.finish());
+            drawn.push(
+                writes
+                    .iter()
+                    .map(|write| String::from_utf8_lossy(write).into_owned())
+                    .collect::<Vec<_>>(),
+            );
+        }
+        assert_eq!(
+            drawn,
+            [
+                vec!["router# \u{1b}[39mshow", ""],
+                vec!["", "router# \u{1b}[39mshow"],
+                vec!["", "router# \u{1b}[39mshow", ""],
+            ]
+        );
+    }
+
     // A read with more than one line is cut at its line ends, and only its
     // last line ends where the read ended: that line alone is held, here one
     // too long for the hold of a prompt and a typed command (512 bytes).
@@ -10556,13 +10714,13 @@ rules:
         );
     }
 
-    // A held read written with the next read is held no longer: a prompt and
-    // a typed command that this push holds while output waits are drawn by
-    // the echo flush with the rules, as when the first read was not held.
+    // A held read written with the next read is held no longer: the word a
+    // later prompt redraw leaves for the next byte is drawn by the echo flush
+    // with the rules, as when the first read was not held.
     #[test]
     fn a_held_read_written_with_the_next_read_leaves_nothing_held() {
         let config = PrismConfig::from_chromaterm_yaml(
-            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+            "rules:\n  - description: log\n    regex: log\n    color: f#ff0000\n",
         )
         .expect("config parses");
         let highlighter = Highlighter::from_config(config).expect("rules compile");
@@ -10572,15 +10730,38 @@ rules:
             let mut output = stream.push(b"% ");
             stream.set_output_waits(first_waits);
             output.extend(stream.push(b"\x1b[90mab"));
-            stream.set_output_waits(true);
-            output.extend(stream.push(b"c\r\nrouter# error"));
+            output.extend(stream.push(b"c"));
+            output.extend(
+                stream.push(b"\x1b[3D\x1b[J\r% abc log\r\r\nlogging\r\r\n\x1b[J\r% abc log"),
+            );
             let flushed = stream.flush_buffered_echo();
             output.extend_from_slice(&flushed);
             output.extend(stream.finish());
             drawn.push((flushed, output));
         }
-        assert_eq!(drawn[0].0, b"router# \x1b[38;2;255;0;0merror");
+        assert_eq!(drawn[0].0, b"\x1b[38;2;255;0;0mlog");
         assert_eq!(drawn[0], drawn[1]);
+    }
+
+    // A push that the filter of strings over 16 KiB drops whole, while it
+    // drops the rest of a string, clears the answer that output waits like
+    // any other push: a read held before it is then written by the echo
+    // flush as if nothing had waited.
+    #[test]
+    fn a_push_the_string_filter_drops_whole_leaves_no_output_waiting() {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        let mut stream = StreamingHighlighter::new_interactive(highlighter);
+        let mut written = stream.push(b"% ");
+        stream.set_output_waits(true);
+        written.extend(stream.push(&[b"\x1b[90mab\x1b]0;".as_slice(), &[b'x'; 17_000]].concat()));
+        stream.set_output_waits(true);
+        written.extend(stream.push(&[b'x'; 100]));
+        assert_eq!(written, b"% ");
+        assert_eq!(
+            String::from_utf8_lossy(&stream.flush_buffered_echo()),
+            "\u{1b}[39mab"
+        );
     }
 
     // Regression: a shell recalling history with an arrow key rewrites the input
@@ -14647,10 +14828,11 @@ rules:
     }
 
     // The same with output waiting after random reads. A read the prompt-echo
-    // color removal would act on is then held, and written with a later
-    // push, by the echo flush or at the end of input. The bytes are the
-    // program's, whole and in order; and a held read that the echo flush
-    // drains is written as the same read pushed with nothing waiting.
+    // color removal would act on, or one that ends in a prompt and a typed
+    // command, is then held, and written with a later push, by the echo flush
+    // or at the end of input. The bytes are the program's, whole and in
+    // order; and the push of a held read and the echo flush that drains it
+    // write what they write for the same read pushed with nothing waiting.
     #[test]
     fn interactive_output_keeps_the_program_bytes_when_output_waits_after_random_reads() {
         let pieces: [&[u8]; 30] = [
@@ -14715,7 +14897,8 @@ rules:
                 for (read, waiting, flush_after) in &reads {
                     let before = stream.clone();
                     stream.set_output_waits(*waiting);
-                    output.extend(stream.push(read));
+                    let written = stream.push(read);
+                    output.extend_from_slice(&written);
                     if !stream.pending_held_for_color_removal {
                         if *flush_after {
                             output.extend(stream.flush_buffered_echo());
@@ -14729,10 +14912,11 @@ rules:
                         let mut expected = not_held.push(read);
                         expected.extend(not_held.flush_buffered_echo());
                         let flushed = stream.flush_buffered_echo();
-                        if flushed != expected {
+                        let drawn = [written.as_slice(), &flushed].concat();
+                        if drawn != expected {
                             failures.push(format!(
                                 "case {case} {name}: drained {} != {}",
-                                flushed.escape_ascii(),
+                                drawn.escape_ascii(),
                                 expected.escape_ascii()
                             ));
                         }

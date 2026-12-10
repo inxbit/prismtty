@@ -226,8 +226,13 @@ examples that preserve only the token shape needed to reproduce the issue.
   a command echoed after a prompt. In the same way a device's colored echo
   of a command may keep its color when the echo of a Backspace already
   waits after it, as when the two arrive in one read. What is held is
-  written with a later read, or at the end of input or when the read loop
-  draws held echo. A read that moves the cursor (a CSI whose last byte is
+  written with a later read, or, as it is written when nothing waits after
+  it, at the end of input or when the read loop draws held echo. So is a
+  read that ends in what looks like a prompt and a typed command, which
+  PrismTTY holds while more output waits, at most 512 bytes and on the same
+  condition on its controls, to judge it with that output: drawn before
+  that output, the color removal acts on it as on the same read with
+  nothing waiting. A read that moves the cursor (a CSI whose last byte is
   one of `A` to `H` or `f`) and in which an earlier line already reads as
   a prompt and a command can keep the colors of the prompt lines after
   that line: `% ab`, CR LF, `r1# `, ESC[31m, `show` and ESC[1G in one read

@@ -4,6 +4,35 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- On macOS, a last line of output that looks like a prompt and a typed
+  command in a color of the program, such as `router# ` ESC[31m `show`,
+  could keep that color on the terminal when nothing came after it. It did
+  so for output piped into PrismTTY that had already ended, and for a
+  program that wrote 2048 bytes ending in that line at once and exited.
+  PrismTTY holds a read that ends in what looks like a prompt and a typed
+  command, up to 512 bytes and only when no control in it would change
+  something when seen a second time, while more output already waits after
+  it, to judge it with that output; on macOS a closed pipe or terminal reads
+  as if more output waited. When the end of input, or the read loop drawing
+  held echo (when the output goes idle, or after 250 ms of quiet), came
+  first, the held read was written as program output, ESC[31m left on, where
+  the same read with nothing waiting after it is written with that color
+  taken out, ESC[39m. Such a read is now written as the same read with
+  nothing waiting after it, as a read held for the color removal already
+  was. That also keeps the rules' colors off the command, as they are when
+  nothing waits: with a rule for `error`, a held `router# error` was written
+  with that rule's color and now is not. Both READMEs said that such a last
+  line is colored by the rules; they now say it is drawn as such a line is
+  when no more output waits. A held read whose rest comes is written as
+  before. `SECURITY.md` says which reads keep their colors. 1.6.13 has the
+  bug: on macOS, in 20 runs each of the piped case, of the program case
+  ending in `os._exit`, and of the program case ending in a normal exit, a
+  release build of its code kept the red in all 60 and a release build of
+  this change took it out in all 60. The published binary, older versions
+  and Linux were not run.
+
 ### Release and QA
 
 - The Linux archive step, which pull request CI and the release workflow both
