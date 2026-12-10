@@ -2762,13 +2762,19 @@ fn keep_sgr_between_utf8_halves(
     if !terminal_reads_utf8() {
         return;
     }
+    // The ranges that stay are moved down over those taken out, and the list
+    // is cut once at the end: a `Vec::remove` for each moved every range
+    // after it, so a read with many such SGRs cost up to the number of SGRs
+    // kept times the length of the list. `kept` never passes `idx`, so the
+    // range after `idx` is read as given.
     let mut run_start = None;
-    let mut idx = 0;
-    while idx < ranges.len() {
+    let mut kept = 0;
+    for idx in 0..ranges.len() {
         let (start, end) = ranges[idx];
         let run = *run_start.get_or_insert(start);
         if ranges.get(idx + 1).is_some_and(|next| next.0 == end) {
-            idx += 1;
+            ranges[kept] = (start, end);
+            kept += 1;
             continue;
         }
         run_start = None;
@@ -2782,11 +2788,12 @@ fn keep_sgr_between_utf8_halves(
                 .get(end)
                 .is_none_or(|byte| (0x80..=0xbf).contains(byte))
         {
-            ranges.remove(idx);
-        } else {
-            idx += 1;
+            continue;
         }
+        ranges[kept] = (start, end);
+        kept += 1;
     }
+    ranges.truncate(kept);
 }
 
 fn prompt_echo_source_sgr_leaves_active_style(input: &[u8], ranges: &[(usize, usize)]) -> bool {
@@ -12195,6 +12202,191 @@ rules:
         }
 
         super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // `keep_sgr_between_utf8_halves` moves the ranges that stay down over
+    // those it takes out, in one pass. The function of 1.6.14, kept here as
+    // the reference, took each out with `Vec::remove`, which moved every
+    // range after it, so a read with many such SGRs cost up to the number of
+    // SGRs kept times the length of the list. Both leave the same list for
+    // fuzzed reads: runs of SGRs back
+    // to back, characters cut short before them, bytes from 80 to BF and
+    // other bytes after them, the end of the read, 0 to 4 bytes already
+    // written before it, on a terminal that reads UTF-8 and on one that does
+    // not. The list is a random part of the read's SGRs, so a control left
+    // out can cut a run. The seed is fixed, so a failure names a case that
+    // replays.
+    #[test]
+    fn keep_sgr_between_utf8_halves_answers_as_removing_each_range() {
+        fn remove_each_range(
+            input: &[u8],
+            previous_visible_tail: &[u8],
+            ranges: &mut Vec<(usize, usize)>,
+        ) {
+            if !super::terminal_reads_utf8() {
+                return;
+            }
+            let mut run_start = None;
+            let mut idx = 0;
+            while idx < ranges.len() {
+                let (start, end) = ranges[idx];
+                let run = *run_start.get_or_insert(start);
+                if ranges.get(idx + 1).is_some_and(|next| next.0 == end) {
+                    idx += 1;
+                    continue;
+                }
+                run_start = None;
+                let before = [
+                    &previous_visible_tail[previous_visible_tail.len().saturating_sub(3)..],
+                    &input[run.saturating_sub(3)..run],
+                ]
+                .concat();
+                if super::incomplete_utf8_start(&before[before.len().saturating_sub(3)..]).is_some()
+                    && input
+                        .get(end)
+                        .is_none_or(|byte| (0x80..=0xbf).contains(byte))
+                {
+                    ranges.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+        }
+
+        const SGRS: &[&[u8]] = &[
+            b"\x1b[4m",
+            b"\x1b[31m",
+            b"\x1b[1m",
+            b"\x1b[0m",
+            b"\x1b[38;5;244m",
+            b"\xc2\x9b4m",
+            b"\x9b1m",
+        ];
+        const OTHERS: &[&[u8]] = &[
+            b"% ",
+            b"x",
+            b" ",
+            b"\r\n",
+            b"\x1b[D",
+            b"\x1b]0;t\x07",
+            b"\x1b[3",
+            // Characters cut short: lead bytes, and the first bytes of a 3
+            // and a 4 byte character.
+            b"\xc2",
+            b"\xc3",
+            b"\xdf",
+            b"\xe0",
+            b"\xe2",
+            b"\xe2\x94",
+            b"\xf0",
+            b"\xf0\x9f",
+            b"\xf0\x9f\x98",
+            // Bytes from 80 to BF.
+            b"\x80",
+            b"\x94",
+            b"\x9d",
+            b"\xa9",
+            b"\xbf",
+            // Other bytes, and whole characters.
+            b"\xc0",
+            b"\xf5",
+            b"\xff",
+            "\u{e9}".as_bytes(),
+            "\u{1f600}".as_bytes(),
+        ];
+        const WRITTEN: &[u8] = b"x \xc2\xc3\xe2\x94\xf0\x9f\x98\x9d\xa9\xff";
+
+        let mut seed = 0x5eed_0c75_9a1f_b17e_u64;
+        let mut below = |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        let (mut reads, mut taken, mut two_or_more, mut end_of_run) = (0, 0, 0, 0);
+        let (mut written_decides, mut at_read_end, mut none_taken, mut eight_bit) = (0, 0, 0, 0);
+        for case in 0..100_000 {
+            // One read in 20 is long.
+            let fragments = if case % 20 == 0 {
+                1 + below(400)
+            } else {
+                1 + below(16)
+            };
+            let mut input = Vec::new();
+            for _ in 0..fragments {
+                if below(3) == 0 {
+                    for _ in 0..1 + below(3) {
+                        input.extend_from_slice(SGRS[below(SGRS.len())]);
+                    }
+                } else {
+                    input.extend_from_slice(OTHERS[below(OTHERS.len())]);
+                }
+            }
+            let written: Vec<u8> = (0..below(5))
+                .map(|_| WRITTEN[below(WRITTEN.len())])
+                .collect();
+            let reads_utf8 = case % 2 == 0;
+            super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(reads_utf8)));
+            let (_, controls) = super::visible_byte_map_and_ansi_ranges(&input);
+            let ranges: Vec<(usize, usize)> = controls
+                .iter()
+                .filter(|range| range.is_sgr && below(4) != 0)
+                .map(|range| (range.start, range.end))
+                .collect();
+            reads += 1;
+
+            let mut expected = ranges.clone();
+            remove_each_range(&input, &written, &mut expected);
+            let mut kept = ranges.clone();
+            super::keep_sgr_between_utf8_halves(&input, &written, &mut kept);
+            assert_eq!(
+                kept, expected,
+                "written {written:02x?}, ranges {ranges:?}: {input:02x?}"
+            );
+
+            if !reads_utf8 {
+                eight_bit += usize::from(!ranges.is_empty());
+                continue;
+            }
+            let mut taken_here = 0;
+            for (idx, &(start, end)) in ranges.iter().enumerate() {
+                if expected.binary_search(&(start, end)).is_ok() {
+                    continue;
+                }
+                taken_here += 1;
+                let mut run = idx;
+                while run > 0 && ranges[run - 1].1 == ranges[run].0 {
+                    run -= 1;
+                }
+                end_of_run += usize::from(run < idx);
+                at_read_end += usize::from(end == input.len());
+            }
+            taken += taken_here;
+            two_or_more += usize::from(taken_here >= 2);
+            none_taken += usize::from(!ranges.is_empty() && taken_here == 0);
+            let mut with_nothing_written = ranges.clone();
+            remove_each_range(&input, b"", &mut with_nothing_written);
+            written_decides += usize::from(with_nothing_written != expected);
+        }
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        println!(
+            "{reads} reads: {taken} ranges taken out of the list, {two_or_more} reads with two \
+             or more, {end_of_run} ending a run of two or more, {at_read_end} at the end of the \
+             read, {written_decides} reads where the bytes written before decide; \
+             {none_taken} lists left whole, {eight_bit} lists on a terminal that does not read \
+             UTF-8"
+        );
+        assert_eq!(reads, 100_000);
+        assert!(taken > 10_000, "{taken} taken");
+        assert!(two_or_more > 1_000, "{two_or_more} with two or more");
+        assert!(end_of_run > 5_000, "{end_of_run} ending a run");
+        assert!(at_read_end > 1_000, "{at_read_end} at the read end");
+        assert!(
+            written_decides > 500,
+            "{written_decides} decided by bytes written"
+        );
+        assert!(none_taken > 10_000, "{none_taken} left whole");
+        assert!(eight_bit > 10_000, "{eight_bit} on 8-bit");
     }
 
     #[test]
