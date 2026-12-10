@@ -498,35 +498,85 @@ test('a package list that fails to download fails the update', () => {
 // that write each call to one log. The stand-in apt-get fails its first
 // `updateFailures` updates and its first `installFailures` installs, the way
 // the snapshot server's 500, 502 and 503 answers make the real one fail, and
-// ends an install that does not only download with `finalInstallStatus`. The
-// stand-in sleep returns at once, so no test waits. A last line logs "the rest
-// of the build" when the script gets past the install.
-function installPackages({ updateFailures = 0, installFailures = 0, finalInstallStatus = 0 }) {
+// ends an install that does not only download with `finalInstallStatus`,
+// after `installSeconds` on the clock. A
+// last line logs "the rest of the build" when the script gets past the install.
+// With `fetchCrates`, the script goes on through `cargo fetch` before that
+// line, and a stand-in cargo fails its first `cargoFailures` tries.
+//
+// Time is a number in a file. The stand-in date reads it; the stand-in sleep
+// adds what it was asked to wait, and returns at once, so no test waits. Each
+// try under the stand-in timeout adds its seconds: the update's tries take
+// `updateSeconds`, the downloads `downloadSeconds` and cargo's
+// `cargoSeconds`, one entry per try and the last one for every try after it.
+// A try that would take more than 600 s is stopped and costs 630 s, the most
+// `timeout --kill-after=30 600` allows.
+// `starts` holds the second, counted from the script's start, at which each
+// try began, and `elapsed` the time on the clock when the script ended.
+function installPackages({
+  updateFailures = 0,
+  installFailures = 0,
+  finalInstallStatus = 0,
+  installSeconds = 0,
+  updateSeconds = [5],
+  downloadSeconds = [5],
+  fetchCrates = false,
+  cargoFailures = 0,
+  cargoSeconds = [5],
+}) {
   const script = read(linuxScript);
   const start = script.indexOf("IFS= read -r -d '' build <<'CONTAINER' || true\n");
   assert.notEqual(start, -1, `${linuxScript} holds the build container's script`);
   const build = script.slice(script.indexOf('\n', start) + 1);
-  const end = build.indexOf('\nexport PATH="/opt/rust/bin:${PATH}"\n');
+  const end = fetchCrates
+    ? build.indexOf('\nexport CARGO_NET_OFFLINE=true\n')
+    : build.indexOf('\nexport PATH="/opt/rust/bin:${PATH}"\n');
   assert.notEqual(end, -1, 'the packages are installed before the toolchain is put on PATH');
   const directory = mkdtempSync(`${tmpdir()}/prismtty-linux-apt-`);
   const fakeBin = `${directory}/bin`;
   try {
     mkdirSync(fakeBin);
+    const startTime = 1765000000;
+    writeFileSync(`${directory}/clock`, `${startTime}\n`);
     const tools = {
-      timeout: 'while [[ "$1" == -* ]]; do shift; done\necho "timeout $1" >> calls.log\nshift\nexec "$@"',
-      sleep: 'echo "sleep $*" >> calls.log',
+      date: '[[ "$*" == +%s ]]\ncat clock',
+      timeout: `while [[ "$1" == -* ]]; do shift; done
+echo "timeout $1" >> calls.log
+echo $(( $(cat clock) - FAKE_START )) >> starts.log
+shift
+status=0
+"$@" || status=$?
+seconds="$(cat try-seconds)"
+if (( seconds > 600 )); then
+  seconds=630
+  status=137
+fi
+echo $(( $(cat clock) + seconds )) > clock
+exit "$status"`,
+      sleep: 'echo "sleep $*" >> calls.log\necho $(( $(cat clock) + $1 )) > clock',
       'apt-get': `while [[ "$1" == -o ]]; do shift 2; done
 echo "apt-get $*" >> calls.log
 case "$1" in
-  update) failures="$FAKE_UPDATE_FAILURES" ;;
-  *) failures="$FAKE_INSTALL_FAILURES" ;;
+  update) failures="$FAKE_UPDATE_FAILURES"; seconds=($FAKE_UPDATE_SECONDS) ;;
+  *) failures="$FAKE_INSTALL_FAILURES"; seconds=($FAKE_DOWNLOAD_SECONDS) ;;
 esac
-if (( $(grep -c "^apt-get $1 " calls.log) <= failures )); then
+try="$(grep -c "^apt-get $1 " calls.log)"
+echo "\${seconds[try <= \${#seconds[@]} ? try - 1 : \${#seconds[@]} - 1]}" > try-seconds
+if (( try <= failures )); then
   echo "E: Failed to fetch https://snapshot.ubuntu.com/ubuntu/fixture.deb  503  Service Unavailable" >&2
   exit 100
 fi
 if [[ "$1" == install && " $* " != *" --download-only "* ]]; then
+  echo $(( $(cat clock) + FAKE_INSTALL_SECONDS )) > clock
   exit "$FAKE_FINAL_INSTALL_STATUS"
+fi`,
+      cargo: `echo "cargo $*" >> calls.log
+seconds=($FAKE_CARGO_SECONDS)
+try="$(grep -c "^cargo " calls.log)"
+echo "\${seconds[try <= \${#seconds[@]} ? try - 1 : \${#seconds[@]} - 1]}" > try-seconds
+if (( try <= FAKE_CARGO_FAILURES )); then
+  echo "error: failed to download from https://static.crates.io/crates/fixture/1.0.0/download" >&2
+  exit 101
 fi`,
     };
     for (const [name, body] of Object.entries(tools)) {
@@ -541,20 +591,38 @@ fi`,
         PATH: `${fakeBin}:${process.env.PATH}`,
         SNAPSHOT: '20261115T000000Z',
         HOST_OWNER: `${process.getuid()}:${process.getgid()}`,
+        FAKE_START: String(startTime),
         FAKE_UPDATE_FAILURES: String(updateFailures),
         FAKE_INSTALL_FAILURES: String(installFailures),
         FAKE_FINAL_INSTALL_STATUS: String(finalInstallStatus),
+        FAKE_INSTALL_SECONDS: String(installSeconds),
+        FAKE_UPDATE_SECONDS: updateSeconds.join(' '),
+        FAKE_DOWNLOAD_SECONDS: downloadSeconds.join(' '),
+        FAKE_CARGO_FAILURES: String(cargoFailures),
+        FAKE_CARGO_SECONDS: cargoSeconds.join(' '),
       },
       encoding: 'utf8',
+      // A script that never reaches the end of its window, as one that reads
+      // the real clock would, is stopped here instead of hanging the suite.
+      timeout: 20000,
+      killSignal: 'SIGKILL',
     });
-    const log = existsSync(`${directory}/calls.log`) ? read(`${directory}/calls.log`) : '';
-    return { status: result.status, stderr: result.stderr, calls: log.split('\n').filter(Boolean) };
+    const lines = (name) =>
+      existsSync(`${directory}/${name}`) ? read(`${directory}/${name}`).split('\n').filter(Boolean) : [];
+    return {
+      status: result.status,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      calls: lines('calls.log'),
+      starts: lines('starts.log').map(Number),
+      elapsed: Number(read(`${directory}/clock`)) - startTime,
+    };
   } finally {
     rmSync(directory, { recursive: true, force: true });
   }
 }
 
-test('a burst of server errors that ends within six tries does not fail the package download', () => {
+test('a burst of server errors that ends inside the window does not fail the package download', () => {
   // On 2026-12-09 the snapshot server was slow and answered 500, 502 and 503
   // in bursts, three tries five seconds apart were not enough, and the Linux
   // archive failed in CI and in a release. The packages are downloaded
@@ -576,7 +644,7 @@ test('a burst of server errors that ends within six tries does not fail the pack
   ]);
 });
 
-test('a burst of server errors that ends within six tries does not fail the package list update', () => {
+test('a burst of server errors that ends inside the window does not fail the package list update', () => {
   const result = installPackages({ updateFailures: 5 });
   assert.equal(result.status, 0, result.stderr);
   const download = result.calls.find((call) => call.includes(' --download-only '));
@@ -591,29 +659,207 @@ test('a burst of server errors that ends within six tries does not fail the pack
   ]);
 });
 
-test('the package download gives up after six tries and installs nothing', () => {
+// apt's window is 65 minutes, 3900 s from the start of the container's
+// script. A try that fails in 5 s and the wait after it take 185 s, so a try
+// starts at 0, 185, ..., 3885 (the 22nd), and the wait after the 22nd would
+// end at 4070, after the window.
+test('the package download gives up when the window ends and installs nothing', () => {
   const result = installPackages({ installFailures: 1000 });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /^giving up: apt-get .* install --yes --no-install-recommends --download-only /m);
   const download = result.calls.find((call) => call.includes(' --download-only '));
   assert.deepEqual(result.calls, [
     'timeout 600',
     'apt-get update --error-on=any',
-    ...Array(5).fill(['timeout 600', download, 'sleep 180']).flat(),
+    ...Array(21).fill(['timeout 600', download, 'sleep 180']).flat(),
     'timeout 600',
     download,
   ]);
+  // The update took 5 s, so the downloads start at 5, 190, ..., 3890.
+  assert.equal(result.starts.at(-1), 3890);
+  assert.notEqual(result.status, 0);
+  assert.deepEqual(
+    [...result.stdout.matchAll(/^attempt (\d+) failed: apt-get .* --download-only /gm)].map((match) => Number(match[1])),
+    Array.from({ length: 22 }, (_, index) => index + 1),
+  );
+  assert.match(
+    result.stderr,
+    /^giving up after 22 tries in a window of 65 minutes: apt-get .* install --yes --no-install-recommends --download-only /m,
+  );
 });
 
-test('the package list update gives up after six tries and downloads nothing', () => {
+test('the package list update gives up when the window ends and downloads nothing', () => {
   const result = installPackages({ updateFailures: 1000 });
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /^giving up: apt-get .* update --error-on=any$/m);
   assert.deepEqual(result.calls, [
-    ...Array(5).fill(['timeout 600', 'apt-get update --error-on=any', 'sleep 180']).flat(),
+    ...Array(21).fill(['timeout 600', 'apt-get update --error-on=any', 'sleep 180']).flat(),
     'timeout 600',
     'apt-get update --error-on=any',
   ]);
+  assert.equal(result.starts.at(-1), 3885);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^giving up after 22 tries in a window of 65 minutes: apt-get .* update --error-on=any$/m);
+});
+
+test('tries that each run into their time limit stop when the window ends', () => {
+  // A try stopped by its limit costs 630 s, and 810 s with the wait after it:
+  // the downloads start at 5, 815, 1625, 2435 and 3245, and the wait after
+  // the fifth would end at 4055.
+  const result = installPackages({ installFailures: 1000, downloadSeconds: [5000] });
+  const download = result.calls.find((call) => call.includes(' --download-only '));
+  assert.deepEqual(result.calls, [
+    'timeout 600',
+    'apt-get update --error-on=any',
+    ...Array(4).fill(['timeout 600', download, 'sleep 180']).flat(),
+    'timeout 600',
+    download,
+  ]);
+  assert.deepEqual(result.starts, [0, 5, 815, 1625, 2435, 3245]);
+  assert.equal(result.elapsed, 3875);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^giving up after 5 tries in a window of 65 minutes: /m);
+});
+
+test('fast failures go on past six tries, and the download passes when the server answers inside the window', () => {
+  // Pull request #302 met an outage. By apt's own figures (its `Fetched ...
+  // in` time or, for the two tries that print none, the time from `Need to
+  // get` to the failure), the update failed once after 77 s and passed in
+  // 38 s, and the downloads failed after 36, 24, 9, 98, 216 and 231 s. Six
+  // tries ended after 31 minutes of a 98-minute step. Here the same tries go
+  // on; in this test the server answers the ninth download, which starts at
+  // 2409 s.
+  const result = installPackages({
+    updateFailures: 1,
+    updateSeconds: [77, 38],
+    installFailures: 8,
+    downloadSeconds: [36, 24, 9, 98, 216, 231, 30, 30, 120],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const download = result.calls.find((call) => call.includes(' --download-only '));
+  assert.deepEqual(result.calls, [
+    'timeout 600',
+    'apt-get update --error-on=any',
+    'sleep 180',
+    'timeout 600',
+    'apt-get update --error-on=any',
+    ...Array(8).fill(['timeout 600', download, 'sleep 180']).flat(),
+    'timeout 600',
+    download,
+    download.replace(' --download-only', ''),
+    'the rest of the build',
+  ]);
+  assert.deepEqual(result.starts, [0, 257, 295, 511, 715, 904, 1182, 1578, 1989, 2199, 2409]);
+});
+
+test('the update and the download share one window', () => {
+  // The update fails four times at its time limit and passes on the fifth try
+  // at 3240 s; the downloads have what is left: tries at 3245, 3430, 3615 and
+  // 3800, and the wait after the fourth would end at 3985.
+  let result = installPackages({ updateFailures: 4, updateSeconds: [5000, 5000, 5000, 5000, 5], installFailures: 1000 });
+  assert.deepEqual(result.starts, [0, 810, 1620, 2430, 3240, 3245, 3430, 3615, 3800]);
+  assert.ok(!result.calls.includes('the rest of the build'));
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^giving up after 4 tries in a window of 65 minutes: apt-get .* --download-only /m);
+
+  // The update's last try starts at the end of the window (13 tries of 120 s
+  // and 13 waits make 3900 s) and passes at 4020 s: no download starts.
+  result = installPackages({ updateFailures: 13, updateSeconds: [120] });
+  assert.deepEqual(result.calls, [
+    ...Array(13).fill(['timeout 600', 'apt-get update --error-on=any', 'sleep 180']).flat(),
+    'timeout 600',
+    'apt-get update --error-on=any',
+  ]);
+  assert.equal(result.starts.at(-1), 3900);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^giving up after 0 tries in a window of 65 minutes: apt-get .* --download-only /m);
+});
+
+test('the wait before a try is skipped when it would end after the window', () => {
+  // Tries of 120 s: the thirteenth wait ends at 13 x 300 = 3900 s, the end of
+  // the window, so a fourteenth try starts there.
+  let result = installPackages({ updateFailures: 1000, updateSeconds: [120] });
+  assert.equal(result.calls.filter((call) => call === 'sleep 180').length, 13);
+  assert.equal(result.starts.at(-1), 3900);
+  assert.equal(result.calls.at(-1), 'apt-get update --error-on=any');
+  assert.match(result.stderr, /^giving up after 14 tries /m);
+
+  // Tries of 121 s: the thirteenth try ends at 3733 s, and a wait after it
+  // would end at 3913 s, 13 s after the window. It is not made.
+  result = installPackages({ updateFailures: 1000, updateSeconds: [121] });
+  assert.equal(result.calls.filter((call) => call === 'sleep 180').length, 12);
+  assert.equal(result.starts.at(-1), 3612);
+  assert.equal(result.calls.at(-1), 'apt-get update --error-on=any');
+  assert.equal(result.elapsed, 3733);
+  assert.match(result.stderr, /^giving up after 13 tries /m);
+});
+
+test('the crates still get their tries when the packages pass at the end of their window', () => {
+  // The crates come from crates.io, not from the snapshot server. Downloads of
+  // 60 s that fail and the waits after them take 240 s: the seventeenth starts
+  // at 3900 s, the end of apt's window, and passes at 3960 s. cargo's own
+  // window of 14 minutes opens then: its tries start at 3960, 4170 and 4380.
+  const result = installPackages({
+    updateSeconds: [60],
+    installFailures: 16,
+    downloadSeconds: [60],
+    fetchCrates: true,
+    cargoFailures: 2,
+    cargoSeconds: [30],
+  });
+  assert.equal(result.status, 0, result.stderr);
+  const download = result.calls.find((call) => call.includes(' --download-only '));
+  const crates = 'cargo fetch --locked --target x86_64-unknown-linux-gnu';
+  assert.deepEqual(result.calls, [
+    'timeout 600',
+    'apt-get update --error-on=any',
+    ...Array(16).fill(['timeout 600', download, 'sleep 180']).flat(),
+    'timeout 600',
+    download,
+    download.replace(' --download-only', ''),
+    ...Array(2).fill(['timeout 600', crates, 'sleep 180']).flat(),
+    'timeout 600',
+    crates,
+    'the rest of the build',
+  ]);
+  assert.deepEqual(result.starts.slice(-4), [3900, 3960, 4170, 4380]);
+});
+
+test('the window of the crates is their own, whatever time apt took', () => {
+  // Tries of 5 s in a window of 840 s: five start, 185 s apart, and the wait
+  // after the fifth would end 925 s after the first. It is the same when apt
+  // passes after 10 s and when it passes after 3805 s and the install then
+  // takes 200 s: the window opens at cargo's first try.
+  for (const [apt, opened] of [
+    [{}, 10],
+    [{ updateFailures: 4, updateSeconds: [5000, 5000, 5000, 5000, 5], installFailures: 3, installSeconds: 200 }, 4005],
+  ]) {
+    const result = installPackages({ ...apt, fetchCrates: true, cargoFailures: 1000 });
+    const crates = 'cargo fetch --locked --target x86_64-unknown-linux-gnu';
+    assert.deepEqual(result.calls.slice(result.calls.indexOf(crates) - 1), [
+      ...Array(4).fill(['timeout 600', crates, 'sleep 180']).flat(),
+      'timeout 600',
+      crates,
+    ]);
+    assert.deepEqual(result.starts.slice(-5), [opened, opened + 185, opened + 370, opened + 555, opened + 740]);
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /^giving up after 5 tries in a window of 14 minutes: cargo fetch --locked /m);
+  }
+});
+
+test('a crates try that runs into its time limit still gets a second one', () => {
+  // A try stopped by its limit costs 630 s, and the wait after it ends 810 s
+  // after the first try, inside the window of 840 s: the second try starts
+  // there. The wait after the second would end after the window.
+  const result = installPackages({ fetchCrates: true, cargoFailures: 1000, cargoSeconds: [5000] });
+  const crates = 'cargo fetch --locked --target x86_64-unknown-linux-gnu';
+  assert.deepEqual(result.calls.slice(result.calls.indexOf(crates) - 1), [
+    'timeout 600',
+    crates,
+    'sleep 180',
+    'timeout 600',
+    crates,
+  ]);
+  assert.deepEqual(result.starts.slice(-2), [10, 820]);
+  assert.equal(result.elapsed, 1450);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /^giving up after 2 tries in a window of 14 minutes: cargo fetch --locked /m);
 });
 
 test('an install that fails after the downloads fails the build and is not retried', () => {

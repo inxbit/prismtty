@@ -62,22 +62,31 @@ IFS= read -r -d '' build <<'CONTAINER' || true
 set -euo pipefail
 trap 'chown -R "${HOST_OWNER}" dist 2>/dev/null || true' EXIT
 
-# Runs a download at most six times, three minutes apart. A try is stopped
-# after ten minutes and killed 30 seconds later if it is still running. The
-# snapshot server answers 500, 502 and 503 in bursts that outlast apt's own
-# retries.
+# The snapshot server answers 500, 502 and 503 in bursts that outlast apt's
+# own retries, and at times it is down for longer. So a download is tried
+# again until its window has passed: 65 minutes, counted from here, for the
+# package lists and the packages together, and for the crates, which come
+# from another server, 14 minutes counted from their first try. A try starts
+# only inside the window, and it is stopped after ten minutes and killed 30
+# seconds later if it is still running. Tries that fail are three minutes
+# apart, and a wait that would end after the window is not made. When a try
+# fails and no other may start, the download gives up and the build fails.
+window_minutes=65
+window_end=$(( $(date +%s) + window_minutes * 60 ))
 fetch() {
-  local attempt
-  for attempt in 1 2 3 4 5 6; do
+  local attempt=0
+  while (( $(date +%s) <= window_end )); do
+    attempt=$(( attempt + 1 ))
     if timeout --kill-after=30 600 "$@"; then
       return 0
     fi
     echo "attempt ${attempt} failed: $*"
-    if (( attempt < 6 )); then
-      sleep 180
+    if (( $(date +%s) + 180 > window_end )); then
+      break
     fi
+    sleep 180
   done
-  echo "giving up: $*" >&2
+  echo "giving up after ${attempt} tries in a window of ${window_minutes} minutes: $*" >&2
   return 1
 }
 
@@ -110,6 +119,12 @@ export CARGO_HTTP_CAINFO=/host/ca-certificates.crt
 # cargo keeps its downloads and its output inside the container. The crates
 # are downloaded first, so the build itself needs no network.
 export CARGO_HOME=/tmp/cargo-home CARGO_TARGET_DIR=/tmp/cargo-target
+# The crates have a window of their own, so an apt download that passes late
+# in its window still leaves them their tries. 14 minutes hold a try that
+# runs into its limit (10.5) and the wait after it (3), so such a try still
+# gets a second one.
+window_minutes=14
+window_end=$(( $(date +%s) + window_minutes * 60 ))
 fetch cargo fetch --locked --target x86_64-unknown-linux-gnu
 export CARGO_NET_OFFLINE=true
 bash scripts/package-release.sh "${TARGET_NAME}"
