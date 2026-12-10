@@ -26,6 +26,26 @@ All notable changes to PrismTTY are documented here.
   20 runs of each of the two cases above (the release gate); on Linux it
   already took it out (10 of 10 with the line piped in; held in 0 of 5 runs
   of each case). Older versions were not run.
+- 1.6.13 made some reads of many lines slower to color: a read of many
+  lines that look like a prompt and a colored command, judged as one read,
+  as a read that holds a cursor move is. Its check for a line editor's
+  redraw went over the read from its start again for each of its lines,
+  so such a read cost its lines times its bytes. The check now walks only
+  the line it is asked about. The colors after each line's prompt were
+  looked for the same way, over all of the read's controls for each
+  prompt line, a cost older than 1.6.13; they are now looked for from the
+  prompt to the line end. Planning which colors to take out of such a read
+  now costs its bytes plus a binary search in it for each line (bytes +
+  lines x log bytes); the rest of the work on a read, such as the rules,
+  is outside that bound. The output is unchanged, byte for byte. Measured
+  on macOS on a loaded machine, 3.4 MB of lines of `ESC[D`, `% `,
+  `ESC[31m`, `x` and CR LF piped into PrismTTY with its output on a
+  terminal (reads of 8,192 bytes), with no rules, median of 5 runs at a
+  load average of 7 to 8: 0.412 s with 1.6.13, 0.324 s with the check
+  walking one line, 0.279 s with both changes. Around a wrapped command,
+  which macOS reads 1,024 bytes at a time, the difference is within the
+  spread of the runs (0.362 s with 1.6.13, 0.341 s with both, runs from
+  0.314 s to 0.567 s). Linux was not run.
 
 ### Release and QA
 
