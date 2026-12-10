@@ -18,14 +18,14 @@ All notable changes to PrismTTY are documented here.
   nothing waiting after it. A held read whose rest comes is written as
   before. The rules' colors no longer go on that command either: with a rule
   for `error`, `router# error` was drawn in the rule's color and now is not,
-  as on Linux. Before, that line was drawn either way depending on timing: a
-  program that wrote only the line and exited had it held in at most 4 of 20
-  runs of the published 1.6.13 by the release gate. Both READMEs said that
-  such a last line is colored by the rules too; they now say it is drawn as
-  such a line is when no more output is waiting. On macOS the published
-  1.6.13 kept the color in 20 of 20 runs of each of the two cases above (the
-  release gate); on Linux it already took it out (10 of 10 with the line
-  piped in; held in 0 of 5 runs of each case). Older versions were not run.
+  as on Linux. For a program that wrote only that line and exited it
+  depended on timing: the published 1.6.13 held it in at most 4 of 20 runs
+  (the release gate). Both READMEs said that such a last line is colored by
+  the rules too; they now say it is drawn as such a line is when no more
+  output is waiting. On macOS the published 1.6.13 kept the color in 20 of
+  20 runs of each of the two cases above (the release gate); on Linux it
+  already took it out (10 of 10 with the line piped in; held in 0 of 5 runs
+  of each case). Older versions were not run.
 
 ### Release and QA
 
