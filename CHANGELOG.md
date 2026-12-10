@@ -4,6 +4,26 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- On a terminal, in a UTF-8 locale, a read whose command echoed after a
+  prompt holds many device colors that each stand between a character cut
+  short and a byte that could go on with it cost up to their number times
+  the number of colors to take out of the read. Since 1.6.11 such a color
+  stays where it is; each one that stayed was taken out of the list of
+  colors to remove by a step that moved the rest of the list. The list is
+  now gone over once. The output is unchanged, byte for byte. Measured on
+  macOS with no rules and a UTF-8 locale, 3 MiB of lines of 8,192 bytes,
+  each `% xxxx`, then 1,364 times the bytes C2, `ESC[4m` and 9D, then CR
+  LF, piped into PrismTTY with its output on a terminal (reads of 8,192
+  bytes): median of 9 runs 0.485 s with 1.6.14 and 0.429 s with the change
+  (runs from 0.470 to 0.491 s and from 0.414 to 0.445 s, load average 6 to
+  7). The same lines with `a`, `ESC[4m` and `b` for each C2, `ESC[4m` and
+  9D, whose colors are all taken out, took 0.352 s and 0.350 s. Such lines
+  run by `cat` on a terminal inside PrismTTY, which macOS reads 1,024
+  bytes at a time, show a difference within the spread of the runs. Linux
+  was not run.
+
 ### Release and QA
 
 - When the Linux archive step's download window has ended before a
