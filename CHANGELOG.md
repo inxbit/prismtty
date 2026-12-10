@@ -7,31 +7,25 @@ All notable changes to PrismTTY are documented here.
 ### Fixed
 
 - On macOS, a last line of output that looks like a prompt and a typed
-  command in a color of the program, such as `router# ` ESC[31m `show`,
-  could keep that color on the terminal when nothing came after it. It did
-  so for output piped into PrismTTY that had already ended, and for a
-  program that wrote 2048 bytes ending in that line at once and exited.
-  PrismTTY holds a read that ends in what looks like a prompt and a typed
-  command, up to 512 bytes and only when no control in it would change
-  something when seen a second time, while more output already waits after
-  it, to judge it with that output; on macOS a closed pipe or terminal reads
-  as if more output waited. When the end of input, or the read loop drawing
-  held echo (when the output goes idle, or after 250 ms of quiet), came
-  first, the held read was written as program output, ESC[31m left on, where
-  the same read with nothing waiting after it is written with that color
-  taken out, ESC[39m. Such a read is now written as the same read with
-  nothing waiting after it, as a read held for the color removal already
-  was. That also keeps the rules' colors off the command, as they are when
-  nothing waits: with a rule for `error`, a held `router# error` was written
-  with that rule's color and now is not. Both READMEs said that such a last
-  line is colored by the rules; they now say it is drawn as such a line is
-  when no more output waits. A held read whose rest comes is written as
-  before. `SECURITY.md` says which reads keep their colors. 1.6.13 has the
-  bug: on macOS, in 20 runs each of the piped case, of the program case
-  ending in `os._exit`, and of the program case ending in a normal exit, a
-  release build of its code kept the red in all 60 and a release build of
-  this change took it out in all 60. The published binary, older versions
-  and Linux were not run.
+  command in the program's color, such as `router# ` ESC[31m `show`, kept
+  that color on the terminal when nothing came after it: output piped into
+  PrismTTY that had ended, or a program that wrote the line at the end of a
+  long write and exited. On Linux the same line was already written with the
+  color taken out, ESC[39m. PrismTTY holds such a read, up to 512 bytes,
+  while more output waits after it, and on macOS a closed pipe or terminal
+  reads as if more output waited; the held read was then written at the end
+  of input as program output. It is now written as the same read with
+  nothing waiting after it. A held read whose rest comes is written as
+  before. The rules' colors no longer go on that command either: with a rule
+  for `error`, `router# error` was drawn in the rule's color and now is not,
+  as on Linux. Before, that line was drawn either way depending on timing: a
+  program that wrote only the line and exited had it held in at most 4 of 20
+  runs of the published 1.6.13 by the release gate. Both READMEs said that
+  such a last line is colored by the rules too; they now say it is drawn as
+  such a line is when no more output is waiting. On macOS the published
+  1.6.13 kept the color in 20 of 20 runs of each of the two cases above (the
+  release gate); on Linux it already took it out (10 of 10 with the line
+  piped in; held in 0 of 5 runs of each case). Older versions were not run.
 
 ### Release and QA
 

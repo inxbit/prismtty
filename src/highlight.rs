@@ -228,12 +228,15 @@ pub struct StreamingHighlighter {
     /// tail at a different split site. The shape half lives in the visible line,
     /// not here, so the signal survives a redraw delivered across several reads.
     pending_from_interactive_split: bool,
-    /// True when `pending` holds a whole read held because more output
-    /// already waited after it: one that the prompt-echo color removal would
-    /// act on (`hold_for_color_removal`), or one that ends in what looks like
-    /// a prompt and a typed command (the hold of at most 512 bytes in
-    /// `push_combined_chunk`). The next read is pushed after it as one read;
-    /// `finish` and `flush_buffered_echo` write it as if nothing had waited.
+    /// True when `pending` holds what a push held because more output already
+    /// waited after it: what was pending before that push together with the
+    /// read, from the start of its last line when a read with more than one
+    /// line is cut at its line ends. It is held when the prompt-echo color
+    /// removal would act on it (`hold_for_color_removal`), or when it ends in
+    /// what looks like a prompt and a typed command (the hold of at most 512
+    /// bytes in `push_combined_chunk`). The next read is pushed after it as
+    /// one read; `finish` and `flush_buffered_echo` write it as if nothing
+    /// had waited.
     pending_held_for_color_removal: bool,
     /// True when the current visible line has been rewritten in place: a
     /// backspace or a CSI cursor-back / in-line delete moved back over text
