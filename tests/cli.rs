@@ -1421,46 +1421,66 @@ rules:
         .stdout(predicate::str::contains("\u{1b}[38;2;0;255;255m"));
 }
 
+// Under --sanitize a character cut off by the end of the output is written
+// as one U+FFFD in a UTF-8 locale, and as it came outside one.
 #[test]
-fn sanitize_preserves_trailing_partial_utf8_as_binary_output() {
+fn sanitize_writes_a_trailing_partial_character_as_the_locale_reads_it() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
-    let mut cmd = bin("prismtty");
-    cmd.arg("--sanitize")
-        .arg("--config")
-        .arg(empty_config.path())
-        .write_stdin(vec![b'a', 0xe2]);
+    for (locale, expected) in [
+        ("en_US.UTF-8", b"a\xef\xbf\xbd".as_slice()),
+        ("C", b"a\xe2".as_slice()),
+    ] {
+        let mut cmd = bin("prismtty");
+        cmd.arg("--sanitize")
+            .arg("--config")
+            .arg(empty_config.path())
+            .env_remove("LC_CTYPE")
+            .env_remove("LANG")
+            .env("LC_ALL", locale)
+            .write_stdin(vec![b'a', 0xe2]);
 
-    let output = cmd.output().expect("command runs");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(output.stdout, vec![b'a', 0xe2]);
+        let output = cmd.output().expect("command runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected, "{locale}");
+    }
 }
 
+// Bytes that are not UTF-8 and a character cut off by the end: in a UTF-8
+// locale both filters write them as `String::from_utf8_lossy` does, one
+// U+FFFD for each byte that starts no character and for each cut-off start
+// of one; outside one they write the bytes as they came.
 #[test]
-fn filtered_modes_preserve_invalid_binary_and_all_partial_utf8_prefixes_at_eof() {
+fn filtered_modes_replace_invalid_binary_and_partial_utf8_prefixes_only_in_a_utf8_locale() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
-    let inputs = [
-        vec![b'a', 0xff, 0xc0, 0xc2],
-        vec![b'a', 0xff, 0xe2, 0x9d],
-        vec![b'a', 0xff, 0xf0, 0x90, 0x80],
+    // Input, output in a UTF-8 locale.
+    let inputs: [(&[u8], &[u8]); 3] = [
+        (b"a\xff\xc0\xc2", b"a\xef\xbf\xbd\xef\xbf\xbd\xef\xbf\xbd"),
+        (b"a\xff\xe2\x9d", b"a\xef\xbf\xbd\xef\xbf\xbd"),
+        (b"a\xff\xf0\x90\x80", b"a\xef\xbf\xbd\xef\xbf\xbd"),
     ];
 
     for mode in ["--sanitize", "--strip-ansi"] {
-        for input in &inputs {
-            let mut cmd = bin("prismtty");
-            cmd.arg(mode)
-                .arg("--config")
-                .arg(empty_config.path())
-                .write_stdin(input.clone());
+        for (input, in_utf8) in inputs {
+            for (locale, expected) in [("en_US.UTF-8", in_utf8), ("C", input)] {
+                let mut cmd = bin("prismtty");
+                cmd.arg(mode)
+                    .arg("--config")
+                    .arg(empty_config.path())
+                    .env_remove("LC_CTYPE")
+                    .env_remove("LANG")
+                    .env("LC_ALL", locale)
+                    .write_stdin(input);
 
-            let output = cmd.output().expect("command runs");
-            assert!(output.status.success(), "{mode}: {output:?}");
-            assert_eq!(
-                output.stdout.as_slice(),
-                input.as_slice(),
-                "{mode} changed {input:02x?}"
-            );
+                let output = cmd.output().expect("command runs");
+                assert!(output.status.success(), "{mode}: {output:?}");
+                assert_eq!(
+                    output.stdout.as_slice(),
+                    expected,
+                    "{mode} {locale} {input:02x?}"
+                );
+            }
         }
     }
 }
@@ -1468,13 +1488,14 @@ fn filtered_modes_preserve_invalid_binary_and_all_partial_utf8_prefixes_at_eof()
 // Outside a UTF-8 locale a raw `9D` opens the OSC an 8-bit terminal reads,
 // which both filters remove, and a raw `9B` the CSI that only `--strip-ansi`
 // removes. In a UTF-8 locale each is an isolated invalid byte in ordinary
-// text, as on a terminal that reads UTF-8, and both filters keep it and the
-// text after it.
+// text, as on a terminal that reads UTF-8: both filters keep the text after
+// it and write the byte as U+FFFD.
 #[test]
 fn raw_c1_filtering_contract_matches_strip_and_sanitize_modes() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
     let input = b"safe\x9d0;hidden\x07after\x9b31mred\x9b0m\n";
+    let in_utf8 = b"safe\xef\xbf\xbd0;hidden\x07after\xef\xbf\xbd31mred\xef\xbf\xbd0m\n";
 
     for (locale, args, expected) in [
         ("C", vec!["--strip-ansi"], b"safeafterred\n".as_slice()),
@@ -1488,12 +1509,12 @@ fn raw_c1_filtering_contract_matches_strip_and_sanitize_modes() {
             vec!["--strip-ansi", "--sanitize"],
             b"safeafterred\n".as_slice(),
         ),
-        ("en_US.UTF-8", vec!["--strip-ansi"], input.as_slice()),
-        ("en_US.UTF-8", vec!["--sanitize"], input.as_slice()),
+        ("en_US.UTF-8", vec!["--strip-ansi"], in_utf8.as_slice()),
+        ("en_US.UTF-8", vec!["--sanitize"], in_utf8.as_slice()),
         (
             "en_US.UTF-8",
             vec!["--strip-ansi", "--sanitize"],
-            input.as_slice(),
+            in_utf8.as_slice(),
         ),
     ] {
         let mut cmd = bin("prismtty");
@@ -1783,7 +1804,8 @@ fn escape_ended_string_controls_do_not_hide_later_output() {
 // of its escape table, which mirrors ASCII, so ESC U+00DD opens an OSC and ESC
 // U+00D0 a DCS; a Latin-1 xterm reads the raw bytes D0-DF the same way.
 // Escape-state controls and a second ESC leave it in the escape state.
-// --sanitize drops such ESCs and keeps the rest visible.
+// --sanitize drops such ESCs and keeps the rest visible. In a UTF-8 locale it
+// writes the raw `DD`, and a character cut off by the end, as U+FFFD.
 #[test]
 fn sanitize_drops_escapes_that_latin1_characters_would_complete() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
@@ -1792,39 +1814,53 @@ fn sanitize_drops_escapes_that_latin1_characters_would_complete() {
         d\x1b\xdd52;c;U0VDUkVU\x07e\x1b\xc3\x90q\x1b\\f\x1b[1\x1b\xc3\x9e0;t\x07g\n";
     let expected = b"a\xc3\x9d0;title\x07b\x00\xc3\x9d0;t\x07c\xc3\x9d2;t\x07\
         d\xdd52;c;U0VDUkVU\x07e\xc3\x90q\x1b\\f\xc3\x9e0;t\x07g\n";
+    let in_utf8 = b"a\xc3\x9d0;title\x07b\x00\xc3\x9d0;t\x07c\xc3\x9d2;t\x07\
+        d\xef\xbf\xbd52;c;U0VDUkVU\x07e\xc3\x90q\x1b\\f\xc3\x9e0;t\x07g\n";
 
-    for (input, expected) in [
-        (input.as_slice(), expected.as_slice()),
-        // A character cut off by the end of the input stays whole.
-        (b"a\x1b\xe2\x9d", b"a\xe2\x9d"),
+    for (locale, input, expected) in [
+        ("en_US.UTF-8", input.as_slice(), in_utf8.as_slice()),
+        ("C", input.as_slice(), expected.as_slice()),
+        // A character cut off by the end of the input is not split.
+        ("en_US.UTF-8", b"a\x1b\xe2\x9d", b"a\xef\xbf\xbd"),
+        ("C", b"a\x1b\xe2\x9d", b"a\xe2\x9d"),
     ] {
         let mut cmd = bin("ct");
         cmd.arg("--sanitize")
             .arg("--config")
             .arg(empty_config.path())
+            .env_remove("LC_CTYPE")
+            .env_remove("LANG")
+            .env("LC_ALL", locale)
             .write_stdin(input);
         let output = cmd.output().expect("command runs");
 
         assert!(output.status.success(), "{output:?}");
-        assert_eq!(output.stdout, expected, "{:02x?}", output.stdout);
+        assert_eq!(output.stdout, expected, "{locale}: {:02x?}", output.stdout);
     }
 
     // The same holds for a command's output read from its PTY.
-    let output = bin("ptty")
-        .arg("--sanitize")
-        .arg("--config")
-        .arg(empty_config.path())
-        .arg("printf")
-        .arg("a\\033\\303\\2350;title\\007b\\033\\000\\335c")
-        .timeout(Duration::from_secs(10))
-        .output()
-        .expect("ptty runs");
-    assert!(output.status.success(), "{output:?}");
-    assert_eq!(
-        output.stdout, b"a\xc3\x9d0;title\x07b\x00\xddc",
-        "{:02x?}",
-        output.stdout
-    );
+    for (locale, expected) in [
+        (
+            "en_US.UTF-8",
+            b"a\xc3\x9d0;title\x07b\x00\xef\xbf\xbdc".as_slice(),
+        ),
+        ("C", b"a\xc3\x9d0;title\x07b\x00\xddc".as_slice()),
+    ] {
+        let output = bin("ptty")
+            .arg("--sanitize")
+            .arg("--config")
+            .arg(empty_config.path())
+            .arg("printf")
+            .arg("a\\033\\303\\2350;title\\007b\\033\\000\\335c")
+            .env_remove("LC_CTYPE")
+            .env_remove("LANG")
+            .env("LC_ALL", locale)
+            .timeout(Duration::from_secs(10))
+            .output()
+            .expect("ptty runs");
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, expected, "{locale}: {:02x?}", output.stdout);
+    }
 }
 
 // In UTF-8 mode xterm ignores a C1 control in the escape state, encoded as
@@ -1833,7 +1869,8 @@ fn sanitize_drops_escapes_that_latin1_characters_would_complete() {
 // and reads the control on its own. A string control is still dropped with
 // its string, and with the chain that reached it. In a UTF-8 locale a raw
 // byte after the ESC is text, so it stays where the 8-bit reading drops it
-// with the control it starts: the SS2 `8E` in front of `n`.
+// with the control it starts: the SS2 `8E` in front of `n`. There each raw
+// byte that stays is written as U+FFFD.
 #[test]
 fn sanitize_drops_escapes_that_c1_controls_follow() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
@@ -1855,7 +1892,8 @@ fn sanitize_drops_escapes_that_c1_controls_follow() {
             .position(|window| window == b"lmn")
             .expect("the SS2 case")
             + 2;
-        [&expected[..at], b"\x8e", &expected[at..]].concat()
+        let kept = [&expected[..at], b"\x8e", &expected[at..]].concat();
+        String::from_utf8_lossy(&kept).into_owned().into_bytes()
     };
 
     for (locale, input, expected) in [
@@ -1921,9 +1959,10 @@ fn sanitize_drops_csis_that_could_switch_xterm_out_of_utf8() {
     let expected = b"a\xe2\x80\x9d0;t\x07b\xc2\x802h\xe2\x80\x9dc\xc2\xb2h\xe2\x80\x9dd\
         \xc3\x9ee\xe2\x80\x9df\xe2\x80\x9dgh\x1b[1;31mi\x1b[0m\n";
     // In a UTF-8 locale the raw `9B` is an isolated invalid byte, not a CSI,
-    // so `9B ?1:42h` is text there and stays.
+    // so `?1:42h` is text there and stays, after the U+FFFD written for the
+    // `9B`.
     let in_utf8 = b"a\xe2\x80\x9d0;t\x07b\xc2\x802h\xe2\x80\x9dc\xc2\xb2h\xe2\x80\x9dd\
-        \xc3\x9ee\xe2\x80\x9df\xe2\x80\x9dg\x9b?1:42hh\x1b[1;31mi\x1b[0m\n";
+        \xc3\x9ee\xe2\x80\x9df\xe2\x80\x9dg\xef\xbf\xbd?1:42hh\x1b[1;31mi\x1b[0m\n";
 
     for (locale, sanitize, expected) in [
         ("C", true, expected.as_slice()),
@@ -2626,10 +2665,12 @@ fn config_that_paints_up_green() -> tempfile::NamedTempFile {
 // terminal that is not in UTF-8 mode. On a UTF-8 terminal it is an invalid
 // byte, and line noise, a legacy code page or a UTF-8 character cut in half
 // all produce one with no terminator to follow. When the locale says UTF-8,
-// such a byte in ordinary text is text in every mode: it and the rest of its
-// line are kept, and highlighted, by default and by both filters.
+// such a byte in ordinary text is text in every mode: the rest of its line
+// is kept, and highlighted, by default and by both filters. The byte itself
+// is kept by default; both filters write it as U+FFFD. In the C locale it
+// opens the string, which hides the rest.
 #[test]
-fn in_a_utf8_locale_a_stray_raw_c1_byte_is_ordinary_text_in_every_mode() {
+fn in_a_utf8_locale_a_stray_raw_c1_byte_keeps_its_line_in_every_mode() {
     let config = config_that_paints_up_green();
     let highlighted_up = "\u{1b}[38;2;0;255;0mup\u{1b}[0m";
 
@@ -2645,18 +2686,29 @@ fn in_a_utf8_locale_a_stray_raw_c1_byte_is_ordinary_text_in_every_mode() {
         ] {
             // Every byte arrives, in order, and the lines after the stray
             // byte are highlighted again.
-            let mut expected = b"line1\nfoo ".to_vec();
-            expected.push(opener);
-            expected.extend_from_slice(b" bar\nGi0/1 is ");
-            expected.extend_from_slice(highlighted_up.as_bytes());
-            expected.extend_from_slice(b"\nline4\n");
-            for flags in [&[][..], &["--sanitize"][..], &["--strip-ansi"][..]] {
+            for (flags, stray) in [
+                (&[][..], &[opener][..]),
+                (&["--sanitize"][..], b"\xef\xbf\xbd"),
+                (&["--strip-ansi"][..], b"\xef\xbf\xbd"),
+            ] {
+                let mut expected = b"line1\nfoo ".to_vec();
+                expected.extend_from_slice(stray);
+                expected.extend_from_slice(b" bar\nGi0/1 is ");
+                expected.extend_from_slice(highlighted_up.as_bytes());
+                expected.extend_from_slice(b"\nline4\n");
                 assert_eq!(
                     filter_with_locale(config.path(), flags, locale, &input),
                     expected,
                     "{flags:?}, opener {opener:#x}, {locale:?}"
                 );
             }
+        }
+        for flags in [&[][..], &["--sanitize"][..], &["--strip-ansi"][..]] {
+            assert_eq!(
+                filter_with_locale(config.path(), flags, &[("LC_ALL", "C")], &input),
+                b"line1\nfoo ",
+                "{flags:?}, opener {opener:#x}, C"
+            );
         }
     }
 }
@@ -2737,9 +2789,126 @@ fn prismtty_in_locale(
     output
 }
 
+// Under --sanitize and --strip-ansi in a UTF-8 locale the program's output is
+// well-formed UTF-8: it is the lossy decoding of what 1.6.14 wrote, as
+// `String::from_utf8_lossy` makes it. That covers an overlong `C0`, a
+// raw `9B` that a rule colors, a lead byte that an SGR cuts off from its
+// continuation, and a character cut off by the end. In the C locale, and
+// without either flag, the output is still what 1.6.14 wrote.
+#[test]
+fn filters_in_a_utf8_locale_write_the_lossy_decoding_of_what_1_6_14_wrote() {
+    let mut config = tempfile::NamedTempFile::new().expect("config");
+    config
+        .write_all(
+            "rules:\n  - regex: '\\xa4'\n    color: f#ff0000\n  - regex: '\\x9b'\n    color: f#00ff00\n  - regex: '[\u{f6}\u{fc}]'\n    color: f#0000ff\n"
+                .as_bytes(),
+        )
+        .expect("write config");
+    let green_9b = [b"\x1b[38;2;0;255;0m".as_slice(), b"\x9b", b"\x1b[0m"].concat();
+    let join = |parts: &[&[u8]]| parts.concat();
+    // Each input, and what 1.6.14 wrote for it under --sanitize, under
+    // --strip-ansi (both flags together wrote the same), and with neither:
+    // first in a UTF-8 locale, then in the C locale.
+    type Case<'a> = (&'a [u8], [Vec<u8>; 3], [Vec<u8>; 3]);
+    let cases: [Case; 5] = [
+        (
+            b"x\xc0\x9b]52;c;QUJD\x07y\n",
+            [
+                join(&[b"x\xc0", &green_9b, b"]52;c;QUJD\x07y\n"]),
+                join(&[b"x\xc0", &green_9b, b"]52;c;QUJD\x07y\n"]),
+                join(&[b"x\xc0", &green_9b, b"]52;c;QUJD\x07y\n"]),
+            ],
+            [
+                b"x\xc0\x9b]52;c;QUJD\x07y\n".to_vec(),
+                b"x\xc052;c;QUJD\x07y\n".to_vec(),
+                b"x\xc0\x9b]52;c;QUJD\x07y\n".to_vec(),
+            ],
+        ),
+        (
+            b"x\xc0\x1b]0;t\x07\x9b[2Jy\n",
+            [
+                join(&[b"x\xc0", &green_9b, b"[2Jy\n"]),
+                join(&[b"x\xc0", &green_9b, b"[2Jy\n"]),
+                join(&[b"x\xc0\x1b]0;t\x07", &green_9b, b"[2Jy\n"]),
+            ],
+            [
+                b"x\xc0\x9b[2Jy\n".to_vec(),
+                b"x\xc02Jy\n".to_vec(),
+                b"x\xc0\x1b]0;t\x07\x9b[2Jy\n".to_vec(),
+            ],
+        ),
+        (
+            b"x\xe2x\x80\x80\x9by\n",
+            [
+                join(&[b"x\xe2x\x80\x80", &green_9b, b"y\n"]),
+                join(&[b"x\xe2x\x80\x80", &green_9b, b"y\n"]),
+                join(&[b"x\xe2x\x80\x80", &green_9b, b"y\n"]),
+            ],
+            [
+                b"x\xe2x\x80\x80\x9by\n".to_vec(),
+                b"x\xe2x\n".to_vec(),
+                b"x\xe2x\x80\x80\x9by\n".to_vec(),
+            ],
+        ),
+        (
+            b"a\xe2\x80\x1b[31m\xaeb\n",
+            [
+                b"a\xe2\x80\x1b[31m\xaeb\n".to_vec(),
+                b"a\xe2\x80?\xaeb\n".to_vec(),
+                b"a\xe2\x80\x1b[31m\xaeb\n".to_vec(),
+            ],
+            [
+                b"a\xe2\x80\x1b[31m\xaeb\n".to_vec(),
+                b"a\xe2\xaeb\n".to_vec(),
+                b"a\xe2\x80\x1b[31m\xaeb\n".to_vec(),
+            ],
+        ),
+        (
+            b"a\xf0\x9d",
+            [
+                b"a\xf0\x9d".to_vec(),
+                b"a\xf0\x9d".to_vec(),
+                b"a\xf0\x9d".to_vec(),
+            ],
+            [
+                b"a\xf0\x9d".to_vec(),
+                b"a\xf0\x9d".to_vec(),
+                b"a\xf0\x9d".to_vec(),
+            ],
+        ),
+    ];
+    for (input, utf8, c_locale) in &cases {
+        for (flags, column) in [
+            (&["--sanitize"][..], 0),
+            (&["--strip-ansi"][..], 1),
+            (&["--sanitize", "--strip-ansi"][..], 1),
+            (&[][..], 2),
+        ] {
+            let expected = if flags.is_empty() {
+                utf8[column].clone()
+            } else {
+                String::from_utf8_lossy(&utf8[column])
+                    .into_owned()
+                    .into_bytes()
+            };
+            assert_eq!(
+                filter_with_locale(config.path(), flags, &[("LC_ALL", "en_US.UTF-8")], input),
+                expected,
+                "{flags:?} UTF-8 {input:02x?}"
+            );
+            assert_eq!(
+                filter_with_locale(config.path(), flags, &[("LC_ALL", "C")], input),
+                c_locale[column],
+                "{flags:?} C {input:02x?}"
+            );
+        }
+    }
+}
+
 // In a UTF-8 locale an isolated invalid raw byte from 80 to 9F in ordinary
-// text is text in every mode, as on a terminal that reads UTF-8. Inside an
-// ESC, CSI or string that is already open the enclosing control decides:
+// text is text in every mode, as on a terminal that reads UTF-8; both
+// filters write it as U+FFFD. Inside an ESC, CSI or string that is already
+// open the enclosing control decides:
 // both filters drop an ESC in front of the byte, so `ESC 9D ]52` is no OSC
 // 52, and a raw `9C` no longer ends a 7-bit string. When a filter processes
 // the bytes it drops a `C2` that begins no character, so a removal cannot
@@ -2752,6 +2921,14 @@ fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {
     let stav = b"Stav: dr\x9e\xed, rest of line up\nnext up\n".to_vec();
     let stav_kept = [
         b"Stav: dr\x9e\xed, rest of line ".as_slice(),
+        UP_GREEN,
+        b"\nnext ",
+        UP_GREEN,
+        b"\n",
+    ]
+    .concat();
+    let stav_replaced = [
+        b"Stav: dr\xef\xbf\xbd\xef\xbf\xbd, rest of line ".as_slice(),
         UP_GREEN,
         b"\nnext ",
         UP_GREEN,
@@ -2782,14 +2959,14 @@ fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {
             "raw 9E and its line",
             &stav,
             &["--sanitize"],
-            stav_kept.clone(),
+            stav_replaced.clone(),
             b"Stav: dr".to_vec(),
         ),
         (
             "raw 9E and its line",
             &stav,
             &["--strip-ansi"],
-            stav_kept.clone(),
+            stav_replaced.clone(),
             b"Stav: dr".to_vec(),
         ),
         ("ESC 9D ]52", &osc52, &[], osc52.clone(), osc52.clone()),
@@ -2797,14 +2974,14 @@ fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {
             "ESC 9D ]52",
             &osc52,
             &["--sanitize"],
-            b"A\x9d]52;c;QUJD\x07B\n".to_vec(),
+            b"A\xef\xbf\xbd]52;c;QUJD\x07B\n".to_vec(),
             b"AB\n".to_vec(),
         ),
         (
             "ESC 9D ]52",
             &osc52,
             &["--strip-ansi"],
-            b"A\x9d]52;c;QUJD\x07B\n".to_vec(),
+            b"A\xef\xbf\xbd]52;c;QUJD\x07B\n".to_vec(),
             b"AB\n".to_vec(),
         ),
         (
@@ -2860,14 +3037,14 @@ fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {
             "lone C2, removed OSC, raw 9D",
             &lone_c2,
             &["--sanitize"],
-            b"A\x9d0;PWNED\x07B\n".to_vec(),
+            b"A\xef\xbf\xbd0;PWNED\x07B\n".to_vec(),
             b"A\xc2B\n".to_vec(),
         ),
         (
             "lone C2, removed OSC, raw 9D",
             &lone_c2,
             &["--strip-ansi"],
-            b"A\x9d0;PWNED\x07B\n".to_vec(),
+            b"A\xef\xbf\xbd0;PWNED\x07B\n".to_vec(),
             b"A\xc2B\n".to_vec(),
         ),
         (
@@ -2881,14 +3058,14 @@ fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {
             "SS2, lone C2, ESC 9D",
             &ss2_lone_c2,
             &["--sanitize"],
-            b"A\xc2\x8e\x9d0;x\x07B\n".to_vec(),
+            b"A\xc2\x8e\xef\xbf\xbd0;x\x07B\n".to_vec(),
             b"A\xc2\x8e\xc2B\n".to_vec(),
         ),
         (
             "SS2, lone C2, ESC 9D",
             &ss2_lone_c2,
             &["--strip-ansi"],
-            b"A\x9d0;x\x07B\n".to_vec(),
+            b"A\xef\xbf\xbd0;x\x07B\n".to_vec(),
             b"A\xc2B\n".to_vec(),
         ),
         (
@@ -2931,8 +3108,9 @@ fn an_isolated_raw_c1_byte_in_ordinary_text_follows_the_locale() {
 // filters remove controls, and the bytes on the two sides of a removed one
 // would make a character the device never sent: `E2 80` and `AE` are the
 // right-to-left override U+202E. In a UTF-8 locale a `?` takes the place of
-// such a control; outside one the bytes are 1.6.10's, where `--strip-ansi`
-// also removes the `80`, the C1 control PAD there.
+// such a control, and each cut piece is written as U+FFFD; outside one the
+// bytes are 1.6.10's, where `--strip-ansi` also removes the `80`, the C1
+// control PAD there.
 #[test]
 fn filters_write_a_question_mark_where_a_removal_would_join_a_character() {
     let config = config_that_paints_up_green();
@@ -2945,44 +3123,49 @@ fn filters_write_a_question_mark_where_a_removal_would_join_a_character() {
         (
             osc,
             "--sanitize",
-            b"ab\xe2\x80?\xaecd\n".as_slice(),
+            b"ab\xef\xbf\xbd?\xef\xbf\xbdcd\n".as_slice(),
             b"ab\xe2\x80\xaecd\n".as_slice(),
         ),
         (
             osc,
             "--strip-ansi",
-            b"ab\xe2\x80?\xaecd\n",
+            b"ab\xef\xbf\xbd?\xef\xbf\xbdcd\n",
             b"ab\xe2\xaecd\n",
         ),
         (
             lone_c2,
             "--sanitize",
-            b"a\xe2\x80?\xaeb\n",
+            b"a\xef\xbf\xbd?\xef\xbf\xbdb\n",
             b"a\xe2\x80\xc2\xaeb\n",
         ),
         (
             lone_c2,
             "--strip-ansi",
-            b"a\xe2\x80?\xaeb\n",
+            b"a\xef\xbf\xbd?\xef\xbf\xbdb\n",
             b"a\xe2\xc2\xaeb\n",
         ),
-        (sgr, "--sanitize", sgr, sgr),
+        (
+            sgr,
+            "--sanitize",
+            b"% \xef\xbf\xbd\x1b[4m\xef\xbf\xbdabc\n",
+            sgr,
+        ),
         (
             sgr,
             "--strip-ansi",
-            b"% \xe2\x80?\xaeabc\n",
+            b"% \xef\xbf\xbd?\xef\xbf\xbdabc\n",
             b"% \xe2\xaeabc\n",
         ),
         (
             esc,
             "--sanitize",
-            b"ab\xe2\x80?\xaecd\n",
+            b"ab\xef\xbf\xbd?\xef\xbf\xbdcd\n",
             b"ab\xe2\x80\xaecd\n",
         ),
         (
             esc,
             "--strip-ansi",
-            b"ab\xe2\x80?\xaecd\n",
+            b"ab\xef\xbf\xbd?\xef\xbf\xbdcd\n",
             b"ab\xe2\xaecd\n",
         ),
     ] {
@@ -3081,7 +3264,10 @@ fn benchmark_mode_reads_a_raw_c1_byte_as_the_locale_does() {
 
 // Around the 512-byte hold of a trailing token, the 1 KiB cap on an
 // unfinished control and the 16 KiB cap on a string, the text after a stray
-// raw byte is kept whole in a UTF-8 locale, in every mode.
+// raw byte is kept whole in a UTF-8 locale, in every mode; the filters write
+// the byte as U+FFFD. In the C locale `9B` opens a CSI, which `--strip-ansi`
+// removes with the `x` that ends it, and each other byte a string that hides
+// the rest.
 #[test]
 fn text_after_a_raw_c1_byte_is_kept_whole_around_every_buffer_limit() {
     let config = config_that_paints_up_green();
@@ -3091,13 +3277,25 @@ fn text_after_a_raw_c1_byte_is_kept_whole_around_every_buffer_limit() {
             input.resize(input.len() + len, b'x');
             input.extend_from_slice(b"\nnext\n");
             for flags in [&[][..], &["--sanitize"][..], &["--strip-ansi"][..]] {
-                let output =
-                    filter_with_locale(config.path(), flags, &[("LC_ALL", "en_US.UTF-8")], &input);
-                assert!(
-                    output == input,
-                    "{stray:#x}, {len} bytes, {flags:?}: {} bytes out",
-                    output.len()
-                );
+                let in_utf8 = if flags.is_empty() {
+                    input.clone()
+                } else {
+                    [&input[..1], "\u{fffd}".as_bytes(), &input[2..]].concat()
+                };
+                let in_c = match (stray, flags) {
+                    (0x9b, ["--strip-ansi"]) => [&input[..1], &input[3..]].concat(),
+                    (0x9b, _) => input.clone(),
+                    _ => b"a".to_vec(),
+                };
+                for (locale, expected) in [("en_US.UTF-8", in_utf8), ("C", in_c)] {
+                    let output =
+                        filter_with_locale(config.path(), flags, &[("LC_ALL", locale)], &input);
+                    assert!(
+                        output == expected,
+                        "{stray:#x}, {len} bytes, {flags:?}, {locale}: {} bytes out",
+                        output.len()
+                    );
+                }
             }
         }
     }
@@ -3108,8 +3306,9 @@ fn text_after_a_raw_c1_byte_is_kept_whole_around_every_buffer_limit() {
 // a character cut short in front of it, and `C2` with the `9D` after the
 // terminator would be U+009D, an OSC that makes the text after it a
 // clipboard write. A `?` takes the string's place; the filters drop the lone
-// `C2` themselves. With 16,000 bytes the string is kept whole and nothing is
-// added. Outside a UTF-8 locale the bytes are 1.6.10's.
+// `C2` themselves and write the `9D` as U+FFFD. With 16,000 bytes the string
+// is kept whole and nothing is added. Outside a UTF-8 locale the bytes are
+// 1.6.10's.
 #[test]
 fn an_oversized_string_after_a_cut_character_leaves_a_question_mark() {
     let config = config_that_paints_up_green();
@@ -3126,8 +3325,16 @@ fn an_oversized_string_after_a_cut_character_leaves_a_question_mark() {
             b"x\xc2?\x9d52;c;QUJD\x07\n".as_slice(),
             b"x\xc2\x9d52;c;QUJD\x07\n".as_slice(),
         ),
-        (&["--sanitize"][..], b"x?\x9d52;c;QUJD\x07\n", b"x\xc2\n"),
-        (&["--strip-ansi"][..], b"x?\x9d52;c;QUJD\x07\n", b"x\xc2\n"),
+        (
+            &["--sanitize"][..],
+            b"x?\xef\xbf\xbd52;c;QUJD\x07\n",
+            b"x\xc2\n",
+        ),
+        (
+            &["--strip-ansi"][..],
+            b"x?\xef\xbf\xbd52;c;QUJD\x07\n",
+            b"x\xc2\n",
+        ),
     ] {
         for (locales, expected) in [(UTF8_LOCALES, in_utf8), (EIGHT_BIT_LOCALES, in_eight_bit)] {
             for locale in locales {
@@ -4588,29 +4795,96 @@ fn profiles_test_drops_the_title_string_with_both_flags() {
 
 // Stated in SECURITY.md and the changelog: in a UTF-8 locale both filters
 // drop a `C2` that begins no character when they process the bytes. The
-// stream writes a `C2` that ends the output as it is, a character cut off
-// by the end; `profiles test` filters its whole fixture at once and drops it.
+// stream reads a `C2` that ends the output as a character cut off by the end
+// and writes it as U+FFFD; `profiles test` filters its whole fixture at once
+// and drops it. Other bytes that are not UTF-8 are U+FFFD in both. In the C
+// locale both write the bytes 1.6.14 wrote.
 #[test]
-fn a_c2_that_ends_the_output_is_written_by_the_stream_and_dropped_by_profiles_test() {
+fn a_c2_that_ends_the_output_is_u_fffd_from_the_stream_and_dropped_by_profiles_test() {
     let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
     writeln!(empty_config, "rules: []").expect("write empty config");
     let config = empty_config.path().to_str().expect("UTF-8 path");
-    let mut fixture = tempfile::NamedTempFile::new().expect("fixture");
-    fixture.write_all(b"A\xc2").expect("write fixture");
-    let fixture = fixture.path().to_str().expect("UTF-8 path");
-    let utf8 = &[("LC_ALL", "en_US.UTF-8")][..];
+    let mut lone_c2 = tempfile::NamedTempFile::new().expect("fixture");
+    lone_c2.write_all(b"A\xc2").expect("write fixture");
+    let lone_c2 = lone_c2.path().to_str().expect("UTF-8 path");
+    let mut ill_formed = tempfile::NamedTempFile::new().expect("fixture");
+    ill_formed
+        .write_all(b"A\xc0B\xf0\x9d")
+        .expect("write fixture");
+    let ill_formed = ill_formed.path().to_str().expect("UTF-8 path");
 
-    for flag in ["--sanitize", "--strip-ansi"] {
-        let stream = prismtty_in_locale(&[flag, "--config", config], utf8, b"A\xc2");
-        assert_eq!(stream.stdout, b"A\xc2", "{flag}, stream");
-        let tested = prismtty_in_locale(
+    // Locale, then the output of the stream for `A C2`, of `profiles test`
+    // for it, and of `profiles test` for `A C0 B F0 9D`.
+    for (locale, stream_c2, tested_c2, tested_ill_formed) in [
+        (
+            "en_US.UTF-8",
+            b"A\xef\xbf\xbd".as_slice(),
+            b"A".as_slice(),
+            b"A\xef\xbf\xbdB\xef\xbf\xbd".as_slice(),
+        ),
+        ("C", b"A\xc2", b"A\xc2", b"A\xc0B\xf0"),
+    ] {
+        let locale = &[("LC_ALL", locale)][..];
+        for flag in ["--sanitize", "--strip-ansi"] {
+            let stream = prismtty_in_locale(&[flag, "--config", config], locale, b"A\xc2");
+            assert_eq!(stream.stdout, stream_c2, "{flag} {locale:?}, stream");
+            for (fixture, expected) in [(lone_c2, tested_c2), (ill_formed, tested_ill_formed)] {
+                let tested = prismtty_in_locale(
+                    &[
+                        flag, "--config", config, "profiles", "test", "generic", "--", fixture,
+                    ],
+                    locale,
+                    b"",
+                );
+                assert_eq!(tested.stdout, expected, "{flag} {locale:?}, profiles test");
+            }
+        }
+    }
+}
+
+// `profiles test` writes its fixture through the same pass as the stream.
+// Under each flag in a UTF-8 locale an ill-formed fixture comes out as the
+// lossy decoding of what 1.6.14 wrote; with neither flag, and in the C
+// locale, it comes out as 1.6.14 wrote it.
+#[test]
+fn profiles_test_writes_the_lossy_decoding_of_an_ill_formed_fixture() {
+    let mut empty_config = tempfile::NamedTempFile::new().expect("empty config");
+    writeln!(empty_config, "rules: []").expect("write empty config");
+    let config = empty_config.path().to_str().expect("UTF-8 path");
+    let input = b"x\xc0\x9b]52;c;QUJD\x07y\n".as_slice();
+    let mut fixture = tempfile::NamedTempFile::new().expect("fixture");
+    fixture.write_all(input).expect("write fixture");
+    let fixture = fixture.path().to_str().expect("UTF-8 path");
+    // What 1.6.14 wrote: the fixture as it is, but in the C locale
+    // `--strip-ansi` removes the CSI that `9B` opens and `]` ends.
+    let stripped_in_c = b"x\xc052;c;QUJD\x07y\n".as_slice();
+
+    for (locale, flags, written_by_1_6_14) in [
+        ("en_US.UTF-8", &["--sanitize"][..], input),
+        ("en_US.UTF-8", &["--strip-ansi"][..], input),
+        ("en_US.UTF-8", &["--sanitize", "--strip-ansi"][..], input),
+        ("en_US.UTF-8", &[][..], input),
+        ("C", &["--sanitize"][..], input),
+        ("C", &["--strip-ansi"][..], stripped_in_c),
+        ("C", &["--sanitize", "--strip-ansi"][..], stripped_in_c),
+        ("C", &[][..], input),
+    ] {
+        let expected = if locale == "C" || flags.is_empty() {
+            written_by_1_6_14.to_vec()
+        } else {
+            String::from_utf8_lossy(written_by_1_6_14)
+                .into_owned()
+                .into_bytes()
+        };
+        let args = [
+            flags,
             &[
-                flag, "--config", config, "profiles", "test", "generic", "--", fixture,
+                "--config", config, "profiles", "test", "generic", "--", fixture,
             ],
-            utf8,
-            b"",
-        );
-        assert_eq!(tested.stdout, b"A", "{flag}, profiles test");
+        ]
+        .concat();
+        let tested = prismtty_in_locale(&args, &[("LC_ALL", locale)], b"");
+        assert_eq!(tested.stdout, expected, "{flags:?} {locale}");
     }
 }
 

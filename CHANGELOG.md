@@ -4,6 +4,38 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Changed
+
+- In a UTF-8 locale, `--sanitize` and `--strip-ansi` now write a program's
+  output, and the fixture of `profiles test`, only as well-formed UTF-8
+  (what `--local-echo` echoes of typed input is not changed). Each byte that
+  neither starts a character nor continues the one before it, and each
+  cut-off start of a character (1 to 3 bytes), is written as one U+FFFD
+  (`EF BF BD`), as the Rust standard library's lossy decoding does:
+  `80 80 80` gives three. A rule that colors part of a cut-off start splits
+  it, and each part is written as one U+FFFD. This covers overlong forms
+  such as `C0 9B`,
+  surrogates, a byte from 80 to BF that follows no lead byte (a raw `9B` or
+  `9D` included, which 1.6.0 to 1.6.14 kept as text), and bytes that are not
+  UTF-8 at all, such as Latin-1 text and binary data. Before, both flags
+  passed these bytes as they came: `x C0 9B ]52;c;QUJD BEL y` was written
+  unchanged and is now `x`, two U+FFFD, `]52;c;QUJD BEL y`. The replaced
+  bytes cannot be recovered from the output. To keep Latin-1 text, whose
+  characters are bytes from A0 to FF, run with a locale that is not UTF-8,
+  for example `LC_ALL=C`; bytes from 80 to 9F are C1 controls there, as in
+  1.6.14, so neither flag keeps binary data whole in either locale. A
+  character cut off at the end of the output, such as `F0 9D`, is now
+  written as one U+FFFD. A character cut off at the end of one write is
+  held, three bytes at most: it is written whole once the next bytes
+  complete it, and as U+FFFD once a byte that cannot complete it follows.
+  The lone `C2` that the filters drop and the `?` they write after a removal
+  are unchanged; a byte from 80 to BF after such a `?` is now U+FFFD.
+  Neither flag replaces a byte of well-formed UTF-8. Without either flag, or
+  outside a UTF-8 locale, nothing changes. The library's `strip_ansi` and
+  `strip_string_escapes` replace no bytes. SECURITY.md said that such
+  sequences pass both flags as they are, and both READMEs that the flags let
+  raw C1 controls through; they now state the new property.
+
 ### Fixed
 
 - On a terminal, in a UTF-8 locale, a read whose command echoed after a

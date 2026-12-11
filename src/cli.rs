@@ -13,6 +13,7 @@ mod pty;
 mod runtime;
 mod stream;
 mod trace;
+mod well_formed;
 
 use std::ffi::OsString;
 use std::io::{self, Write};
@@ -280,7 +281,10 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
                 .map_err(|error| name_profile_file(&store, &enabled_profiles, error))?;
             let mut streaming = StreamingHighlighter::new(highlighter);
             let stdout = io::stdout();
-            let mut stdout = stdout.lock();
+            let mut stdout = well_formed::WellFormedUtf8::new(
+                stdout.lock(),
+                options.strip_ansi || options.sanitize,
+            );
             let mut rest = input.as_slice();
             while !rest.is_empty() {
                 // End each chunk at a line end, so a rule that matches across
@@ -300,6 +304,7 @@ fn run_inner(args: Vec<OsString>) -> Result<ExitCode, CliError> {
             }
             let rendered = streaming.finish();
             stdout.write_all(&rendered)?;
+            stdout.end_of_input()?;
             // Output with no final line end is still buffered, and the flush
             // at exit would drop its error.
             stdout.flush()?;

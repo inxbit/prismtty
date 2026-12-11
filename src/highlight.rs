@@ -307,7 +307,7 @@ pub(crate) fn set_terminal_reads_utf8(reads_utf8: bool) {
     TERMINAL_READS_UTF8.store(reads_utf8, Ordering::Relaxed);
 }
 
-fn terminal_reads_utf8() -> bool {
+pub(crate) fn terminal_reads_utf8() -> bool {
     if cfg!(test) {
         if let Some(reads_utf8) = TERMINAL_READS_UTF8_IN_THIS_THREAD.with(std::cell::Cell::get) {
             return reads_utf8;

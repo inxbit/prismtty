@@ -100,8 +100,9 @@ examples that preserve only the token shape needed to reproduce the issue.
   does not.
 - In a UTF-8 locale an isolated invalid raw byte in ordinary text, a byte
   from 80 to 9F that is not part of a UTF-8 character, is text in every mode,
-  as it is on a terminal that reads UTF-8: it opens and ends no control, and
-  `--sanitize` and `--strip-ansi` keep it and the ordinary text after it. A
+  as it is on a terminal that reads UTF-8: it opens and ends no control. It
+  is kept by default; `--sanitize` and `--strip-ansi` keep the ordinary text
+  after it and write the byte itself as U+FFFD (see below). A
   byte from that range inside an ESC, CSI or string control that is already
   open belongs to that control and may be removed with it, and the usual
   buffering of a trailing token or of a character cut off at the end of a
@@ -111,8 +112,10 @@ examples that preserve only the token shape needed to reproduce the issue.
   one is withheld.
 - A terminal that reads 8-bit bytes behind a UTF-8 locale runs such a byte as
   a C1 control. There a raw `9D` opens an OSC string, an OSC 52 clipboard
-  write included, that both `--sanitize` and `--strip-ansi` let through, and
-  a raw `9B` opens a CSI. Keep the locale and the terminal in step.
+  write included, and a raw `9B` opens a CSI; by default PrismTTY writes
+  them as they came. `--sanitize` and `--strip-ansi` write them as U+FFFD,
+  but a `9D` inside a character, such as the last byte of U+201D, still
+  passes both (below). Keep the locale and the terminal in step.
 - The answer does not change during a run. A program that takes the terminal
   out of UTF-8 with `ESC % @` or DEC private mode 42 and then sends raw C1
   bytes is still read as above: PrismTTY takes no color from a raw `9B`
@@ -246,12 +249,15 @@ examples that preserve only the token shape needed to reproduce the issue.
   written whatever stands in front, since those bytes have often gone out
   with an earlier read, so after an image or a title over 16 KiB, 8-bit text
   such as Latin-1 starts with `?` when its first byte is one from 80 to BF.
+  Under `--sanitize` and `--strip-ansi` that byte is then written as U+FFFD
+  (below).
   Whether a string behind a run of cut-off
   controls is dropped with the run depends on where the reads fall, and so
   does this `?`. The library's `StreamingHighlighter` reads output as
   outside a UTF-8 locale and writes no such `?`, unless the program has
   called `prismtty::cli::run` in a UTF-8 locale, which sets the answer for
-  the whole process. When working against
+  the whole process. It replaces no bytes that are not UTF-8 in either
+  case. When working against
   untrusted remote devices, `--sanitize` strips string-type
   escapes (window title, OSC 52 clipboard, DCS/SOS/PM/APC payloads) from
   program output while leaving colors and cursor control intact. That
@@ -270,8 +276,9 @@ examples that preserve only the token shape needed to reproduce the issue.
   control passes both flags in any locale, even when one of its bytes is
   `90`, `98`, `9D`, `9E` or `9F`, and a terminal that reads 8-bit bytes
   instead reads that byte as a control: the last byte of U+201D (`E2 80 9D`)
-  is `9D`, the start of an OSC string there. A character cut off at the end
-  of the output (`F0 9D`) is passed as it is too. So on a terminal that reads
+  is `9D`, the start of an OSC string there. Outside a UTF-8 locale a
+  character cut off at the end of the output (`F0 9D`) is passed as it is
+  too; in one, both flags write it as U+FFFD. So on a terminal that reads
   8-bit bytes, whatever the locale, these flags do not keep every string
   control from reaching it. In a UTF-8 locale, when a filter processes the
   bytes it drops a `C2` that begins no character, so a removal cannot join a
@@ -279,19 +286,39 @@ examples that preserve only the token shape needed to reproduce the issue.
   after another character cut short and the byte after the control is one
   from 80 to BF, it writes `?` in front of that byte, also when the three
   come in different reads, so `E2 80`, a removed control and `AE` do not
-  become the right-to-left override U+202E. In a UTF-8 locale, other byte
-  sequences that are not well-formed UTF-8, such as an overlong form, pass
-  both flags as they are. A terminal that decodes UTF-8 as the Unicode
-  standard requires shows a replacement character for them; a terminal whose
-  decoder accepts malformed sequences can read a control character out of
-  one, and these flags do not guard such a terminal. The library's
-  `strip_ansi` and
+  become the right-to-left override U+202E. In a UTF-8 locale both flags write
+  the program's output as well-formed UTF-8: each byte that neither starts a
+  character nor continues the one before it, and each cut-off start of a
+  character (1 to 3 bytes), is written as one U+FFFD (`EF BF BD`), as the Rust
+  standard library's lossy decoding does: `80 80 80` gives three. A rule that
+  colors part of a cut-off start splits it, and each part is written as one
+  U+FFFD. That covers
+  an overlong form such as `C0 9B`, a surrogate, a byte from 80 to BF that
+  follows no lead byte, text in an 8-bit encoding such as Latin-1, and binary
+  data; those bytes cannot be recovered from the output. No byte of
+  well-formed UTF-8 is replaced, and the program's output holds no malformed
+  sequence for a terminal whose decoder accepts them to read a control
+  character out of. A character cut off at the end of one write is held, 3
+  bytes at most: it is written whole once the next bytes complete it, and as
+  U+FFFD once a byte that cannot complete it follows or the output ends. When
+  PrismTTY stops before the end of the output, on an error or a signal that
+  ends it, those held bytes can be lost. Outside a UTF-8 locale, for example
+  with `LC_ALL=C`, both flags write bytes from A0 to FF in ordinary text as
+  they came, so Latin-1 text keeps its characters; bytes from 80 to 9F are C1
+  controls there, as described above, so neither flag keeps binary data whole
+  in either locale. All of this holds for the program's output taken alone.
+  `--local-echo` echoes typed input as it reads it, with no hold for a cut
+  character, and these flags do not touch that echo. What is written apart
+  from the program's output (that echo, the terminal's own echo of typed keys
+  in stdin mode, warnings on stderr) can come at any place in the program's
+  output; a U+FFFD that stands for a cut-off start at the end of one write
+  appears with the program's next write. The library's `strip_ansi` and
   `strip_string_escapes` read the bytes as outside a UTF-8 locale, unless
   `prismtty::cli::run` was called in a UTF-8 locale, as above: they drop no
-  lone `C2` and write no such `?`. In a UTF-8
-  locale a `C2` cut off by the end of the output is written by the stream as
-  it is, and the next byte another program writes can complete it;
-  `profiles test`, which filters its whole fixture at once, drops it.
+  lone `C2`, write no such `?` and replace no bytes. In a UTF-8 locale a `C2`
+  cut off by the end of the output is written by the stream as U+FFFD, so no
+  byte another program writes can complete it; `profiles test`, which filters
+  its whole fixture at once, drops it.
 - The filters work on the bytes of one PrismTTY process and promise nothing
   about what another process writes to the same terminal before or after it.
   Up to 1.6.9, on a terminal, an unfinished control at the end of input that
