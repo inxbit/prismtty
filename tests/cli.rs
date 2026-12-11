@@ -4053,8 +4053,8 @@ fn closed_stdout_exits_quietly_with_sigpipe_status() {
 // Under either filter in a UTF-8 locale, `profiles test` writes a fixture
 // that is one cut-off character as one U+FFFD at its end, and flushes it
 // before it exits: a closed stdout gives the SIGPIPE status, not success.
-// stdout has no reader anywhere and stderr is a file, so nothing made here
-// can be kept open elsewhere.
+// stdout has no reader anywhere and stderr is a file, so no child of another
+// test can keep this test waiting.
 #[cfg(unix)]
 #[test]
 fn closed_stdout_ends_profiles_test_when_the_last_u_fffd_is_all_it_writes() {
