@@ -2,6 +2,21 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Release and QA
+
+- When files failed to download in the Linux archive step, apt could print
+  "Tried to start delayed item ..., but failed" hundreds of thousands of
+  times: 701,281 lines of the 1.6.14 release run's 137 MB log. apt 2.4, in
+  the build image, can do that when a file that was retried before comes
+  back to the front of its queue while ten other files are handed to its
+  https method; in that run, a file whose retries ran out and that was tried
+  once more at the same URL, which the other pocket also lists. apt no
+  longer stops at ten files handed to its https method, so the method may
+  send 11 requests at once where it sent at most 10. apt's retries, their
+  delays and the time limits are unchanged. No product behavior changed.
+
 ## 1.7.0 - 2026-12-11
 
 ### Changed

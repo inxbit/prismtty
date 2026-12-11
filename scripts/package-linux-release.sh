@@ -99,11 +99,21 @@ deb https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT} jammy main
 deb https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT} jammy-updates main
 deb https://snapshot.ubuntu.com/ubuntu/${SNAPSHOT} jammy-security main
 SOURCES
+# apt hands its https method at most Max-Pipeline-Depth files at a time, 10
+# unless set. apt 2.4 can queue a file that was retried before again with its
+# old retry time, ahead of files already handed over; in the CI logs, a file
+# whose retries ran out and that was tried once more at the same URL, which
+# the other pocket also lists. If 10 are out then, apt cannot hand it over,
+# and it writes "Tried to start delayed item" in a loop that does not wait,
+# until one of them ends. A limit above the files of any download here lets
+# it hand such a file over at once. The https method may then send up to 11
+# requests at once, by its own Pipeline-Depth of 10, where it sent at most 10.
 apt_options=(
   -o Acquire::https::CaInfo=/host/ca-certificates.crt
   -o Acquire::Retries=3
   -o Acquire::http::Timeout=30
   -o Acquire::https::Timeout=30
+  -o Acquire::Max-Pipeline-Depth=1000
 )
 export DEBIAN_FRONTEND=noninteractive
 # Without --error-on=any a pocket whose list could not be fetched is a
