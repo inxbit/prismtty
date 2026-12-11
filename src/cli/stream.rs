@@ -2713,6 +2713,12 @@ mod tests {
 
     /// As [`stream_writes_over_a_pipe`]; with `quiet`, the source is quiet
     /// for the holdback whenever the read loop asks.
+    ///
+    /// A command that another test starts while the pipe is open can hold a
+    /// copy of its write end: until its exec, or, when it starts between
+    /// `pipe()` and the close-on-exec flag, for its whole life and that of
+    /// the commands it starts. The pipe that this test closes then does not
+    /// read as closed, so the run is made again on a new pipe.
     fn stream_writes_over_a_pipe_quiet(
         profile: &str,
         reads: &[&[u8]],
@@ -2720,6 +2726,26 @@ mod tests {
         interactive: bool,
         quiet: bool,
     ) -> Vec<Vec<u8>> {
+        for _ in 0..100 {
+            if let Some(writes) =
+                stream_writes_over_one_pipe(profile, reads, waiting, interactive, quiet)
+            {
+                return writes;
+            }
+        }
+        panic!("the write end of every pipe read as held elsewhere, or the poll failed");
+    }
+
+    /// One run of [`stream_writes_over_a_pipe_quiet`], or `None` when the
+    /// pipe was closed for the last read and another process still held its
+    /// write end once that read was read, or the poll that checks it failed.
+    fn stream_writes_over_one_pipe(
+        profile: &str,
+        reads: &[&[u8]],
+        waiting: &[bool],
+        interactive: bool,
+        quiet: bool,
+    ) -> Option<Vec<Vec<u8>>> {
         use std::cell::{Cell, RefCell};
         use std::io::{Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -2732,6 +2758,7 @@ mod tests {
             pipe: Option<std::fs::File>,
             source: std::fs::File,
             made: Rc<Cell<usize>>,
+            held_elsewhere: Rc<Cell<bool>>,
         }
         impl Read for PipeReads {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
@@ -2754,6 +2781,23 @@ mod tests {
                     self.pipe = None;
                 }
                 self.source.read_exact(&mut buf[..len])?;
+                if ahead == self.reads.len() {
+                    // Every byte is read and the write end is closed here, so
+                    // the pipe reads as ready, at its end, unless another
+                    // process still holds a write end. Once it reads so, no
+                    // write end is left anywhere to copy, so it reads so for
+                    // the stream too.
+                    let mut end = nix::libc::pollfd {
+                        fd: self.source.as_raw_fd(),
+                        events: nix::libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `end` is one valid, initialized entry; `poll`
+                    // only reads `fd`/`events` and writes `revents`. The zero
+                    // timeout makes it nonblocking.
+                    let ready = unsafe { nix::libc::poll(&mut end, 1, 0) };
+                    self.held_elsewhere.set(ready <= 0);
+                }
                 Ok(len)
             }
         }
@@ -2771,8 +2815,8 @@ mod tests {
         let mut fds = [0; 2];
         // SAFETY: `fds` has room for the two descriptors `pipe` writes, and
         // each of them is owned by exactly one `OwnedFd` from here on. They
-        // are closed on exec, so a child that another test starts does not
-        // keep the pipe open.
+        // are closed on exec, but a command that another test starts can
+        // still hold a copy (see `stream_writes_over_a_pipe_quiet`).
         let (source, pipe) = unsafe {
             assert_eq!(nix::libc::pipe(fds.as_mut_ptr()), 0, "pipe");
             for fd in fds {
@@ -2804,6 +2848,7 @@ mod tests {
             holdback: Some(std::sync::Arc::new(move || quiet)),
         };
         let made = Rc::new(Cell::new(0));
+        let held_elsewhere = Rc::new(Cell::new(false));
         let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
         let reader = PipeReads {
             reads: reads.iter().map(|read| read.to_vec()).collect(),
@@ -2812,13 +2857,14 @@ mod tests {
             pipe: Some(std::fs::File::from(pipe)),
             source: std::fs::File::from(source),
             made: made.clone(),
+            held_elsewhere: held_elsewhere.clone(),
         };
         let mut writer = Writes(writes.clone(), made);
         let trace = super::IoTrace::open(None).expect("no-op trace");
         let prepared = super::prepare_session(&options, interactive).expect("session prepares");
         super::highlight_stream(reader, &mut writer, prepared, input, None, trace, None)
             .expect("highlight_stream succeeds");
-        writes.take()
+        (!held_elsewhere.get()).then(|| writes.take())
     }
 
     /// The cuts of `line` into two reads, with the second already waiting
