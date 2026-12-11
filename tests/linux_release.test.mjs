@@ -503,6 +503,7 @@ test('a package list that fails to download fails the update', () => {
 // last line logs "the rest of the build" when the script gets past the install.
 // With `fetchCrates`, the script goes on through `cargo fetch` before that
 // line, and a stand-in cargo fails its first `cargoFailures` tries.
+// `aptArguments` holds every argument of each apt-get call, options included.
 //
 // Time is a number in a file. The stand-in date reads it; the stand-in sleep
 // adds what it was asked to wait, and returns at once, so no test waits. Each
@@ -554,7 +555,8 @@ fi
 echo $(( $(cat clock) + seconds )) > clock
 exit "$status"`,
       sleep: 'echo "sleep $*" >> calls.log\necho $(( $(cat clock) + $1 )) > clock',
-      'apt-get': `while [[ "$1" == -o ]]; do shift 2; done
+      'apt-get': `echo "$*" >> apt-arguments.log
+while [[ "$1" == -o ]]; do shift 2; done
 echo "apt-get $*" >> calls.log
 case "$1" in
   update) failures="$FAKE_UPDATE_FAILURES"; seconds=($FAKE_UPDATE_SECONDS) ;;
@@ -614,6 +616,7 @@ fi`,
       stdout: result.stdout,
       stderr: result.stderr,
       calls: lines('calls.log'),
+      aptArguments: lines('apt-arguments.log'),
       starts: lines('starts.log').map(Number),
       elapsed: Number(read(`${directory}/clock`)) - startTime,
     };
@@ -878,6 +881,25 @@ test('an install that fails after the downloads fails the build and is not retri
     download,
     download.replace(' --download-only', ''),
   ]);
+});
+
+test('apt does not stop at ten files handed to its https method', () => {
+  // apt 2.4, in the build image, hands its https method at most
+  // Acquire::Max-Pipeline-Depth files at a time, 10 unless set. It can queue
+  // a file that was retried before again with its old retry time, ahead of
+  // files already handed over; in the 1.6.14 release run, a file whose
+  // retries ran out and that was tried once more at the same URL, which the
+  // other pocket also lists. With 10 out then, apt cannot hand it over and
+  // writes "Tried to start delayed item" in a loop that does not wait, until
+  // one of them ends. That run printed 701,281 such lines. Its download plan
+  // held 57 packages.
+  const result = installPackages({ updateFailures: 1, installFailures: 1 });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.aptArguments.length, 5);
+  for (const call of result.aptArguments) {
+    const limit = call.match(/(?:^| )-o Acquire::Max-Pipeline-Depth=(\d+) /);
+    assert.ok(limit && Number(limit[1]) > 57, call);
+  }
 });
 
 // A program that answers the smoke test's three questions the way a healthy
