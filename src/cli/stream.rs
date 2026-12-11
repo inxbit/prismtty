@@ -2714,11 +2714,11 @@ mod tests {
     /// As [`stream_writes_over_a_pipe`]; with `quiet`, the source is quiet
     /// for the holdback whenever the read loop asks.
     ///
-    /// A command that another test starts while the pipe is open holds a
-    /// copy of its write end: until its exec, or for its whole life when it
-    /// starts between `pipe()` and the close-on-exec flag. The pipe that this
-    /// test closes then does not read as closed, so the run is made again on
-    /// a new pipe.
+    /// A command that another test starts while the pipe is open can hold a
+    /// copy of its write end: until its exec, or, when it starts between
+    /// `pipe()` and the close-on-exec flag, for its whole life and that of
+    /// the commands it starts. The pipe that this test closes then does not
+    /// read as closed, so the run is made again on a new pipe.
     fn stream_writes_over_a_pipe_quiet(
         profile: &str,
         reads: &[&[u8]],
@@ -2733,12 +2733,12 @@ mod tests {
                 return writes;
             }
         }
-        panic!("another process held the write end of every pipe");
+        panic!("the write end of every pipe read as held elsewhere, or the poll failed");
     }
 
     /// One run of [`stream_writes_over_a_pipe_quiet`], or `None` when the
     /// pipe was closed for the last read and another process still held its
-    /// write end once that read was read.
+    /// write end once that read was read, or the poll that checks it failed.
     fn stream_writes_over_one_pipe(
         profile: &str,
         reads: &[&[u8]],
@@ -2784,9 +2784,9 @@ mod tests {
                 if ahead == self.reads.len() {
                     // Every byte is read and the write end is closed here, so
                     // the pipe reads as ready, at its end, unless another
-                    // process still holds a write end. No process can take a
-                    // new copy of it now, so a pipe that reads as closed here
-                    // reads so for the stream too.
+                    // process still holds a write end. Once it reads so, no
+                    // write end is left anywhere to copy, so it reads so for
+                    // the stream too.
                     let mut end = nix::libc::pollfd {
                         fd: self.source.as_raw_fd(),
                         events: nix::libc::POLLIN,
