@@ -4053,7 +4053,8 @@ fn closed_stdout_exits_quietly_with_sigpipe_status() {
 // Under either filter in a UTF-8 locale, `profiles test` writes a fixture
 // that is one cut-off character as one U+FFFD at its end, and flushes it
 // before it exits: a closed stdout gives the SIGPIPE status, not success.
-// stderr is a file, so no pipe made here can be kept open elsewhere.
+// stdout has no reader anywhere and stderr is a file, so nothing made here
+// can be kept open elsewhere.
 #[cfg(unix)]
 #[test]
 fn closed_stdout_ends_profiles_test_when_the_last_u_fffd_is_all_it_writes() {
@@ -4078,6 +4079,44 @@ fn closed_stdout_ends_profiles_test_when_the_last_u_fffd_is_all_it_writes() {
             .args(["profiles", "test", "generic", "--"])
             .arg(&fixture)
             .stdin(Stdio::null())
+            .stdout(output_with_no_reader())
+            .stderr(fs::File::create(&stderr_path).expect("stderr file creates"))
+            .status()
+            .expect("command runs");
+        let stderr = fs::read_to_string(&stderr_path).expect("stderr reads");
+        assert_eq!(
+            status.code(),
+            Some(141),
+            "{flag} exited {status:?}; stderr: {stderr:?}"
+        );
+        assert!(stderr.is_empty(), "{flag} wrote to stderr: {stderr:?}");
+    }
+}
+
+// The same for the stream: reading a file on stdin, the U+FFFD that ends
+// the output is flushed before prismtty exits.
+#[cfg(unix)]
+#[test]
+fn closed_stdout_ends_the_stream_when_the_last_u_fffd_is_all_it_writes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let input = temp.path().join("input");
+    fs::write(&input, b"\xf0\x9d").expect("input writes");
+    let empty_config = temp.path().join("empty.yml");
+    fs::write(&empty_config, "rules: []\n").expect("config writes");
+    let stderr_path = temp.path().join("stderr");
+
+    for flag in ["--sanitize", "--strip-ansi"] {
+        let status = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+            .env_remove("LC_CTYPE")
+            .env_remove("LANG")
+            .env("LC_ALL", "en_US.UTF-8")
+            .arg(flag)
+            .arg("--config")
+            .arg(&empty_config)
+            .stdin(fs::File::open(&input).expect("input opens"))
             .stdout(output_with_no_reader())
             .stderr(fs::File::create(&stderr_path).expect("stderr file creates"))
             .status()
@@ -5056,7 +5095,8 @@ fn unfinished_last_line_reaches_the_output_before_its_rule_message() {
 
 // Under either filter in a UTF-8 locale, a last line cut off in a character
 // ends in U+FFFD, and that U+FFFD too comes before the line's rule message.
-// stdin is a file as well, so no pipe made here can be kept open elsewhere.
+// stdout and stderr share one file, and stdin is a file too, so no pipe made
+// here can be kept open elsewhere.
 #[test]
 fn the_u_fffd_that_ends_the_last_line_comes_before_its_rule_message() {
     let temp = tempfile::tempdir().expect("tempdir");
