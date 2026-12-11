@@ -30,6 +30,7 @@ use super::profile_selection::{
 };
 use super::runtime::ReloadWatcher;
 use super::trace::IoTrace;
+use super::well_formed::WellFormedUtf8;
 
 const AUTO_DETECT_SAMPLE_LIMIT: usize = 64 * 1024;
 /// New output after which startup detection reruns even without a line end or
@@ -98,7 +99,9 @@ fn is_provisional_eof_idle(error: &io::Error) -> bool {
 ///   suffix of this (a heuristic for genuine input echo). The match is byte
 ///   equality, not provenance: in the rare case bulk program output coincides
 ///   with the user's exact type-ahead a program token may surface, but only the
-///   child's own output bytes are ever emitted, never `recent_input`.
+///   child's own output bytes are ever emitted (under `--sanitize` or
+///   `--strip-ansi` in a UTF-8 locale, U+FFFD in place of those that are not
+///   UTF-8), never `recent_input`.
 pub(super) struct InputSource {
     pub(super) interactive: bool,
     pub(super) pty_fd: Option<RawFd>,
@@ -550,6 +553,8 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
 ) -> Result<(), CliError> {
     let mut session = prepared.session;
     let options = session.options;
+    let mut well_formed = WellFormedUtf8::new(writer, options.sanitize || options.strip_ansi);
+    let writer = &mut well_formed;
     let terminal: &dyn TerminalProbe = match input.terminal.as_deref() {
         Some(terminal) => terminal,
         None => &NoTerminal,
@@ -801,6 +806,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         session.push(writer, &trace, &AnsiChunk::new(trailing))?;
     }
     session.finish(writer, &trace)?;
+    writer.end_of_input()?;
     // A last line with no newline is matched only now.
     report_rule_messages(&mut session, writer, &trace, &input)?;
     writer.flush()?;
@@ -1589,7 +1595,9 @@ fn prepare_chunk(
 /// buffering must not strand the last token: a keystroke or pasted line echoes
 /// back and then the child goes idle, so the token would otherwise stay hidden
 /// until the next byte. Three independent triggers surface it; the flush only
-/// ever emits the child's own buffered output bytes, never `recent_input`:
+/// ever emits the child's own buffered output bytes (under `--sanitize` or
+/// `--strip-ansi` in a UTF-8 locale, U+FFFD in place of those that are not
+/// UTF-8), never `recent_input`:
 ///
 /// 1. Echo-suffix: the buffered token is a byte-for-byte suffix of recently
 ///    forwarded input ([`consume_echo_suffix`], after ignoring a trailing
@@ -1614,8 +1622,9 @@ fn prepare_chunk(
 ///    treatment of `recent_input` as trigger 2.
 ///
 /// Screen safety does not rely on any of these heuristics: the session only emits
-/// the child's own output bytes, never `recent_input`, so a non-echoed secret is
-/// never drawn (it produces no buffered token).
+/// the child's own output bytes (or U+FFFD in their place, as above), never
+/// `recent_input`, so a non-echoed secret is never drawn (it produces no
+/// buffered token).
 ///
 /// A tail none of these match is program output and stays buffered, but only
 /// for [`PROGRAM_OUTPUT_HOLDBACK`]: the read loop draws it once the source has
@@ -4102,6 +4111,639 @@ mod tests {
         }
         output.extend(streaming.finish());
         output
+    }
+
+    /// What the read loop of `highlight_stream` does next in the pass oracle.
+    #[derive(Clone, Debug)]
+    enum OracleStep {
+        /// A read, and whether the source has more output waiting after it.
+        Read(Vec<u8>, bool),
+        EchoFlush,
+        OverlayClose,
+        HeldTailFlush,
+        HighlighterSwitch,
+    }
+
+    /// Runs `steps` through the per-read filter and the highlighter the way
+    /// `highlight_stream` does, and returns each write the highlighter makes,
+    /// the end of input included, with the step that made it.
+    fn oracle_writes(
+        (strip_existing_ansi, sanitize): (bool, bool),
+        interactive: bool,
+        highlighters: [&crate::highlight::Highlighter; 2],
+        steps: &[OracleStep],
+    ) -> Vec<(&'static str, Vec<u8>)> {
+        let highlighter = highlighters[0].clone();
+        let mut streaming = if interactive {
+            crate::highlight::StreamingHighlighter::new_interactive(highlighter)
+        } else {
+            crate::highlight::StreamingHighlighter::new(highlighter)
+        };
+        let mut state = super::ChunkFilterState::default();
+        let mut writes = Vec::new();
+        let mut switched = false;
+        for step in steps {
+            match step {
+                OracleStep::Read(read, waits) => {
+                    let chunk =
+                        super::prepare_chunk(read, strip_existing_ansi, sanitize, &mut state);
+                    streaming.set_read_ends_mid_sequence(!state.carry.is_empty());
+                    if streaming.wants_terminal_size(&chunk) {
+                        streaming.set_terminal_size(24, 80);
+                    }
+                    streaming.set_output_waits(*waits);
+                    writes.push(("read", streaming.push_chunk(&chunk)));
+                }
+                OracleStep::EchoFlush => {
+                    writes.push(("echo flush", streaming.flush_buffered_echo()))
+                }
+                OracleStep::OverlayClose => {
+                    writes.push(("overlay close", streaming.close_interactive_overlay()));
+                }
+                OracleStep::HeldTailFlush => {
+                    if streaming.holds_tail() {
+                        writes.push(("held-tail flush", streaming.flush_held_tail()));
+                    }
+                }
+                OracleStep::HighlighterSwitch => {
+                    switched = !switched;
+                    streaming.replace_highlighter(highlighters[usize::from(switched)].clone());
+                }
+            }
+        }
+        // Mirrors the end of `highlight_stream`.
+        if !state.carry.is_empty() {
+            let trailing = if super::is_incomplete_utf8_prefix(&state.carry) {
+                std::mem::take(&mut state.carry)
+            } else if strip_existing_ansi {
+                super::strip_ansi(&state.carry)
+            } else {
+                super::strip_string_escapes(&state.carry)
+            };
+            writes.push((
+                "carry at the end",
+                streaming.push_chunk(&super::AnsiChunk::new(trailing)),
+            ));
+        }
+        writes.push(("finish", streaming.finish()));
+        writes
+    }
+
+    /// No rules, or rules that color a continuation byte on its own, whole
+    /// characters of two and three bytes, and words.
+    fn oracle_highlighter(rules: bool) -> crate::highlight::Highlighter {
+        let yaml = if rules {
+            "rules:\n- regex: 'up|x|show'\n  color: f#ff0000\n- regex: '52'\n  color: b#0000ff\n\
+             - regex: '\\xa4'\n  color: f#00ff00\n- regex: '\\x9b'\n  color: f#00ff00\n\
+             - regex: '[\u{f6}\u{fc}\u{e9}]'\n  color: f#0000ff\n\
+             - regex: '\u{276f}|\u{2192}'\n  color: f#ffff00\n"
+        } else {
+            "rules: []\n"
+        };
+        let config = crate::config::PrismConfig::from_chromaterm_yaml(yaml).expect("config loads");
+        crate::highlight::Highlighter::from_config(config).expect("highlighter compiles")
+    }
+
+    const ORACLE_VALID: &[&[u8]] = &[
+        b"x",
+        b"up",
+        b" ",
+        b"% ",
+        b"R1# ",
+        b"host$ ",
+        b"show ",
+        b"\r\n",
+        b"\n",
+        b"\r",
+        b"\x08",
+        b"52;c;QUJD\x07",
+        b"2J",
+        "\u{e9}".as_bytes(),
+        "\u{f6}".as_bytes(),
+        "\u{fc}".as_bytes(),
+        "\u{a9}".as_bytes(),
+        "\u{202e}".as_bytes(),
+        "\u{201d}".as_bytes(),
+        "\u{201b}".as_bytes(),
+        "\u{1f600}".as_bytes(),
+        "\u{10ffff}".as_bytes(),
+        "\u{d7ff}".as_bytes(),
+        "\u{9d}".as_bytes(),
+        "\u{9b}31m".as_bytes(),
+        "\u{276f} ".as_bytes(),
+        "\u{2570}\u{2500}\u{25cb} ".as_bytes(),
+        "\u{279c} ".as_bytes(),
+        "\u{3bb} ".as_bytes(),
+        "user@h:~ \u{276f} ".as_bytes(),
+        "caf\u{e9} ".as_bytes(),
+        "\u{2192}".as_bytes(),
+        b"\x1b",
+        b"\x1b[",
+        b"\x1b[4m",
+        b"\x1b[0m",
+        b"\x1b[31m",
+        b"\x1b[1;",
+        b"\x1b]0;t",
+        b"\x07",
+        b"\x1b\\",
+        b"\x1bP",
+        b"\x1b(B",
+        b"\x1b[?1049h",
+        b"\x1b[?1049l",
+        b"\x1bc",
+        b"\x1b[H",
+        b"\x1b[2J",
+        b"\x1b[K",
+        b"\x1b[1C",
+        b"\x1b[3D",
+        b"\x1b]0;t\x07",
+        b"\x1b]0;\xc3\xa9t\x07",
+        b"\x1bktitle\x1b\\",
+        b"\x1b[38;5;2m",
+        b"\x1b[?2004l",
+        b"\x18",
+        b"\x1b7",
+        b"\x1b8",
+        b"\xc2\x9b4m",
+        b"\xc2\x9d0;t\xc2\x9c",
+    ];
+
+    const ORACLE_ILL_FORMED: &[&[u8]] = &[
+        b"\xc2",
+        b"\xc3",
+        b"\xdf",
+        b"\xe2",
+        b"\xe2\x80",
+        b"\xe0",
+        b"\xe0\xa0",
+        b"\xe0\x80",
+        b"\xed\x9f",
+        b"\xed\xa0",
+        b"\xf0",
+        b"\xf0\x9f",
+        b"\xf0\x9f\x98",
+        b"\xf4\x8f\xbf",
+        b"\xf4\x90",
+        b"\xf5",
+        b"\xff",
+        b"\xc0\x9b",
+        b"\xc0",
+        b"\xc1\x9d",
+        b"\xe0\x80\x9b",
+        b"\xf0\x80\x80\x9b",
+        b"\x80",
+        b"\x9b",
+        b"\x9d",
+        b"\xae",
+        b"\xa9",
+        b"\xbf",
+        b"\x9c",
+        b"\x90",
+        b"\xa4",
+        b"\xe9",
+        b"\xe9t\xe9",
+    ];
+
+    /// Leads that a prompt shape cuts off, and what follows them later.
+    const ORACLE_LEADS: &[&[u8]] = &[
+        b"\xc2",
+        b"\xc3",
+        b"\xdf",
+        b"\xe2",
+        b"\xe2\x80",
+        b"\xe0",
+        b"\xe0\xa0",
+        b"\xed\x9f",
+        b"\xf0",
+        b"\xf0\x9f",
+        b"\xf0\x9f\x98",
+        b"\xf4\x8f\xbf",
+        b"\xef\xbf",
+    ];
+    const ORACLE_CONTINUATIONS: &[&[u8]] = &[
+        b"\x80",
+        b"\x9b2J",
+        b"\x9d52;c;QUJD\x07",
+        b"\xae",
+        b"\xa9",
+        b"\xbf",
+        b"\x9c",
+        b"\x90",
+        b"\x80\xae",
+        b"\x9f\x98\x80",
+    ];
+    const ORACLE_SGRS: &[&[u8]] = &[
+        b"\x1b[4m",
+        b"\x1b[1m",
+        b"\x1b[0m",
+        b"\x1b[31m",
+        b"\x1b[m",
+        b"\x1b[7m",
+        b"\x1b[24m",
+        b"\x1b[38;5;2m",
+        b"\xc2\x9b4m",
+    ];
+    const ORACLE_BETWEEN: &[&[u8]] = &[
+        b"",
+        b"",
+        b"",
+        b"\x1b[1C",
+        b"\x1b[?25l",
+        b"\x1b]0;t\x07",
+        b"\x08",
+        b"\x1b[K",
+        b"\x1b(B",
+        b"\x07",
+    ];
+
+    fn pick(rng: &mut XorShift, table: &[&'static [u8]]) -> &'static [u8] {
+        table[rng.below(table.len())]
+    }
+
+    /// A prompt, then a lead byte and its continuation with SGRs and other
+    /// controls between them.
+    fn oracle_prompt_input(rng: &mut XorShift) -> Vec<u8> {
+        let mut input = Vec::new();
+        for _ in 0..rng.below(2) {
+            input.extend_from_slice(pick(
+                rng,
+                &[
+                    b"output line\r\n",
+                    b"\x1b[?1049h\x1b[?1049l",
+                    b"R1#",
+                    b"\r",
+                    b"\x1b[H\x1b[2J",
+                ],
+            ));
+        }
+        let prompt = pick(
+            rng,
+            &[
+                b"% ",
+                b"R1# ",
+                b"host$ ",
+                b"router> ",
+                b"user@h:~$ ",
+                b"R1#",
+                "\u{276f} ".as_bytes(),
+            ],
+        );
+        input.extend_from_slice(prompt);
+        if rng.below(100) < 50 {
+            input.extend_from_slice(pick(rng, &[b"show ", b"x", b"\x1b[31mshow\x1b[0m "]));
+        }
+        input.extend_from_slice(pick(rng, ORACLE_LEADS));
+        for _ in 0..1 + rng.below(3) {
+            input.extend_from_slice(pick(rng, ORACLE_BETWEEN));
+            input.extend_from_slice(pick(rng, ORACLE_SGRS));
+        }
+        input.extend_from_slice(pick(rng, ORACLE_BETWEEN));
+        input.extend_from_slice(pick(rng, ORACLE_CONTINUATIONS));
+        input.extend_from_slice(pick(
+            rng,
+            &[b"\n", b"\r\n", b"", b"x\r\nR1# ", b" up\r\n% "],
+        ));
+        input
+    }
+
+    /// A control longer than the carry the filters keep (16 KiB).
+    fn oracle_big_piece(rng: &mut XorShift, input: &mut Vec<u8>) {
+        match rng.below(3) {
+            0 => {
+                input.extend_from_slice(b"\x1b]0;");
+                input.extend(std::iter::repeat_n(b'A', 16_400 + rng.below(1200)));
+                input.extend_from_slice(pick(rng, &[b"\x07", b"\x1b\\", b"\xc2\x9c", b"\x18"]));
+            }
+            1 => input.extend(b"\x1b[1;".repeat(4_100 + rng.below(200))),
+            _ => {
+                input.extend(b"\x1b[1;".repeat(3_000 + rng.below(1200)));
+                input.extend_from_slice(b"\x1b]0;");
+                input.extend(std::iter::repeat_n(b'A', 100 + rng.below(9000)));
+                input.extend_from_slice(b"\x07");
+            }
+        }
+    }
+
+    fn oracle_input(rng: &mut XorShift, valid_only: bool, big: bool) -> Vec<u8> {
+        if !valid_only && !big && rng.below(100) < 30 {
+            return oracle_prompt_input(rng);
+        }
+        let mut input = Vec::new();
+        if big {
+            input.extend_from_slice(pick(rng, ORACLE_LEADS));
+            oracle_big_piece(rng, &mut input);
+            input.extend_from_slice(pick(rng, ORACLE_CONTINUATIONS));
+        }
+        for _ in 0..1 + rng.below(16) {
+            if !valid_only && rng.below(100) < 35 {
+                input.extend_from_slice(pick(rng, ORACLE_ILL_FORMED));
+            } else {
+                input.extend_from_slice(pick(rng, ORACLE_VALID));
+            }
+        }
+        input
+    }
+
+    /// Cuts `input` into reads (none, at every byte, at a fixed size, or at
+    /// random places) with random drains after them.
+    fn oracle_steps(rng: &mut XorShift, input: &[u8]) -> Vec<OracleStep> {
+        let mut cuts: Vec<usize> = Vec::new();
+        match rng.below(4) {
+            0 => {}
+            1 if input.len() < 200 => cuts.extend(1..input.len()),
+            2 => {
+                let size = if input.len() > 4000 {
+                    [1024, 8192, 3000, 7][rng.below(4)]
+                } else {
+                    [1, 2, 3, 5][rng.below(4)]
+                };
+                cuts.extend((size..input.len()).step_by(size));
+            }
+            _ => {
+                for _ in 0..1 + rng.below(6) {
+                    cuts.push(rng.below(input.len() + 1));
+                }
+            }
+        }
+        cuts.sort_unstable();
+        cuts.dedup();
+        let mut steps = Vec::new();
+        let mut from = 0;
+        for at in cuts.into_iter().chain([input.len()]) {
+            if at <= from {
+                continue;
+            }
+            steps.push(OracleStep::Read(
+                input[from..at].to_vec(),
+                rng.below(100) < 50,
+            ));
+            from = at;
+            if rng.below(100) < 30 {
+                steps.push(OracleStep::EchoFlush);
+            }
+            if rng.below(100) < 40 {
+                steps.push(OracleStep::OverlayClose);
+            }
+            if rng.below(100) < 30 {
+                steps.push(OracleStep::HeldTailFlush);
+            }
+            if rng.below(100) < 10 {
+                steps.push(OracleStep::HighlighterSwitch);
+            }
+        }
+        steps
+    }
+
+    // Under --sanitize, --strip-ansi or both in a UTF-8 locale, the program's
+    // output is the lossy decoding of what the highlighter writes, however
+    // the reads fall and whatever drains come between them: well-formed
+    // output passes as it is, and the pass never holds more than 3 bytes.
+    // How often a write continues bytes the pass holds is printed, not
+    // asserted: the pass is there to join them when it happens. So are the
+    // step whose write left each hold and the step whose write ended it: a
+    // hold ends when the highlighter writes the byte after the held ones,
+    // with a read or a drain, or at `finish` and the end of input. Only a
+    // hold that `finish` left lasts to the end of input: before that, the
+    // byte after the held ones is still in the highlighter or the carry.
+    #[test]
+    fn filtered_output_is_the_lossy_decoding_of_the_highlighter_output() {
+        use std::io::Write as _;
+
+        let highlighters = [oracle_highlighter(false), oracle_highlighter(true)];
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let mut rng = XorShift(0x5eed_0089);
+        let (mut runs, mut held_then_written, mut continued) = (0, 0, 0);
+        let mut holds = std::collections::BTreeMap::new();
+        // 1,000 cases, 6,000 runs, to keep a debug build under 10 s.
+        for case in 0..1_000 {
+            let input = oracle_input(&mut rng, case % 3 == 0, case % 50 == 49);
+            let steps = oracle_steps(&mut rng, &input);
+            for flags in [(false, true), (true, false), (true, true)] {
+                for interactive in [false, true] {
+                    let rules = rng.below(100) < 60;
+                    let ordered = if rules {
+                        [&highlighters[1], &highlighters[0]]
+                    } else {
+                        [&highlighters[0], &highlighters[1]]
+                    };
+                    let writes = oracle_writes(flags, interactive, ordered, &steps);
+                    let mut output = Vec::new();
+                    let mut pass = super::WellFormedUtf8::new(&mut output, true);
+                    let mut held = Vec::new();
+                    let mut held_after = "";
+                    for (step, write) in writes.iter().filter(|(_, write)| !write.is_empty()) {
+                        if !held.is_empty() {
+                            *holds.entry((held_after, *step)).or_insert(0) += 1;
+                            held_then_written += 1;
+                            held.push(write[0]);
+                            if std::str::from_utf8(&held)
+                                .map_or_else(|error| error.error_len().is_none(), |_| true)
+                            {
+                                continued += 1;
+                            }
+                        }
+                        pass.write_all(write).expect("write");
+                        held = pass.held().to_vec();
+                        held_after = step;
+                        assert!(held.len() <= 3, "holds {held:02x?}");
+                    }
+                    if !held.is_empty() {
+                        *holds.entry((held_after, "end of input")).or_insert(0) += 1;
+                        assert_eq!(
+                            held_after, "finish",
+                            "{flags:?} interactive {interactive} rules {rules}, {input:02x?} \
+                             in {steps:?}: {held:02x?} held to the end"
+                        );
+                    }
+                    pass.end_of_input().expect("end of input");
+                    let written: Vec<u8> = writes
+                        .iter()
+                        .flat_map(|(_, write)| write)
+                        .copied()
+                        .collect();
+                    assert!(
+                        output == String::from_utf8_lossy(&written).as_bytes(),
+                        "{flags:?} interactive {interactive} rules {rules}, {input:02x?} \
+                         in {steps:?}:\n{output:02x?}\nis not the lossy decoding of\n{written:02x?}"
+                    );
+                    if std::str::from_utf8(&input).is_ok() {
+                        assert!(
+                            output == written,
+                            "{flags:?} interactive {interactive} rules {rules}, {input:02x?} \
+                             in {steps:?}:\n{output:02x?}\n{written:02x?}"
+                        );
+                    }
+                    runs += 1;
+                }
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        eprintln!(
+            "{runs} runs: a write followed held bytes {held_then_written} times and continued them {continued} times; \
+             holds (left by, ended by) {holds:?}"
+        );
+    }
+
+    /// One step of a script for `highlight_stream`: a read, or a quiet time
+    /// that ends the wait for the bytes that complete a held-back tail.
+    #[derive(Clone, Copy)]
+    enum Scripted {
+        Read(&'static [u8]),
+        Quiet,
+    }
+
+    /// Output written to memory that the script can look at while it runs.
+    #[derive(Clone, Default)]
+    struct SharedOutput(std::sync::Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for SharedOutput {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("output").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    type ScriptState = std::sync::Arc<Mutex<(std::collections::VecDeque<Scripted>, Vec<Vec<u8>>)>>;
+
+    /// Runs `script` through `highlight_stream`, interactive, under the flags
+    /// in a UTF-8 locale. Returns the output as it was when each step was
+    /// taken (each read, the read that finds the end, and each quiet time the
+    /// loop waits out), and the whole output.
+    fn written_at_each_step(
+        script: &[Scripted],
+        (strip_ansi, sanitize): (bool, bool),
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        struct ScriptedReader {
+            state: ScriptState,
+            output: SharedOutput,
+        }
+
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let mut state = self.state.lock().expect("script");
+                let written = self.output.0.lock().expect("output").clone();
+                state.1.push(written);
+                loop {
+                    match state.0.pop_front() {
+                        Some(Scripted::Read(bytes)) => {
+                            buf[..bytes.len()].copy_from_slice(bytes);
+                            return Ok(bytes.len());
+                        }
+                        Some(Scripted::Quiet) => {}
+                        None => return Ok(0),
+                    }
+                }
+            }
+        }
+
+        let mut config = tempfile::NamedTempFile::new().expect("temp config");
+        std::io::Write::write_all(&mut config, b"rules: []\n").expect("write temp config");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            config: Some(config.path().to_path_buf()),
+            strip_ansi,
+            sanitize,
+            ..Default::default()
+        };
+        let session = super::HighlightSession::new(
+            &options,
+            crate::profiles::ProfileStore::builtin(),
+            true,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds");
+        let state: ScriptState = std::sync::Arc::default();
+        state.lock().expect("script").0.extend(script);
+        let output = SharedOutput::default();
+        let holdback = {
+            let (state, output) = (std::sync::Arc::clone(&state), output.clone());
+            move || {
+                let mut state = state.lock().expect("script");
+                if !matches!(state.0.front(), Some(Scripted::Quiet)) {
+                    return false;
+                }
+                state.0.pop_front();
+                let written = output.0.lock().expect("output").clone();
+                state.1.push(written);
+                true
+            }
+        };
+        let input = super::InputSource {
+            interactive: true,
+            pty_fd: None,
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(holdback)),
+        };
+        let reader = ScriptedReader {
+            state: std::sync::Arc::clone(&state),
+            output: output.clone(),
+        };
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let result = super::highlight_stream(
+            reader,
+            &mut output.clone(),
+            super::PreparedSession { session },
+            input,
+            None,
+            super::IoTrace::open(None).expect("no-op trace"),
+            None,
+        );
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        result.expect("highlight_stream succeeds");
+        let at_steps = std::mem::take(&mut state.lock().expect("script").1);
+        let written = output.0.lock().expect("output").clone();
+        (at_steps, written)
+    }
+
+    const FILTERS: [(bool, bool); 3] = [(false, true), (true, false), (true, true)];
+
+    // `x E9` then `t`: by the quiet time the highlighter has written `x E9`
+    // and holds back `t`. The pass has written `x` and holds `E9`, and
+    // writes U+FFFD in front of `t` when the quiet time draws `t`, not
+    // before.
+    #[test]
+    fn a_lead_byte_the_next_write_does_not_continue_is_written_with_that_write() {
+        use Scripted::{Quiet, Read};
+        for filters in FILTERS {
+            let (at_steps, written) =
+                written_at_each_step(&[Read(b"x\xe9"), Read(b"t"), Quiet], filters);
+            assert_eq!(
+                at_steps,
+                [&b""[..], b"", b"x", b"x\xef\xbf\xbdt"],
+                "{filters:?}"
+            );
+            assert_eq!(written, b"x\xef\xbf\xbdt", "{filters:?}");
+        }
+    }
+
+    // A character cut in two reads is joined by the read loop and written
+    // once, whole.
+    #[test]
+    fn a_character_cut_in_two_reads_is_written_once_and_whole() {
+        use Scripted::Read;
+        for filters in FILTERS {
+            let (_, written) = written_at_each_step(&[Read(b"\xc3"), Read(b"\xa9")], filters);
+            assert_eq!(written, "\u{e9}".as_bytes(), "{filters:?}");
+        }
+    }
+
+    // A character cut off by the end of the output is written as one
+    // U+FFFD, last.
+    #[test]
+    fn a_character_cut_off_by_the_end_is_written_as_one_u_fffd_last() {
+        use Scripted::Read;
+        for filters in FILTERS {
+            let (_, written) = written_at_each_step(&[Read(b"a\xf0\x9d")], filters);
+            assert_eq!(written, b"a\xef\xbf\xbd", "{filters:?}");
+        }
     }
 
     // GNU screen and tmux read `ESC k title ST` as the window title. With

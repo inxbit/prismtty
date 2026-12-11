@@ -5327,7 +5327,7 @@ fn sync_pty_size(
 /// thing that keeps it out of the child, does nothing when /proc is missing.
 /// macOS has no pipe2, so the flag is set afterwards; the only fork is the
 /// spawn on this same thread, so no child can inherit the ends in between.
-fn pipe_fds() -> io::Result<(RawFd, RawFd)> {
+pub(super) fn pipe_fds() -> io::Result<(RawFd, RawFd)> {
     let mut fds = [0; 2];
     // SAFETY: `fds` is a valid array of two c_int that pipe fills on success.
     if unsafe { libc::pipe(fds.as_mut_ptr()) } != 0 {

@@ -487,10 +487,17 @@ Important options:
   string escapes from program output while preserving normal CSI/SGR styling.
   It assumes a terminal that really reads UTF-8 when the locale variables
   name UTF-8; PrismTTY infers that from their text and checks nothing. There
-  an isolated invalid raw byte from 80 to 9F in ordinary text is kept as
-  text, and a terminal that reads 8-bit bytes runs it as a C1 control, so
-  `--sanitize` and `--strip-ansi` let raw C1 controls, an OSC 52 opened by
-  `9D` included, through to it. On a terminal `--sanitize` does not
+  an isolated invalid raw byte from 80 to 9F in ordinary text is text, and
+  `--sanitize` and `--strip-ansi` write the program's output as well-formed
+  UTF-8: each byte that neither starts a character nor continues the one
+  before it, such a byte included, and each cut-off start of a character
+  becomes one U+FFFD, as the Rust standard library's lossy decoding does
+  (`80 80 80` gives three). Latin-1 text and binary data written so cannot
+  be recovered from the output. Outside a UTF-8 locale, such as with
+  `LC_ALL=C`, Latin-1 text keeps its bytes from A0 to FF; bytes from 80 to 9F
+  are C1 controls there. A terminal that reads 8-bit bytes still runs the
+  `9D` inside a character such as U+201D as a C1 control. On a terminal
+  `--sanitize` does not
   neutralize every incomplete control at the end of input, and it promises
   nothing about what another process writes to the same terminal. See
   SECURITY.md.

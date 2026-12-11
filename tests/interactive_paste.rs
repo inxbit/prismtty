@@ -1779,33 +1779,37 @@ const EIGHT_BIT_LOCALES_ON_A_PTY: &[&[(&str, &str)]] = &[
 
 /// On a terminal the rule is the pipe's: in a UTF-8 locale an isolated
 /// invalid raw byte in ordinary text is text, by default and under
-/// `--sanitize`, and the text after it is highlighted; outside one it opens
-/// the string an 8-bit terminal reads, which hides the rest. `--sanitize`
-/// drops the ESC in front of a raw byte either way, so no OSC 52 reaches the
-/// terminal.
+/// `--sanitize`, and the text after it is highlighted; `--sanitize` writes
+/// the byte as U+FFFD. Outside one it opens the string an 8-bit terminal
+/// reads, which hides the rest. `--sanitize` drops the ESC in front of a raw
+/// byte either way, so no OSC 52 reaches the terminal.
 #[test]
 fn a_stray_raw_c1_byte_reaches_a_terminal_as_the_locale_reads_it() {
     const UP: &[u8] = b"\x1b[38;2;0;255;0mup";
     for how in [OnPty::Stdout, OnPty::Wrapped] {
         // Wrapped, the child's output can fall into reads in any way, so
         // nothing there is highlighted and the bytes pass as they came.
-        let (stav, after_byte, next): (_, &[u8], &[u8]) = match how {
+        let (stav, rest_of_line, next): (_, &[u8], &[u8]) = match how {
             OnPty::Stdout => (
                 "Stav: dr\\236\\355, rest of line up\\nnext up\\n",
-                &[b"Stav: dr\x9e\xed, rest of line ".as_slice(), UP].concat(),
+                &[b", rest of line ".as_slice(), UP].concat(),
                 &[b"next ".as_slice(), UP].concat(),
             ),
             OnPty::Wrapped => (
                 "Stav: dr\\236\\355, rest of line\\nnext\\n",
-                b"Stav: dr\x9e\xed, rest of line\r\nnext\r\n",
+                b", rest of line\r\nnext\r\n",
                 b"next",
             ),
         };
-        for flags in [&[][..], &["--sanitize"][..]] {
+        for (flags, stray) in [
+            (&[][..], b"\x9e\xed".as_slice()),
+            (&["--sanitize"][..], b"\xef\xbf\xbd\xef\xbf\xbd"),
+        ] {
+            let after_byte = [b"Stav: dr".as_slice(), stray, rest_of_line].concat();
             for locale in UTF8_LOCALES_ON_A_PTY {
                 let out = printf_on_a_pty(how, locale, flags, stav);
                 assert!(
-                    contains_bytes(&out, after_byte) && contains_bytes(&out, next),
+                    contains_bytes(&out, &after_byte) && contains_bytes(&out, next),
                     "{how:?} {flags:?} {locale:?}: {:?}",
                     String::from_utf8_lossy(&out)
                 );
@@ -1820,7 +1824,10 @@ fn a_stray_raw_c1_byte_reaches_a_terminal_as_the_locale_reads_it() {
             }
         }
         for (locales, expected) in [
-            (UTF8_LOCALES_ON_A_PTY, b"A\x9d]52;c;QUJD\x07B".as_slice()),
+            (
+                UTF8_LOCALES_ON_A_PTY,
+                b"A\xef\xbf\xbd]52;c;QUJD\x07B".as_slice(),
+            ),
             (EIGHT_BIT_LOCALES_ON_A_PTY, b"AB".as_slice()),
         ] {
             for locale in locales {
@@ -1836,6 +1843,45 @@ fn a_stray_raw_c1_byte_reaches_a_terminal_as_the_locale_reads_it() {
                     String::from_utf8_lossy(&out)
                 );
             }
+        }
+    }
+}
+
+/// A character cut off by the end of a program's output is written as one
+/// U+FFFD under `--sanitize` and `--strip-ansi` in a UTF-8 locale, on a
+/// terminal as on a pipe, also when the program runs on prismtty's own PTY.
+/// In an 8-bit locale, or with neither flag, its bytes are written as they
+/// came.
+#[test]
+fn a_character_cut_off_by_the_end_of_the_output_is_one_u_fffd_on_a_terminal() {
+    let cut = "a\\360\\235";
+    for how in [OnPty::Stdout, OnPty::Wrapped] {
+        for flags in [
+            &["--sanitize"][..],
+            &["--strip-ansi"][..],
+            &["--sanitize", "--strip-ansi"][..],
+        ] {
+            for locale in UTF8_LOCALES_ON_A_PTY {
+                let out = printf_on_a_pty(how, locale, flags, cut);
+                assert!(
+                    out.ends_with(b"a\xef\xbf\xbd") && !contains_bytes(&out, b"\xf0"),
+                    "{how:?} {flags:?} {locale:?}: {out:02x?}"
+                );
+            }
+            for locale in EIGHT_BIT_LOCALES_ON_A_PTY {
+                let out = printf_on_a_pty(how, locale, flags, cut);
+                assert!(
+                    out.ends_with(b"a\xf0\x9d"),
+                    "{how:?} {flags:?} {locale:?}: {out:02x?}"
+                );
+            }
+        }
+        for locale in UTF8_LOCALES_ON_A_PTY {
+            let out = printf_on_a_pty(how, locale, &[], cut);
+            assert!(
+                out.ends_with(b"a\xf0\x9d"),
+                "{how:?} {locale:?}: {out:02x?}"
+            );
         }
     }
 }
@@ -1866,8 +1912,9 @@ fn a_prompt_holding_a_raw_c1_byte_is_read_as_the_terminal_shows_it() {
 /// On a terminal `--sanitize` ends an unfinished control at the end of input
 /// also after prompt-like text, where 1.6.9 wrote it as it came, still open
 /// for whatever writes to the terminal next. In a UTF-8 locale `9D X` is
-/// text, and the ESC after it is written as `^`, as at the end of any other
-/// output. In an 8-bit locale the raw OSC is dropped and nothing is left open.
+/// text, the `9D` written as U+FFFD, and the ESC after it is written as `^`,
+/// as at the end of any other output. In an 8-bit locale the raw OSC is
+/// dropped and nothing is left open.
 #[test]
 fn sanitize_on_a_terminal_ends_an_unfinished_escape_after_prompt_text() {
     let tail = "user@host $ \\235X\\033";
@@ -1875,7 +1922,7 @@ fn sanitize_on_a_terminal_ends_an_unfinished_escape_after_prompt_text() {
         for locale in UTF8_LOCALES_ON_A_PTY {
             let out = printf_on_a_pty(how, locale, &["--sanitize"], tail);
             assert!(
-                out.ends_with(b"user@host $ \x9dX^"),
+                out.ends_with(b"user@host $ \xef\xbf\xbdX^"),
                 "{how:?} {locale:?}: {:?}",
                 String::from_utf8_lossy(&out)
             );
