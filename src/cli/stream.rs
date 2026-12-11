@@ -4746,6 +4746,79 @@ mod tests {
         }
     }
 
+    // An error from writing that last U+FFFD ends the stream with that
+    // error, though the flush after it would succeed.
+    #[test]
+    fn an_error_from_writing_the_last_u_fffd_is_returned() {
+        /// Takes every write but one that carries U+FFFD, which fails, and
+        /// every flush.
+        struct FailsAtUFffd(Vec<u8>);
+
+        impl std::io::Write for FailsAtUFffd {
+            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                if bytes.windows(3).any(|window| window == b"\xef\xbf\xbd") {
+                    return Err(std::io::Error::other("no room for U+FFFD"));
+                }
+                self.0.extend_from_slice(bytes);
+                Ok(bytes.len())
+            }
+
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut config = tempfile::NamedTempFile::new().expect("temp config");
+        std::io::Write::write_all(&mut config, b"rules: []\n").expect("write temp config");
+        for (strip_ansi, sanitize) in FILTERS {
+            let options = crate::cli::args::Options {
+                profiles: vec!["generic".to_string()],
+                no_auto_detect: true,
+                no_dynamic_profile: true,
+                config: Some(config.path().to_path_buf()),
+                strip_ansi,
+                sanitize,
+                ..Default::default()
+            };
+            let session = super::HighlightSession::new(
+                &options,
+                crate::profiles::ProfileStore::builtin(),
+                false,
+                vec!["generic".to_string()],
+            )
+            .expect("session builds");
+            let input = super::InputSource {
+                interactive: false,
+                pty_fd: None,
+                idle_fd: None,
+                recent_input: None,
+                terminal: None,
+                holdback: None,
+            };
+            let mut writer = FailsAtUFffd(Vec::new());
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(true)));
+            let result = super::highlight_stream(
+                &b"a\xf0\x9d"[..],
+                &mut writer,
+                super::PreparedSession { session },
+                input,
+                None,
+                super::IoTrace::open(None).expect("no-op trace"),
+                None,
+            );
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+            let filters = (strip_ansi, sanitize);
+            match result {
+                Err(super::CliError::Io(error)) => {
+                    assert_eq!(error.to_string(), "no room for U+FFFD", "{filters:?}");
+                }
+                other => panic!("{filters:?}: {other:?}"),
+            }
+            assert_eq!(writer.0, b"a", "{filters:?}");
+        }
+    }
+
     // GNU screen and tmux read `ESC k title ST` as the window title. With
     // --sanitize it is removed like the other title strings, wherever the
     // reads fall; without it the bytes pass through untouched.

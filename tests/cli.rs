@@ -4050,6 +4050,48 @@ fn closed_stdout_exits_quietly_with_sigpipe_status() {
     }
 }
 
+// Under either filter in a UTF-8 locale, `profiles test` writes a fixture
+// that is one cut-off character as one U+FFFD at its end, and flushes it
+// before it exits: a closed stdout gives the SIGPIPE status, not success.
+// stderr is a file, so no pipe made here can be kept open elsewhere.
+#[cfg(unix)]
+#[test]
+fn closed_stdout_ends_profiles_test_when_the_last_u_fffd_is_all_it_writes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let fixture = temp.path().join("fixture");
+    fs::write(&fixture, b"\xf0\x9d").expect("fixture writes");
+    let empty_config = temp.path().join("empty.yml");
+    fs::write(&empty_config, "rules: []\n").expect("config writes");
+    let stderr_path = temp.path().join("stderr");
+
+    for flag in ["--sanitize", "--strip-ansi"] {
+        let status = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+            .env_remove("LC_CTYPE")
+            .env_remove("LANG")
+            .env("LC_ALL", "en_US.UTF-8")
+            .arg(flag)
+            .arg("--config")
+            .arg(&empty_config)
+            .args(["profiles", "test", "generic", "--"])
+            .arg(&fixture)
+            .stdin(Stdio::null())
+            .stdout(output_with_no_reader())
+            .stderr(fs::File::create(&stderr_path).expect("stderr file creates"))
+            .status()
+            .expect("command runs");
+        let stderr = fs::read_to_string(&stderr_path).expect("stderr reads");
+        assert_eq!(
+            status.code(),
+            Some(141),
+            "{flag} exited {status:?}; stderr: {stderr:?}"
+        );
+        assert!(stderr.is_empty(), "{flag} wrote to stderr: {stderr:?}");
+    }
+}
+
 // Diagnostics are best effort: a dead stderr must not cost the highlighted
 // output or panic the process.
 #[cfg(unix)]
@@ -5010,6 +5052,60 @@ fn unfinished_last_line_reaches_the_output_before_its_rule_message() {
         "{}",
         String::from_utf8_lossy(&combined)
     );
+}
+
+// Under either filter in a UTF-8 locale, a last line cut off in a character
+// ends in U+FFFD, and that U+FFFD too comes before the line's rule message.
+// stdin is a file as well, so no pipe made here can be kept open elsewhere.
+#[test]
+fn the_u_fffd_that_ends_the_last_line_comes_before_its_rule_message() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let config = temp.path().join("rules.yml");
+    fs::write(
+        &config,
+        "rules:\n  - description: runaway rule\n    regex: '^(a+)+$'\n    color: bold\n",
+    )
+    .expect("config writes");
+    let line = format!("{}b", "a".repeat(40));
+    let input = temp.path().join("input");
+    fs::write(&input, [line.as_bytes(), b"\xf0\x9d"].concat()).expect("input writes");
+    let expected = [
+        line.as_bytes(),
+        b"\xef\xbf\xbdprismtty: rule 'runaway rule' stopped after a bounded regex match error",
+    ]
+    .concat();
+
+    for flag in ["--sanitize", "--strip-ansi"] {
+        let combined_path = temp.path().join("combined");
+        let stdout = fs::File::create(&combined_path).expect("combined file creates");
+        let stderr = stdout.try_clone().expect("combined file clones");
+        let status = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+            .arg(flag)
+            .arg("-c")
+            .arg(&config)
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+            .env_remove("LC_CTYPE")
+            .env_remove("LANG")
+            .env("LC_ALL", "en_US.UTF-8")
+            .stdin(fs::File::open(&input).expect("input opens"))
+            .stdout(Stdio::from(stdout))
+            .stderr(Stdio::from(stderr))
+            .status()
+            .expect("prismtty runs");
+        let combined = fs::read(&combined_path).expect("combined output reads");
+        assert!(
+            status.success(),
+            "{flag}: {}",
+            String::from_utf8_lossy(&combined)
+        );
+        assert!(
+            combined.starts_with(&expected),
+            "{flag}: {}",
+            String::from_utf8_lossy(&combined)
+        );
+    }
 }
 
 /// What one error case gave: whether stderr is under 1,000 bytes and names
