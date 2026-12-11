@@ -27,7 +27,7 @@ The mechanism a neighbor could not truthfully copy is the combination:
 
 1. **One wrapped shell follows the device context.** A typed remote-jump command (ssh, mosh, telnet, screen, cu, minicom, picocom) arms a switch; the next login banner or prompt pushes the matching vendor profile onto a bounded stack (8 deep), locked so ordinary output cannot churn it; close markers ("Connection to X closed", "Connection closed by foreign host", "logout", screen/minicom/picocom exits) pop back to the previous profile. Failed connection attempts neither push nor pop.
 2. **Network-first, clean-room built-in profiles** with data-driven vendor detection.
-3. **Prompt-echo-aware interactive rendering**: Tab / `?` completion and history-recall redraws stay visible; only the child's own bytes are ever emitted (ADR 0001).
+3. **Prompt-echo-aware interactive rendering**: Tab / `?` completion and history-recall redraws stay visible; only the child's own bytes are ever emitted, or U+FFFD in place of those that are not UTF-8 under `--sanitize` or `--strip-ansi` in a UTF-8 locale (ADR 0001).
 4. **ChromaTerm-compatible**: reads existing `~/.chromaterm.yml`, ships `ct`, accepts `--pcre`.
 5. **Hardened for hostile remote output**: opt-in `--sanitize`, per-rule PCRE2 match and depth limits, bounded buffers.
 

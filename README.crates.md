@@ -492,7 +492,9 @@ Important options:
   UTF-8: each byte that neither starts a character nor continues the one
   before it, such a byte included, and each cut-off start of a character
   becomes one U+FFFD, as the Rust standard library's lossy decoding does
-  (`80 80 80` gives three). Latin-1 text and binary data written so cannot
+  (`80 80 80` gives three; a rule that colors part of a cut-off start splits
+  it, and each part becomes one U+FFFD). Latin-1 text and binary data written
+  so cannot
   be recovered from the output. Outside a UTF-8 locale, such as with
   `LC_ALL=C`, Latin-1 text keeps its bytes from A0 to FF; bytes from 80 to 9F
   are C1 controls there. A terminal that reads 8-bit bytes still runs the

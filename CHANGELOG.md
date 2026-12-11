@@ -12,7 +12,9 @@ All notable changes to PrismTTY are documented here.
   neither starts a character nor continues the one before it, and each
   cut-off start of a character (1 to 3 bytes), is written as one U+FFFD
   (`EF BF BD`), as the Rust standard library's lossy decoding does:
-  `80 80 80` gives three. This covers overlong forms such as `C0 9B`,
+  `80 80 80` gives three. A rule that colors part of a cut-off start splits
+  it, and each part is written as one U+FFFD. This covers overlong forms
+  such as `C0 9B`,
   surrogates, a byte from 80 to BF that follows no lead byte (a raw `9B` or
   `9D` included, which 1.6.0 to 1.6.14 kept as text), and bytes that are not
   UTF-8 at all, such as Latin-1 text and binary data. Before, both flags

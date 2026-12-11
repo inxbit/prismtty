@@ -290,7 +290,9 @@ examples that preserve only the token shape needed to reproduce the issue.
   the program's output as well-formed UTF-8: each byte that neither starts a
   character nor continues the one before it, and each cut-off start of a
   character (1 to 3 bytes), is written as one U+FFFD (`EF BF BD`), as the Rust
-  standard library's lossy decoding does: `80 80 80` gives three. That covers
+  standard library's lossy decoding does: `80 80 80` gives three. A rule that
+  colors part of a cut-off start splits it, and each part is written as one
+  U+FFFD. That covers
   an overlong form such as `C0 9B`, a surrogate, a byte from 80 to BF that
   follows no lead byte, text in an 8-bit encoding such as Latin-1, and binary
   data; those bytes cannot be recovered from the output. No byte of
@@ -308,8 +310,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   `--local-echo` echoes typed input as it reads it, with no hold for a cut
   character, and these flags do not touch that echo. What is written apart
   from the program's output (that echo, the terminal's own echo of typed keys
-  in stdin mode, warnings on stderr) can come between two of the program's
-  writes; a U+FFFD that stands for a cut-off start at the end of one write
+  in stdin mode, warnings on stderr) can come at any place in the program's
+  output; a U+FFFD that stands for a cut-off start at the end of one write
   appears with the program's next write. The library's `strip_ansi` and
   `strip_string_escapes` read the bytes as outside a UTF-8 locale, unless
   `prismtty::cli::run` was called in a UTF-8 locale, as above: they drop no

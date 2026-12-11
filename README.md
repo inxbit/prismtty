@@ -309,7 +309,8 @@ echo, including zsh prompts that use decorative Unicode prompt markers such as
 character, such as a Latin-1 `é` (byte `E9`), is held: the byte is shown when
 more output arrives or the output ends. Under `--sanitize` or `--strip-ansi`
 in a UTF-8 locale it is written as U+FFFD when the output after it does not
-complete a character or the output ends.
+complete a character (a lone `C2` is dropped there, as before) or the output
+ends.
 
 A read can end in the middle of a word or an address. PrismTTY holds back
 such a tail, at most 512 bytes, so that it is colored as one with the read
@@ -541,7 +542,9 @@ Important options:
   program's output as well-formed UTF-8: each byte that neither starts a
   character nor continues the one before it, such a byte included, and each
   cut-off start of a character becomes one U+FFFD, as the Rust standard
-  library's lossy decoding does (`80 80 80` gives three). Latin-1 text and
+  library's lossy decoding does (`80 80 80` gives three; a rule that colors
+  part of a cut-off start splits it, and each part becomes one U+FFFD).
+  Latin-1 text and
   binary data written so cannot be recovered from the output. Outside a
   UTF-8 locale, such as with `LC_ALL=C`, Latin-1 text keeps its bytes from
   A0 to FF; bytes from 80 to 9F are C1 controls there. A terminal that reads
