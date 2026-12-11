@@ -291,8 +291,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   character nor continues the one before it, and each cut-off start of a
   character (1 to 3 bytes), is written as one U+FFFD (`EF BF BD`), as the Rust
   standard library's lossy decoding does: `80 80 80` gives three. A rule that
-  colors part of a cut-off start splits it, and each part is written as one
-  U+FFFD. That covers
+  colors part of a cut-off start splits it: the bytes before the first split
+  are written as one U+FFFD, and each byte after it as one more. That covers
   an overlong form such as `C0 9B`, a surrogate, a byte from 80 to BF that
   follows no lead byte, text in an 8-bit encoding such as Latin-1, and binary
   data; those bytes cannot be recovered from the output. No byte of
