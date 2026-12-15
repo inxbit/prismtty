@@ -1812,6 +1812,81 @@ fn a_run_dropped_whole_at_the_carry_limit_joins_no_character_across_it() {
     }
 }
 
+// `ESC O T` shifts the visible `T`. Right in front of a run of cut-off
+// controls, with a `C2` that the run's first control cuts off between them,
+// it is written when the run passes the 16 KiB limit of the carry: only the
+// run, the `C2` with it, is dropped up to its last control. The run ends
+// with the third 8192-byte read, and `z LF` comes with the next.
+#[test]
+fn a_complete_control_in_front_of_a_long_run_is_not_dropped_with_it() {
+    let front = b"p".repeat(4571);
+    let run = b"\x1b(\xe2\x80".repeat(5000);
+    let input = [&front, b"a\x1bOT\xc2".as_slice(), &run, b"z\n"].concat();
+    assert_eq!(input.len() - 2, 3 * 8192);
+    let cases: [(&str, &[&str], &[u8]); 6] = [
+        ("en_US.UTF-8", &[], b"a\x1bOT\x1b(\xe2\x80z\n"),
+        (
+            "en_US.UTF-8",
+            &["--sanitize"],
+            b"a\x1bOT\x1b(\xef\xbf\xbdz\n",
+        ),
+        ("en_US.UTF-8", &["--strip-ansi"], b"aT\xef\xbf\xbdz\n"),
+        ("C", &[], b"a\x1bOT\x1b(\xe2\x80z\n"),
+        ("C", &["--sanitize"], b"a\x1bOT\x1b(\xe2\x80z\n"),
+        ("C", &["--strip-ansi"], b"aT\xe2z\n"),
+    ];
+    for (locale, args, end) in cases {
+        let output = stdin_mode_output(&input, args, locale);
+        assert!(
+            output == [&front, end].concat(),
+            "{locale}, {args:?}: {} bytes, ending {:02x?}",
+            output.len(),
+            &output[output.len().saturating_sub(24)..]
+        );
+    }
+    // Under the limit all of it is written.
+    let short = [b"a\x1bOT\xc2".as_slice(), &run[..4 * 4000], b"z\n"].concat();
+    for locale in ["en_US.UTF-8", "C"] {
+        assert!(
+            stdin_mode_output(&short, &[], locale) == short,
+            "{locale}: 4000 controls"
+        );
+    }
+}
+
+// In the C locale `F4 8F BF` after `ESC (` is a raw SS3 shifting `BF`, but
+// it also reads as a character cut short, so the read is not split right
+// after it: the control goes with the run, the `ESC (` that `F4` ends too,
+// and `text ` in front is written, as it was before complete controls in
+// front of a run were kept.
+#[test]
+fn text_stays_in_front_of_a_run_after_a_control_read_as_a_character_cut_short() {
+    let front = b"p".repeat(4565);
+    let run = b"\x1b(\xe2\x80".repeat(5000);
+    let input = [
+        &front,
+        b"text \x1b(\xf4\x8f\xbf\xc2".as_slice(),
+        &run,
+        b"z\n",
+    ]
+    .concat();
+    assert_eq!(input.len() - 2, 3 * 8192);
+    let cases: [(&[&str], &[u8]); 3] = [
+        (&[], b"text \x1b(\xe2\x80z\n"),
+        (&["--sanitize"], b"text \x1b(\xe2\x80z\n"),
+        (&["--strip-ansi"], b"text \xe2z\n"),
+    ];
+    for (args, end) in cases {
+        let output = stdin_mode_output(&input, args, "C");
+        assert!(
+            output == [&front, end].concat(),
+            "{args:?}: {} bytes, ending {:02x?}",
+            output.len(),
+            &output[output.len().saturating_sub(24)..]
+        );
+    }
+}
+
 // A terminal ends a string control at an ESC that does not start ST, so a
 // stray OSC introducer must not hold back or discard the output after it.
 #[test]
