@@ -76,6 +76,7 @@ jobs:
           uname -r
           ldd --version | head -1
           echo "core_pattern: $(cat /proc/sys/kernel/core_pattern)"
+          echo "suid_dumpable: $(cat /proc/sys/fs/suid_dumpable)"
           rustc -V
           nproc
 
@@ -145,6 +146,11 @@ jobs:
           done
           echo "suite: failed $fail of 3"
           echo "$fail" > suite.count
+
+      - name: Cores stored by the system (not a gate)
+        run: |
+          echo "prismtty cores: $(sudo coredumpctl list --no-pager 2>/dev/null | grep -c prismtty || true)"
+          sudo coredumpctl list --no-pager 2>&1 | tail -3 || true
 
       - name: Result
         run: |

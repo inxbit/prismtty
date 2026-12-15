@@ -3966,8 +3966,6 @@ fn call_previous_stack_fault_handler(
         if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
             return;
         }
-        #[cfg(target_os = "linux")]
-        abort_by_default_action();
         if action.sa_flags & libc::SA_SIGINFO != 0 {
             // Rust's stack-overflow action uses SA_SIGINFO | SA_ONSTACK, an
             // empty mask and no SA_RESETHAND, so direct chaining here keeps
@@ -3998,33 +3996,6 @@ fn call_previous_stack_fault_handler(
             }
         }
     });
-}
-
-/// Rust's stack-overflow handler prints its report and calls abort. With
-/// PrismTTY's action on SIGABRT, the kernel puts that signal's frame on the
-/// alternate stack below the stack fault's frame and both handlers' frames.
-/// The standard library sizes that stack as max(SIGSTKSZ, AT_MINSIGSTKSZ),
-/// 8192 bytes wherever AT_MINSIGSTKSZ is smaller; where a frame is large but
-/// still below that (AT_MINSIGSTKSZ 3632), the second frame does not fit and
-/// Linux ends the process by SIGSEGV instead. This handler has already tried
-/// the terminal restore, and a second try is all PrismTTY's action would add,
-/// so SIGABRT gets its default action back first; a disposition PrismTTY did
-/// not install is left alone. If sigaction fails, the action stays as it was.
-#[cfg(target_os = "linux")]
-fn abort_by_default_action() {
-    // SAFETY: sigaction and sigemptyset are async-signal-safe, and both
-    // action structures are valid, initialized locals for every call.
-    unsafe {
-        let mut current = mem::zeroed::<libc::sigaction>();
-        if libc::sigaction(libc::SIGABRT, std::ptr::null(), &mut current) == 0
-            && is_fatal_signal_handler(&current)
-        {
-            let mut default = mem::zeroed::<libc::sigaction>();
-            default.sa_sigaction = libc::SIG_DFL;
-            libc::sigemptyset(&mut default.sa_mask);
-            libc::sigaction(libc::SIGABRT, &default, std::ptr::null_mut());
-        }
-    }
 }
 
 fn finish_fatal_signal(signal: libc::c_int) {
@@ -6358,13 +6329,13 @@ mod tests {
     // the first one at which Rust's report is printed, and goes on for 3072
     // bytes past it. From 1024 bytes past that first size on, every size must
     // end by SIGABRT with the terminal restored. The first four may still end
-    // by SIGSEGV after the report: there abort() itself can run out of the
-    // stack, which no SIGABRT action changes, and the standard library never
-    // gives a thread a stack that small. How far that reaches depends on the
-    // Rust version's own report and abort code, so the margin is generous.
-    // When SIGABRT takes a second frame, the sizes where the report is
-    // followed by SIGSEGV span at least 2304 bytes on the processors tried,
-    // so those four sizes cannot hide them.
+    // by SIGSEGV after the report, likely because abort() itself runs out of
+    // the stack there, which no SIGABRT action changes; the standard library
+    // never gives a thread a stack that small. How far that reaches depends
+    // on the Rust version's own report and abort code, so the margin is
+    // generous. When SIGABRT takes a second frame, SIGSEGV after the report
+    // reached at least 2048 bytes past the first report in the runs measured,
+    // so those four sizes cannot hide it.
     #[cfg(target_os = "linux")]
     #[test]
     fn stack_overflow_report_ends_in_sigabrt_on_small_alternate_stacks() {
@@ -6372,6 +6343,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
 
         const REJECTED: &str = "ALTERNATE STACK REJECTED";
+        const SETUP_FAILED: &str = "ALTERNATE STACK SETUP FAILED";
         let probe = "stack_overflow_report_ends_in_sigabrt_on_small_alternate_stacks";
         if let Some(size) = probe_state(probe) {
             #[allow(unconditional_recursion)]
@@ -6386,6 +6358,13 @@ mod tests {
             let session = super::TerminalSession::start(true, false).expect("start raw session");
             println!("READY");
             std::io::stdout().flush().expect("flush READY");
+            // No core file for the many crashes of this test: a core_pattern
+            // pipe may ignore the RLIMIT_CORE of 0 that the probe runner sets.
+            // The terminal restore and Rust's report read no /proc file.
+            // SAFETY: PR_SET_DUMPABLE takes one integer argument and changes
+            // only whether this process may be dumped or traced.
+            let undumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
+            assert_eq!(undumpable, 0, "make the probe undumpable");
             let thread = std::thread::Builder::new()
                 .name("overflow-probe".to_owned())
                 .stack_size(64 * 1024)
@@ -6399,15 +6378,20 @@ mod tests {
                             std::ptr::null_mut(),
                             page + size,
                             libc::PROT_READ | libc::PROT_WRITE,
-                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
                             -1,
                             0,
                         )
                     };
-                    assert_ne!(base, libc::MAP_FAILED, "map the alternate stack");
+                    if base == libc::MAP_FAILED {
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!("{SETUP_FAILED}: map: {error}"));
+                    }
                     // SAFETY: the first page of the mapping above is the guard.
-                    let guarded = unsafe { libc::mprotect(base, page, libc::PROT_NONE) };
-                    assert_eq!(guarded, 0, "guard the alternate stack");
+                    if unsafe { libc::mprotect(base, page, libc::PROT_NONE) } != 0 {
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!("{SETUP_FAILED}: guard: {error}"));
+                    }
                     // SAFETY: stack_t is a plain C struct; the fields used are
                     // set below and the rest stay zero.
                     let mut stack = unsafe { std::mem::zeroed::<libc::stack_t>() };
@@ -6417,16 +6401,18 @@ mod tests {
                     // SAFETY: `stack` names the mapping above, and this thread
                     // is not running on an alternate stack.
                     if unsafe { libc::sigaltstack(&stack, std::ptr::null_mut()) } != 0 {
-                        return Err(std::io::Error::last_os_error());
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!("{REJECTED}: {error}"));
                     }
                     Ok(overflow(0))
                 })
                 .expect("spawn overflow thread");
-            let Ok(Err(error)) = thread.join() else {
+            let Ok(Err(line)) = thread.join() else {
                 panic!("stack-overflow probe survived");
             };
             drop(session);
-            println!("{REJECTED}: {error}");
+            println!("{line}");
+            assert!(line.starts_with(REJECTED), "{line}");
             return;
         }
 
