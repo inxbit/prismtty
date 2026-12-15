@@ -33,8 +33,12 @@ jobs:
           GH_TOKEN: ${{ secrets.DEPENDABOT_REBASE_TOKEN }}
           REPO: ${{ github.repository }}
         run: |
-          releases="$(gh pr list --repo "${REPO}" --state open --limit 100 --json title \
-            --jq '[.[] | select(.title | startswith("Release PrismTTY "))] | length')"
+          # A release pull request comes from a branch of this repository,
+          # which takes push access: a title on a fork's pull request pauses
+          # nothing.
+          releases="$(gh pr list --repo "${REPO}" --state open --limit 100 \
+            --json title,isCrossRepository \
+            --jq '[.[] | select((.title | startswith("Release PrismTTY ")) and (.isCrossRepository | not))] | length')"
           if [[ "${releases}" != "0" ]]; then
             echo "::notice::A release pull request is open; no rebases until it merges."
             exit 0
@@ -45,12 +49,16 @@ jobs:
             --json number,mergeStateStatus \
             --jq '.[] | select(.mergeStateStatus == "BEHIND") | .number')"
           for pr in ${prs}; do
-            # Skip when a rebase was already asked for after the newest commit.
+            # Skip when a rebase was already asked for after the newest commit
+            # by someone Dependabot obeys: it ignores the command from anyone
+            # without push access, so such a comment does not count.
             # $head below is a jq variable, not a shell one.
             # shellcheck disable=SC2016
             asked="$(gh pr view "${pr}" --repo "${REPO}" --json commits,comments \
               --jq '(.commits[-1].committedDate) as $head
-                | [.comments[] | select(.body == "@dependabot rebase" and .createdAt > $head)]
+                | [.comments[] | select(.body == "@dependabot rebase" and .createdAt > $head
+                    and (.authorAssociation == "OWNER" or .authorAssociation == "MEMBER"
+                      or .authorAssociation == "COLLABORATOR"))]
                 | length')"
             if [[ "${asked}" != "0" ]]; then
               echo "#${pr}: rebase already requested for this head"

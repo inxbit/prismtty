@@ -30,8 +30,11 @@ jobs:
           # A release PR merges and then its exact commit is tagged; a merge in
           # between would send the release PR back through CI. The hourly
           # rebase job arms this PR after the release, when it falls behind.
-          releases="$(gh pr list --repo "${REPO}" --state open --limit 100 --json title \
-            --jq '[.[] | select(.title | startswith("Release PrismTTY "))] | length')"
+          # Only a pull request from a branch of this repository counts, which
+          # takes push access: a title on a fork's pull request pauses nothing.
+          releases="$(gh pr list --repo "${REPO}" --state open --limit 100 \
+            --json title,isCrossRepository \
+            --jq '[.[] | select((.title | startswith("Release PrismTTY ")) and (.isCrossRepository | not))] | length')"
           if [[ "${releases}" != "0" ]]; then
             echo "::notice::A release pull request is open; not armed until it merges."
             exit 0
