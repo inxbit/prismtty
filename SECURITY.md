@@ -171,12 +171,10 @@ examples that preserve only the token shape needed to reproduce the issue.
   nothing for a cancelled control, but a C0 control inside one, such as a
   line feed after `ESC [`, is dropped with it, and so are the bytes of an
   unfinished character in the run. A run that ends in a character a read
-  cut off, with no control open behind it, is dropped whole, that character
-  too; in a UTF-8 locale a byte from 80 to BF that comes next then gets a
-  `?` in front, as after a dropped string (below). Since 1.3.11, and up to
-  1.7.1, it got none, so with a character cut short in front of the run it
-  made a character the program did not send, in every mode. When the output
-  ends inside such a run,
+  cut off, so that no control is open at its end, is dropped whole, that
+  character too; in a UTF-8 locale a byte from 80 to BF that comes next
+  then gets a `?` in front, as after a dropped string (below). When the
+  output ends inside such a run,
   the default mode and `--sanitize` write every ESC still carried of it as
   `^`, not only that of the last control: written as they are, the controls
   in front of it would be finished by that `^`. A run that ends in an open
@@ -251,7 +249,7 @@ examples that preserve only the token shape needed to reproduce the issue.
   the 16 KiB limit of the carry (above), is one from 80 to BF, which can
   only go on with a character, PrismTTY writes `?` in front of that byte:
   with the string or the run gone, that byte and a character cut short in
-  front of the string, or in front of a run dropped with it, would become
+  front of the string or of the run would become
   one character the program did not send, `E2 80` and `AE` the
   right-to-left override U+202E, `C2` and `9D` the C1 control U+009D, which
   opens an OSC. The `?` is

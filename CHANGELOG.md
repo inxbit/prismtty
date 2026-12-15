@@ -18,19 +18,20 @@ All notable changes to PrismTTY are documented here.
   read, gave the right-to-left override U+202E in every mode; `x C2`, 4096
   such controls and `E2 80`, then `9D 0;T BEL`, gave U+009D, which opens an
   OSC, without a flag. Under `--sanitize` and `--strip-ansi` no such input
-  that was tried gave a control (200 inputs). Up to 1.3.10 the text in
-  front of such a run was dropped with it, so nothing was left to join.
+  that was tried gave a control (200 inputs). In 1.3.0 and 1.3.10 the text
+  in front of such a run was dropped with it, so nothing was left to join.
   Only a device or program that sends such output on purpose reaches this.
   Now PrismTTY writes `?` in front of such a byte, as it has since 1.6.11
   after a string control dropped for its size, also when that byte comes
   with a later read: the first input gives `x`, U+FFFD, `?`, U+FFFD and `y`
   with `--sanitize` or `--strip-ansi`, and `x E2 80 ? AE y` without a flag.
   A character that a read cut at the end of such a run now shows as `?` and
-  the lone byte after it. Outside a UTF-8 locale, and when the carry stays
+  the rest of it as lone bytes (each U+FFFD with `--sanitize` or
+  `--strip-ansi`). Outside a UTF-8 locale, and when the carry stays
   under 16 KiB, the output is unchanged. Versions 1.3.11, 1.3.12, 1.3.17,
-  1.4.0, 1.5.0, 1.6.0, 1.6.9, 1.7.0 and 1.7.1 have the bug, and 1.3.0 and
-  1.3.10 do not (measured); the others were not run. The effect on a real
-  terminal was not run.
+  1.4.0, 1.5.0, 1.6.0, 1.6.9, 1.7.0 and 1.7.1 have the bug; 1.3.0 and
+  1.3.10 do not, nor does 1.0.7, which drops nothing there (measured); the
+  others were not run. The effect on a real terminal was not run.
 
 ### Release and QA
 

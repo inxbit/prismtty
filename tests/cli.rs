@@ -1771,9 +1771,9 @@ fn a_long_run_of_cut_off_controls_through_a_pty_leaks_no_part_of_a_control() {
 // locale the byte from 80 to BF that the fourth block starts with gets a `?`
 // in front, in every mode: with the run gone it would make one character with
 // the character cut short in front of the run, U+202E from `E2 80` and `AE`,
-// or U+009D, which opens an OSC, from `C2` and `9D`. Under the filters each
-// cut piece is then written as U+FFFD. Outside a UTF-8 locale no `?` is
-// written.
+// or U+009D, which opens an OSC, from `C2` and `9D`. Under the filters a cut
+// piece that is written is written as U+FFFD, and a lone `C2` is dropped.
+// Outside a UTF-8 locale no `?` is written.
 #[test]
 fn a_run_dropped_whole_at_the_carry_limit_joins_no_character_across_it() {
     let run = b"\x1b(\xe2\x80".repeat(4096);
