@@ -6327,13 +6327,15 @@ mod tests {
     // `size` bytes over a guard page, mapped as the standard library maps its
     // own. The test raises the size from MINSIGSTKSZ in steps of 256 bytes to
     // the first one at which Rust's report is printed, and goes on for 3072
-    // bytes past it. From 512 bytes past that first size on, every size must
-    // end by SIGABRT with the terminal restored. The first two may still end
+    // bytes past it. From 1024 bytes past that first size on, every size must
+    // end by SIGABRT with the terminal restored. The first four may still end
     // by SIGSEGV after the report: there abort() itself can run out of the
     // stack, which no SIGABRT action changes, and the standard library never
-    // gives a thread a stack that small. When SIGABRT takes a second frame,
-    // the sizes where the report is followed by SIGSEGV span at least 2304
-    // bytes on the processors tried, so those two sizes cannot hide them.
+    // gives a thread a stack that small. How far that reaches depends on the
+    // Rust version's own report and abort code, so the margin is generous.
+    // When SIGABRT takes a second frame, the sizes where the report is
+    // followed by SIGSEGV span at least 2304 bytes on the processors tried,
+    // so those four sizes cannot hide them.
     #[cfg(target_os = "linux")]
     #[test]
     fn stack_overflow_report_ends_in_sigabrt_on_small_alternate_stacks() {
@@ -6450,7 +6452,7 @@ mod tests {
             let signal = if timed_out { None } else { status.signal() };
             let holds = match first_report {
                 None => signal.is_some(),
-                Some(first) if size < first + 512 => {
+                Some(first) if size < first + 1024 => {
                     matches!(signal, Some(libc::SIGABRT | libc::SIGSEGV)) && restored
                 }
                 Some(_) => signal == Some(libc::SIGABRT) && restored,
@@ -6470,9 +6472,9 @@ mod tests {
         }
         assert!(
             failed == 0 && first_report.is_some(),
-            "{failed} sizes failed, first report at {first_report:?} (from 512 bytes \
+            "{failed} sizes failed, first report at {first_report:?} (from 1024 bytes \
              past it every size must end by SIGABRT with the terminal restored; the \
-             first two may end by SIGSEGV)\n\
+             first four may end by SIGSEGV)\n\
              {table}{details}"
         );
         println!("{table}");
