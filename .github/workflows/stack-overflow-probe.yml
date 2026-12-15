@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        n: [1, 2, 3, 4, 5, 6, 7, 8]
+        n: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -107,10 +107,10 @@ jobs:
           done
           echo "abort alone: failed $fail of 5"
 
-      - name: The whole unit test suite, 3 times
+      - name: The whole unit test suite, 6 times
         run: |
           fail=0
-          for i in 1 2 3; do
+          for i in 1 2 3 4 5 6; do
             if cargo test --locked --lib > out.txt 2>&1; then
               echo "suite run $i: ok"
             else
@@ -119,10 +119,10 @@ jobs:
               grep -e ' \.\.\. FAILED' -e ' left:' -e ' right:' out.txt || true
             fi
           done
-          echo "suite: failed $fail of 3"
+          echo "suite: failed $fail of 6"
           echo "$fail" > suite.count
 
       - name: Result
         run: |
-          echo "alone $(cat alone.count) of 20, suite $(cat suite.count) of 3"
+          echo "alone $(cat alone.count) of 20, suite $(cat suite.count) of 6"
           [ "$(cat alone.count)" -eq 0 ] && [ "$(cat suite.count)" -eq 0 ]
