@@ -1566,10 +1566,18 @@ fn prepare_chunk(
         // Any other control still open at the end is kept: the next read
         // may finish it, and would otherwise start in the middle of it and
         // write its rest as text. Only the run in front of it is dropped.
+        // With none open, as when the run ends in a character a read cut
+        // off, all of it is dropped. The next read then starts right after
+        // what was written before the run, so in a UTF-8 locale a byte from
+        // 80 to BF there gets a `?` in front, as after a dropped string.
         let keep = if state.oversized_string_controls.is_discarding() {
             None
         } else {
-            open_control_start(&state.carry)
+            let keep = open_control_start(&state.carry);
+            if keep.is_none() {
+                state.oversized_string_controls.dropped_whole_carry();
+            }
+            keep
         };
         state.carry.drain(..keep.unwrap_or(state.carry.len()));
     }
@@ -7752,6 +7760,209 @@ mod tests {
             }
         }
 
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // A run of controls that each cut off the one before, `ESC ( E2 80` over
+    // and over, can end in a character cut off by the end of a read. Once the
+    // carry passes 16 KiB no control is open at its end to keep, so the run
+    // is dropped whole, that character with it. The character cut short in
+    // front of the run has gone out with an earlier read, and a byte from 80
+    // to BF after the run would make one character with it that the device
+    // never sent: `E2 80` and `AE` the right-to-left override U+202E, `C2`
+    // and `9D` the C1 control U+009D, which opens an OSC. A `?` goes in front
+    // of that byte in every mode, as after a dropped string, wherever the
+    // reads fall and when it is the last byte of the input.
+    #[test]
+    fn a_run_dropped_whole_at_the_carry_limit_joins_no_character_across_it() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let links = b"\x1b(\xe2\x80".repeat(4096);
+        let mostly_ascii = [b"\x1b[1;".repeat(4100).as_slice(), b"\x1b(\xe2\x80"].concat();
+        let u202e: (&[u8], &[u8], &[u8], &[u8]) =
+            (b"\xe2\x80", b"\xaey\n", b"x\xe2\x80", b"x\xe2\x80");
+        let u009d: (&[u8], &[u8], &[u8], &[u8]) = (b"\xc2", b"\x9d0;T\x07y\n", b"x\xc2", b"x");
+
+        // The run, the character the read cuts off after it; the character
+        // cut short in front of the run, what comes next, and what is written
+        // of `x` and that character without and with a filter, which drops a
+        // lone `C2`.
+        let mut cases = Vec::new();
+        for tail in [b"\xc2".as_slice(), b"\xc3", b"\xe2", b"\xf0\x9f"] {
+            cases.push((links.as_slice(), tail, u202e));
+        }
+        cases.push((mostly_ascii.as_slice(), b"\xc2", u202e));
+        cases.push((links.as_slice(), b"\xe2\x80", u009d));
+        for (run, tail, (cut, next, preserved, filtered)) in cases {
+            let first = [b"x", cut, run, tail].concat();
+            // Each way of reading `first` ends with the read that takes the
+            // carry past its limit.
+            let mut chunkings: Vec<(Vec<&[u8]>, Vec<u8>)> = vec![
+                (vec![&first, next], next.to_vec()),
+                (first.chunks(8192).chain([next]).collect(), next.to_vec()),
+                (first.chunks(4096).chain([next]).collect(), next.to_vec()),
+                // The byte after the run is the last of the input.
+                (vec![&first, &next[..1]], next[..1].to_vec()),
+            ];
+            if run == links {
+                // Bytes one at a time near the limit: the carry passes it at
+                // the first byte of the character after the run, so the `?`
+                // goes in front of the next byte, the rest of that character.
+                let near = first.len() - 32;
+                let mut chunks: Vec<&[u8]> = first[..near].chunks(8192).collect();
+                chunks.extend(first[near..].chunks(1));
+                chunks.extend(next.chunks(1));
+                chunkings.push((chunks, [&tail[1..], next].concat()));
+            }
+            for (pipeline, front) in [
+                (ChunkPipeline::Preserve, preserved),
+                (ChunkPipeline::Sanitize, filtered),
+                (ChunkPipeline::Strip, filtered),
+            ] {
+                for (chunks, after) in &chunkings {
+                    let output = run_chunk_pipeline(chunks, pipeline);
+                    assert!(
+                        output == [front, b"?", after].concat(),
+                        "{pipeline:?}, {} reads, first {}, {cut:02x?} and {tail:02x?} around {} \
+                         bytes:\n{:02x?}",
+                        chunks.len(),
+                        chunks[0].len(),
+                        run.len(),
+                        &output[..output.len().min(48)]
+                    );
+                }
+            }
+        }
+
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // The `?` goes only in front of a byte from 80 to BF that comes first
+    // after such a run, and only in a UTF-8 locale. An empty read leaves it
+    // for the byte after; any other first byte takes it away. A drain that
+    // keeps the last control, open at the end of the carry, and a run that
+    // stays under the limit drop nothing that ends a character, and write
+    // none. A string still open at the end of the carry, under its own limit
+    // behind a run carried in front of it, is dropped through its terminator,
+    // which writes its own `?`, and no second one.
+    #[test]
+    fn a_run_dropped_whole_at_the_carry_limit_writes_no_other_question_mark() {
+        let links = |count: usize| b"\x1b(\xe2\x80".repeat(count);
+        let first = [b"x\xe2\x80".as_slice(), &links(4096), b"\xc2"].concat();
+        let pipelines = [
+            ChunkPipeline::Preserve,
+            ChunkPipeline::Sanitize,
+            ChunkPipeline::Strip,
+        ];
+        let string_behind_a_run = [
+            b"x\xe2\x80".as_slice(),
+            &b"\x1b\xe2\x9d".repeat(1700),
+            b"\x1b]52;c;",
+            &b"Q".repeat(14_000),
+            b"\x07\xaey\n",
+        ]
+        .concat();
+
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        for pipeline in pipelines {
+            let chunks: Vec<&[u8]> = string_behind_a_run.chunks(1024).collect();
+            assert_eq!(
+                run_chunk_pipeline(&chunks, pipeline),
+                b"x\xe2\x80?\xaey\n",
+                "{pipeline:?}, a string behind a run"
+            );
+            for (chunks, expected) in [
+                (
+                    vec![first.as_slice(), b"", b"\xaey\n"],
+                    b"x\xe2\x80?\xaey\n".as_slice(),
+                ),
+                (vec![&first, b"y", b"\xae\n"], b"x\xe2\x80y\xae\n"),
+                (vec![&first, b"\xc3", b"\xa9\n"], b"x\xe2\x80\xc3\xa9\n"),
+            ] {
+                let output = run_chunk_pipeline(&chunks, pipeline);
+                assert!(
+                    output == expected,
+                    "{pipeline:?}, then {:02x?}:\n{output:02x?}",
+                    &chunks[1..]
+                );
+            }
+            for chunks in [
+                // The carry passes its limit inside a run of `ESC [ 1 ;`, and
+                // the control open at its end is kept; `--sanitize` drops it
+                // with `AE y`, its end.
+                vec![
+                    [b"x\xe2\x80".as_slice(), &b"\x1b[1;".repeat(4200)].concat(),
+                    b"\xaey\n".to_vec(),
+                ],
+                // 4095 links and the character stay under the limit.
+                vec![
+                    [b"x\xe2\x80".as_slice(), &links(4095), b"\xc2"].concat(),
+                    b"\xaey\n".to_vec(),
+                ],
+            ] {
+                let chunks: Vec<&[u8]> = chunks.iter().map(Vec::as_slice).collect();
+                let output = run_chunk_pipeline(&chunks, pipeline);
+                assert!(
+                    !output.contains(&b'?') && output.ends_with(b"\n"),
+                    "{pipeline:?}, {} bytes:\n{:02x?}",
+                    chunks[0].len(),
+                    &output[output.len().saturating_sub(48)..]
+                );
+            }
+        }
+
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        for pipeline in pipelines {
+            let output = run_chunk_pipeline(&[&first, b"\xaey\n"], pipeline);
+            assert!(
+                !output.contains(&b'?') && output.ends_with(b"\xaey\n"),
+                "{pipeline:?} outside UTF-8:\n{output:02x?}"
+            );
+        }
+
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // A read that ends inside a run of controls that each end in a character
+    // the split cut off steps back over more of them than the split allows.
+    // The read is then split in front of the run, not at its start, so the
+    // text in front of the run is written with it and cannot be in the carry
+    // that its limit drops. Past the limit the run is dropped, the text not.
+    #[test]
+    fn text_in_front_of_a_run_past_the_split_cap_is_not_dropped_with_the_carry() {
+        let units = 6_000;
+        let input = [
+            b"visible\r\n".as_slice(),
+            &b"\x1b[1\xe2\x80".repeat(units),
+            b"\x1b[0m after\r\n",
+        ]
+        .concat();
+        for reads_utf8 in [true, false] {
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(reads_utf8)));
+            for size in [1024, 4096, 8192] {
+                let chunks: Vec<&[u8]> = input.chunks(size).collect();
+                for pipeline in [
+                    ChunkPipeline::Preserve,
+                    ChunkPipeline::Sanitize,
+                    ChunkPipeline::Strip,
+                ] {
+                    let output = run_chunk_pipeline(&chunks, pipeline);
+                    let written_units = output
+                        .windows(3)
+                        .filter(|window| *window == b"\x1b[1")
+                        .count();
+                    assert!(
+                        output.starts_with(b"visible\r\n")
+                            && output.ends_with(b" after\r\n")
+                            && written_units < units,
+                        "UTF-8 {reads_utf8}, {size}-byte reads, {pipeline:?}: {} bytes, \
+                         {written_units} units, starting {:02x?}",
+                        output.len(),
+                        &output[..output.len().min(16)]
+                    );
+                }
+            }
+        }
         crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
