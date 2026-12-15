@@ -32,13 +32,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.DEPENDABOT_REBASE_TOKEN }}
           REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
         run: |
-          # A release pull request comes from a branch of this repository,
-          # which takes push access: a title on a fork's pull request pauses
-          # nothing.
-          releases="$(gh pr list --repo "${REPO}" --state open --limit 100 \
-            --json title,isCrossRepository \
-            --jq '[.[] | select((.title | startswith("Release PrismTTY ")) and (.isCrossRepository | not))] | length')"
+          # Only a release pull request that the repository's owner opened
+          # counts: anyone can open one with this title, from a fork or
+          # between two branches that already exist here.
+          releases="$(gh pr list --repo "${REPO}" --state open --limit 1000 \
+            --json title,author \
+            --jq '[.[] | select((.title | startswith("Release PrismTTY ")) and .author.login == env.OWNER)] | length')"
           if [[ "${releases}" != "0" ]]; then
             echo "::notice::A release pull request is open; no rebases until it merges."
             exit 0
