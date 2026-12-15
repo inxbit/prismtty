@@ -3966,6 +3966,8 @@ fn call_previous_stack_fault_handler(
         if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
             return;
         }
+        #[cfg(target_os = "linux")]
+        abort_by_default_action();
         if action.sa_flags & libc::SA_SIGINFO != 0 {
             // Rust's stack-overflow action uses SA_SIGINFO | SA_ONSTACK, an
             // empty mask and no SA_RESETHAND, so direct chaining here keeps
@@ -3996,6 +3998,33 @@ fn call_previous_stack_fault_handler(
             }
         }
     });
+}
+
+/// Rust's stack-overflow handler prints its report and calls abort. With
+/// PrismTTY's action on SIGABRT, the kernel puts that signal's frame on the
+/// alternate stack below the stack fault's frame and both handlers' frames.
+/// The standard library sizes that stack as max(SIGSTKSZ, AT_MINSIGSTKSZ),
+/// 8192 bytes wherever AT_MINSIGSTKSZ is smaller; where a frame is large but
+/// still below that (AT_MINSIGSTKSZ 3632), the second frame does not fit and
+/// Linux ends the process by SIGSEGV instead. This handler has already tried
+/// the terminal restore, and a second try is all PrismTTY's action would add,
+/// so SIGABRT gets its default action back first; a disposition PrismTTY did
+/// not install is left alone. If sigaction fails, the action stays as it was.
+#[cfg(target_os = "linux")]
+fn abort_by_default_action() {
+    // SAFETY: sigaction and sigemptyset are async-signal-safe, and both
+    // action structures are valid, initialized locals for every call.
+    unsafe {
+        let mut current = mem::zeroed::<libc::sigaction>();
+        if libc::sigaction(libc::SIGABRT, std::ptr::null(), &mut current) == 0
+            && is_fatal_signal_handler(&current)
+        {
+            let mut default = mem::zeroed::<libc::sigaction>();
+            default.sa_sigaction = libc::SIG_DFL;
+            libc::sigemptyset(&mut default.sa_mask);
+            libc::sigaction(libc::SIGABRT, &default, std::ptr::null_mut());
+        }
+    }
 }
 
 fn finish_fatal_signal(signal: libc::c_int) {
