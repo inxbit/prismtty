@@ -1,8 +1,9 @@
 name: Stack overflow signal probe
 
-# A probe, not part of CI: it runs one test of the fatal-signal restore many
-# times on the runner image that the release workflow's Linux job uses, and
-# prints what the machine is.
+# A probe, not part of CI: it runs the stack-overflow tests of the
+# fatal-signal restore many times on the runner image that the release
+# workflow's Linux job uses, and prints what the machine is. The alternate
+# stack size test prints its whole table in every run.
 
 on:
   push:
@@ -16,7 +17,7 @@ jobs:
   probe:
     name: probe ${{ matrix.n }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
@@ -72,17 +73,44 @@ jobs:
           echo "amx_tile lines: $(grep -c amx_tile /proc/cpuinfo || true)"
           LD_SHOW_AUXV=1 /bin/true | grep -e MINSIGSTKSZ || true
           uname -r
+          ldd --version | head -1
+          echo "core_pattern: $(cat /proc/sys/kernel/core_pattern)"
           rustc -V
           nproc
 
       - name: Build the unit tests
         run: cargo test --locked --lib --no-run
 
+      - name: The alternate stack size test alone, 5 times
+        run: |
+          fail=0
+          for i in $(seq 1 5); do
+            start=$SECONDS
+            if cargo test --locked --lib -- --exact cli::pty::tests::stack_overflow_report_ends_in_sigabrt_at_every_alternate_stack_size --nocapture > out.txt 2>&1 \
+              && grep -q 'size  report' out.txt && grep -q ' 1 passed' out.txt; then
+              echo "run $i: ok in $((SECONDS - start)) s"
+            else
+              fail=$((fail + 1))
+              echo "run $i: FAILED in $((SECONDS - start)) s"
+            fi
+            cat out.txt
+          done
+          echo "sizes alone: failed $fail of 5"
+          echo "$fail" > sizes.count
+
+      - name: Kernel reports of an overflowed alternate stack
+        # Not a gate: the kernel's own line when a signal frame would leave the
+        # alternate stack. It is rate limited, so the count is a lower bound.
+        run: |
+          echo "lines: $(sudo dmesg | grep -c 'overflowed sigaltstack' || true)"
+          sudo dmesg | grep 'overflowed sigaltstack' | tail -5 || true
+
       - name: The stack overflow test alone, 20 times
         run: |
           fail=0
           for i in $(seq 1 20); do
-            if cargo test --locked --lib -- --exact cli::pty::tests::rust_stack_overflow_reports_and_restores_the_terminal > out.txt 2>&1; then
+            if cargo test --locked --lib -- --exact cli::pty::tests::rust_stack_overflow_reports_and_restores_the_terminal > out.txt 2>&1 \
+              && grep -q ' 1 passed' out.txt; then
               echo "run $i: ok"
             else
               fail=$((fail + 1))
@@ -97,7 +125,8 @@ jobs:
         run: |
           fail=0
           for i in $(seq 1 5); do
-            if cargo test --locked --lib -- --exact cli::pty::tests::real_abort_restores_the_terminal > out.txt 2>&1; then
+            if cargo test --locked --lib -- --exact cli::pty::tests::real_abort_restores_the_terminal > out.txt 2>&1 \
+              && grep -q ' 1 passed' out.txt; then
               echo "run $i: ok"
             else
               fail=$((fail + 1))
@@ -106,23 +135,25 @@ jobs:
             fi
           done
           echo "abort alone: failed $fail of 5"
+          echo "$fail" > abort.count
 
-      - name: The whole unit test suite, 6 times
+      - name: The whole unit test suite, 3 times
         run: |
           fail=0
-          for i in 1 2 3 4 5 6; do
+          for i in 1 2 3; do
             if cargo test --locked --lib > out.txt 2>&1; then
               echo "suite run $i: ok"
             else
               fail=$((fail + 1))
               echo "suite run $i: FAILED"
-              grep -e ' \.\.\. FAILED' -e ' left:' -e ' right:' out.txt || true
+              grep -e ' \.\.\. FAILED' -e ' left:' -e ' right:' -e 'sizes failed' out.txt || true
             fi
           done
-          echo "suite: failed $fail of 6"
+          echo "suite: failed $fail of 3"
           echo "$fail" > suite.count
 
       - name: Result
         run: |
-          echo "alone $(cat alone.count) of 20, suite $(cat suite.count) of 6"
-          [ "$(cat alone.count)" -eq 0 ] && [ "$(cat suite.count)" -eq 0 ]
+          echo "sizes $(cat sizes.count) of 5, alone $(cat alone.count) of 20, abort $(cat abort.count) of 5, suite $(cat suite.count) of 3"
+          [ "$(cat sizes.count)" -eq 0 ] && [ "$(cat alone.count)" -eq 0 ] \
+            && [ "$(cat abort.count)" -eq 0 ] && [ "$(cat suite.count)" -eq 0 ]
