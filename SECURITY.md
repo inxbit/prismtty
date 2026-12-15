@@ -266,7 +266,17 @@ examples that preserve only the token shape needed to reproduce the issue.
   and one of PrismTTY's reads ends after 1 KiB or more of them, before the
   byte that would introduce a string, `--sanitize` and `--strip-ansi` drop the
   ESC and show the introducer and the payload as text; with the ESC gone, the
-  terminal runs no string control.
+  terminal runs no string control. A control that is not a string, such as a
+  CSI, is not carried to the next read either once a read ends more than
+  1 KiB (1024 bytes) after its first byte, not counting a character cut off
+  by the end of the read, such as a last `C2`, which waits for the next read.
+  In a UTF-8 locale `--sanitize` then writes what it has of the control as
+  text, as the default mode does: `^` in place of each ESC and `^?` in place
+  of each UTF-8 C1 control such as `C2 9B`, of that control and of the
+  controls it cancelled. So the next read is text: `ESC [`, 1024 or more lone
+  `C2` bytes at the end of a read and then `?42h` in the next do not switch
+  mode 42; with 1023 the control is carried and removed whole. A lone `C2`
+  counts toward the limit, though `--sanitize` drops it in a UTF-8 locale.
 - `--sanitize` and `--strip-ansi` guard against string controls (OSC, DCS,
   SOS, PM, APC) for a terminal that reads UTF-8 in step with the locale. They
   do not remove every

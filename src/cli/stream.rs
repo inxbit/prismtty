@@ -5741,6 +5741,359 @@ mod tests {
         }
     }
 
+    /// Fails when a terminal that reads `output` would run a CSI that sets,
+    /// resets or restores DEC private mode 42 (DECNRCM), a CSI that holds a
+    /// byte from 80 up or a DOCS sequence such as `ESC % @`, each of which
+    /// can take xterm out of UTF-8, or would open a string control (OSC,
+    /// DCS, SOS, PM, APC), 7-bit or C1, which such a switch lets a later
+    /// character open. `--sanitize` promises to write none of them.
+    fn assert_no_switch_out_of_utf8(output: &[u8], case: &dyn std::fmt::Debug) {
+        assert_eq!(
+            csi_that_could_switch_xterm_out_of_utf8(output),
+            None,
+            "a CSI that can switch the terminal out of UTF-8 was written for {case:02x?}: {output:02x?}"
+        );
+        assert_eq!(
+            docs_escape(output),
+            None,
+            "DOCS was written for {case:02x?}: {output:02x?}"
+        );
+        assert_eq!(
+            walk_vt_parser(output, false).0,
+            None,
+            "a string control was opened for {case:02x?}: {output:02x?}"
+        );
+    }
+
+    /// `reads` through the per-read filter and highlighter, and through
+    /// `highlight_stream` with real reads, interactive or not: each must
+    /// write `expected`, no switch out of UTF-8 and no string control.
+    fn assert_sanitized_reads(reads: &[&[u8]], expected: &[u8]) {
+        let mut outputs = vec![run_chunk_pipeline(reads, ChunkPipeline::Sanitize)];
+        for interactive in [false, true] {
+            outputs.push(run_sanitized_stream(reads, interactive, None, None));
+        }
+        for output in outputs {
+            assert_no_switch_out_of_utf8(&output, &reads);
+            assert!(
+                output == expected,
+                "reads {reads:02x?}:\n{output:02x?}\n{expected:02x?}"
+            );
+        }
+    }
+
+    // In a UTF-8 locale a CSI that a read leaves open more than 1 KiB (1024
+    // bytes) after its first byte is not carried to the next read, apart
+    // from a character cut off at the end, and --sanitize drops the lone
+    // `C2` bytes in it. Up to 1.7.0 it wrote what was left, `ESC [` alone,
+    // and the next read finished it: `?42h` there made a DECNRCM switch. Now
+    // it writes the introducers of such a control as `^` and `^?`, so the
+    // next read is text, however many reads the rest takes and whatever
+    // filler the control held. A control within the limit is carried and
+    // removed whole.
+    #[test]
+    fn sanitize_writes_no_mode_42_switch_after_a_csi_past_the_limit() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let lone_c2 = vec![0xc2; 1100];
+        let mixed = [vec![0xc2; 600], vec![0; 600]].concat();
+        let interleaved: Vec<u8> = [0xc2, 0].repeat(600);
+        let nul_600 = vec![0; 600];
+        let cases: &[(&[&[u8]], &[u8])] = &[
+            (&[b"x\x1b[", &lone_c2, b"?42hy"], b"x^[?42hy"),
+            (&[b"x\xc2\x9b", &lone_c2, b"?42hy"], b"x^??42hy"),
+            (&[b"x\x1b[", &lone_c2, b"?42ly"], b"x^[?42ly"),
+            (&[b"x\x1b[", &lone_c2, b"?42ry"], b"x^[?42ry"),
+            (&[b"x\xc2\x9b", &lone_c2, b"?42ly"], b"x^??42ly"),
+            (&[b"x\x1b[?4".as_slice(), &lone_c2, b"2hy"], b"x^[?42hy"),
+            (&[b"x\x1b(\x1b[", &lone_c2, b"?42hy"], b"x^(^[?42hy"),
+            (&[b"x\x1b[1\x1b[", &lone_c2, b"?42hy"], b"x^[1^[?42hy"),
+            (&[b"x\x1b[", &lone_c2, b"\x1b]0;T\x07y"], b"x^[y"),
+            // A color after such a control is written as text too.
+            (&[b"x\x1b[", &lone_c2, b"31my"], b"x^[31my"),
+        ];
+        for &(parts, expected) in cases {
+            let (first, rest) = (parts[..2].concat(), parts[2]);
+            assert_sanitized_reads(&[&first, rest], expected);
+            // With the rest in two reads.
+            let (rest_start, rest_end) = rest.split_at(2);
+            assert_sanitized_reads(&[&first, rest_start, rest_end], expected);
+        }
+        for filler in [&mixed, &interleaved] {
+            let first = [b"x\x1b[".as_slice(), filler].concat();
+            let expected = [b"x^[".as_slice(), &nul_600, b"?42hy"].concat();
+            assert_sanitized_reads(&[&first, b"?42hy"], &expected);
+        }
+
+        // One read cut by the stream's own read size, 8192 bytes.
+        let input = [b"x\x1b[".as_slice(), &[0xc2; 9000], b"?42hy"].concat();
+        assert_sanitized_reads(&input.chunks(8192).collect::<Vec<_>>(), b"x^[?42hy");
+        for interactive in [false, true] {
+            let output = run_sanitized_stream(&[&input], interactive, None, None);
+            assert_no_switch_out_of_utf8(&output, &input);
+            assert_eq!(output, b"x^[?42hy");
+        }
+
+        // Cut anywhere: a CSI of up to 1024 bytes before a `C2` cut off
+        // at the end of the read is carried and removed whole, a longer one
+        // is written inert, and a read that holds the final byte removes it
+        // whole.
+        for (introducer, inert) in [
+            (b"\x1b[".as_slice(), b"x^[?42hy".as_slice()),
+            (b"\xc2\x9b", b"x^??42hy"),
+        ] {
+            let input = [b"x".as_slice(), introducer, &lone_c2, b"?42hy"].concat();
+            let final_byte = input.len() - 2;
+            let expected = |split| {
+                if (1027..=final_byte).contains(&split) {
+                    inert
+                } else {
+                    b"xy".as_slice()
+                }
+            };
+            for split in 1..input.len() {
+                let (first, second) = input.split_at(split);
+                let output = run_chunk_pipeline(&[first, second], ChunkPipeline::Sanitize);
+                assert_no_switch_out_of_utf8(&output, &format!("split at {split}"));
+                assert!(output == expected(split), "split at {split}: {output:02x?}");
+            }
+            for split in [1026, 1027, final_byte, final_byte + 1] {
+                let (first, second) = input.split_at(split);
+                assert_sanitized_reads(&[first, second], expected(split));
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // What the change to a CSI past the limit leaves as it was: a control
+    // within the limit is judged whole, filler that --sanitize keeps gave
+    // these bytes before (the highlighter made the control inert), the
+    // string introducers and DOCS are dropped, --strip-ansi and the default
+    // mode write what they wrote, and outside a UTF-8 locale nothing changes.
+    #[test]
+    fn filters_keep_their_output_around_a_control_past_the_limit() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let lone_c2 = vec![0xc2; 1100];
+        let nul = vec![0; 1100];
+        let nul_1025 = vec![0; 1025];
+        let ten_c2 = vec![0xc2; 10];
+        let ten_nul = vec![0; 10];
+        let with = |parts: &[&[u8]]| parts.concat();
+        // The two reads, then what is written.
+        let cases: Vec<([&[u8]; 3], Vec<u8>)> = vec![
+            // Within the limit, so judged whole: removed for its C2 bytes,
+            // kept with C0 controls.
+            ([b"x\x1b[".as_slice(), &ten_c2, b"?42hy"], b"xy".to_vec()),
+            ([b"x\x1b[".as_slice(), &ten_c2, b"31my"], b"xy".to_vec()),
+            (
+                [b"x\x1b[".as_slice(), &ten_nul, b"31my"],
+                with(&[b"x\x1b[".as_slice(), &ten_nul, b"31my"]),
+            ),
+            // Past the limit with filler that is kept.
+            (
+                [b"x\x1b[".as_slice(), &nul, b"?42hy"],
+                with(&[b"x^[".as_slice(), &nul, b"?42hy"]),
+            ),
+            (
+                [b"x\x1b%".as_slice(), &nul, b"@y"],
+                with(&[b"x^%".as_slice(), &nul, b"@y"]),
+            ),
+            (
+                [b"x\x1b(".as_slice(), &nul, b"By"],
+                with(&[b"x^(".as_slice(), &nul, b"By"]),
+            ),
+            (
+                [b"x\x1bN".as_slice(), &nul, b"zy"],
+                with(&[b"x^N".as_slice(), &nul, b"zy"]),
+            ),
+            (
+                [b"x\xc2\x8e".as_slice(), &nul, b"zy"],
+                with(&[b"x^?".as_slice(), &nul, b"zy"]),
+            ),
+            (
+                [b"x\x1b[1\x1b[".as_slice(), &nul, b"?42hy"],
+                with(&[b"x^[1^[".as_slice(), &nul, b"?42hy"]),
+            ),
+            // A C2 ends DOCS and an ESC before it, an ESC that C0 controls
+            // keep open past the limit is dropped, and strings are dropped.
+            ([b"x\x1b%".as_slice(), &lone_c2, b"@y"], b"x@y".to_vec()),
+            (
+                [b"x\x1b".as_slice(), &lone_c2, b"]0;T\x07y"],
+                b"x]0;T\x07y".to_vec(),
+            ),
+            (
+                [b"x\x1b".as_slice(), &nul_1025, b"]0;t\x07y"],
+                with(&[b"x".as_slice(), &nul_1025, b"]0;t\x07y"]),
+            ),
+            (
+                [b"x\x1b]".as_slice(), &lone_c2, b"0;t\x07y"],
+                b"xy".to_vec(),
+            ),
+            (
+                [b"x\x1bP".as_slice(), &lone_c2, b"q#0\x1b\\y"],
+                b"xy".to_vec(),
+            ),
+            (
+                [b"x\xc2\x9d".as_slice(), &lone_c2, b"0;t\x07y"],
+                b"xy".to_vec(),
+            ),
+            (
+                [b"x\xc2\x90".as_slice(), &lone_c2, b"q\xc2\x9cy"],
+                b"xy".to_vec(),
+            ),
+        ];
+        for (parts, expected) in &cases {
+            let first = parts[..2].concat();
+            if parts[1].len() < 1024 {
+                assert_sanitized_reads(&[&parts.concat()], expected);
+            }
+            assert_sanitized_reads(&[&first, parts[2]], expected);
+        }
+
+        // --strip-ansi and the default mode.
+        for (parts, stripped, preserved) in [
+            (
+                [b"x\x1b[".as_slice(), &lone_c2, b"?42hy"],
+                b"x?42hy".as_slice(),
+                [b"x^[".as_slice(), &lone_c2, b"?42hy"].concat(),
+            ),
+            (
+                [b"x\xc2\x9b".as_slice(), &lone_c2, b"?42hy"],
+                b"x?42hy",
+                [b"x^?".as_slice(), &lone_c2, b"?42hy"].concat(),
+            ),
+            (
+                [b"x\x1b[?4".as_slice(), &lone_c2, b"2hy"],
+                b"x2hy",
+                [b"x^[?4".as_slice(), &lone_c2, b"2hy"].concat(),
+            ),
+            (
+                [b"x\x1b[".as_slice(), &lone_c2, b"31my"],
+                b"x31my",
+                [b"x^[".as_slice(), &lone_c2, b"31my"].concat(),
+            ),
+        ] {
+            let first = parts[..2].concat();
+            let reads = [first.as_slice(), parts[2]];
+            assert_eq!(run_chunk_pipeline(&reads, ChunkPipeline::Strip), stripped);
+            assert_eq!(
+                run_chunk_pipeline(&reads, ChunkPipeline::Preserve),
+                preserved
+            );
+        }
+
+        // Outside a UTF-8 locale no `C2` is dropped, and for these inputs the
+        // highlighter makes the control inert, as before.
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        for (introducer, inert) in [
+            (b"\x1b[".as_slice(), b"^[".as_slice()),
+            (b"\x9b", b"^"),
+            (b"\x1b(\x1b[", b"^(^["),
+        ] {
+            let first = [b"x".as_slice(), introducer, &lone_c2].concat();
+            let expected = [b"x".as_slice(), inert, &lone_c2, b"?42hy"].concat();
+            assert_sanitized_reads(&[&first, b"?42hy"], &expected);
+        }
+        let input = [b"x\x1b[".as_slice(), &[0xc2; 9000], b"?42hy"].concat();
+        assert_eq!(
+            run_sanitized_stream(&[&input], false, None, None),
+            [b"x^[".as_slice(), &[0xc2; 9000], b"?42hy"].concat()
+        );
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    /// Whether a read of `reads` other than the last ends inside a CSI of
+    /// `input` more than 1025 bytes after its introducer (`ESC [`, with
+    /// escape-state controls between, or `C2 9B`), counting every byte up to
+    /// its final byte, CAN, SUB, ESC or UTF-8 C1 control.
+    fn a_read_ends_past_the_limit_inside_a_csi(input: &[u8], reads: &[&[u8]]) -> bool {
+        let mut csi_start = None;
+        let mut past_the_limit_at = vec![false; input.len() + 1];
+        let mut idx = 0;
+        while idx < input.len() {
+            let after_escape = skip_escape_state_controls(input, idx + 1);
+            if input[idx] == 0x1b && input.get(after_escape) == Some(&b'[') {
+                csi_start = Some(idx);
+                idx = after_escape;
+            } else if input[idx..].starts_with(b"\xc2\x9b") {
+                csi_start = Some(idx);
+                idx += 1;
+            } else if matches!(
+                input[idx..],
+                [0x1b | 0x18 | 0x1a, ..] | [0xc2, 0x80..=0x9f, ..]
+            ) || (csi_start.is_some() && (0x40..=0x7e).contains(&input[idx]))
+            {
+                csi_start = None;
+            }
+            idx += 1;
+            past_the_limit_at[idx] = csi_start.is_some_and(|start| idx - start > 1025);
+        }
+        let mut end = 0;
+        reads[..reads.len() - 1].iter().any(|read| {
+            end += read.len();
+            past_the_limit_at[end]
+        })
+    }
+
+    // Random output made of the bytes of a DECNRCM switch, other CSI bytes,
+    // lone `C2` bytes and NUL, with runs of filler up to 2 KiB inside CSIs,
+    // cut into random reads: --sanitize writes no switch out of UTF-8 and
+    // opens no string control, read as the stream writes it in a UTF-8
+    // locale (well-formed) or as it is outside one, and neither does
+    // --strip-ansi. The seed is fixed, so a failure names a case that
+    // replays.
+    #[test]
+    fn filters_write_no_mode_42_switch_for_random_filler_and_reads() {
+        const INTRODUCERS: &[&[u8]] = &[b"\x1b[", b"\xc2\x9b", b"\x1b\0[", b"\x1b", b"\x9b"];
+        const BEFORE: &[&[u8]] = &[b"", b"?", b"?4", b"?1;"];
+        const FILLERS: &[&[u8]] = &[b"\xc2", b"\xc2\0", b"\0", b"\xc2\xc2\0", b"0", b";"];
+        const AFTER: &[&[u8]] = &[b"?42", b"42", b"2", b";42", b"\xc2\x9b?42"];
+        const FINALS: &[&[u8]] = &[b"h", b"l", b"r", b"m", b"\x1b[?42h"];
+        const TEXT: &[&[u8]] = &[b"a", b"\xc2", b"\x9b", b"\0", b"\x1b", b"?42h", b"\n"];
+
+        let mut rng = XorShift(0x0f1d_ec42_5eed_c2c2);
+        let mut cut_past_the_limit = 0;
+        for case in 0..600 {
+            let reads_utf8 = case % 3 != 2;
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(reads_utf8)));
+            let mut input = Vec::new();
+            for _ in 0..1 + rng.below(3) {
+                input.extend_from_slice(TEXT[rng.below(TEXT.len())]);
+                input.extend_from_slice(INTRODUCERS[rng.below(INTRODUCERS.len())]);
+                input.extend_from_slice(BEFORE[rng.below(BEFORE.len())]);
+                let filler = FILLERS[rng.below(FILLERS.len())];
+                input.extend(filler.iter().cycle().take(rng.below(2048)));
+                input.extend_from_slice(AFTER[rng.below(AFTER.len())]);
+                input.extend_from_slice(FINALS[rng.below(FINALS.len())]);
+            }
+            let mut reads = Vec::new();
+            let mut start = 0;
+            while start < input.len() {
+                let end = input.len().min(start + 1 + rng.below(1600));
+                reads.push(&input[start..end]);
+                start = end;
+            }
+            cut_past_the_limit +=
+                usize::from(a_read_ends_past_the_limit_inside_a_csi(&input, &reads));
+
+            for pipeline in [ChunkPipeline::Sanitize, ChunkPipeline::Strip] {
+                let output = run_chunk_pipeline(&reads, pipeline);
+                let shown = if reads_utf8 {
+                    String::from_utf8_lossy(&output).into_owned().into_bytes()
+                } else {
+                    output
+                };
+                assert_no_switch_out_of_utf8(
+                    &shown,
+                    &format!("case {case}, {pipeline:?}, UTF-8 {reads_utf8}, reads {reads:02x?}"),
+                );
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        println!("600 cases, {cut_past_the_limit} with a read cut past the limit inside a CSI");
+        assert!(cut_past_the_limit >= 100, "{cut_past_the_limit}");
+    }
+
     // `ESC % @` can switch xterm out of UTF-8, and its 9D in U+201D would
     // then open an OSC. --sanitize drops every DOCS wherever the reads split,
     // and a cut-off one is carried like any other incomplete escape.

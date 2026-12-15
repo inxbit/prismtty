@@ -4,6 +4,33 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Security
+
+- Since 1.6.0, `--sanitize` in a UTF-8 locale could write a switch of DEC
+  private mode 42 (DECNRCM), which it promises to remove. Output with
+  `ESC [` or `C2 9B`, then 1 KiB or more of lone `C2` bytes at the end of a
+  read, and then `?42h`, `?42l` or `?42r` in a later read reached the
+  terminal as that switch, in the form it was sent (`ESC [ ? 4 2 h`,
+  `C2 9B ? 4 2 l` and so on): a control other than a string that a read
+  leaves open more than 1 KiB (1024 bytes) after its first byte is not
+  carried to the next read, apart from a character cut off at the end,
+  such as a last `C2`;
+  `--sanitize` dropped the `C2` bytes and wrote the introducer alone, and
+  the next read finished it. Other bytes could stand among the `C2` bytes,
+  and the read could end inside the parameters (`ESC [ ? 4`, the `C2`
+  bytes, then `2h`). The rest comes in a later read when the output pauses
+  there or when it is longer than one 8 KiB read. On xterm, which leaves
+  UTF-8 on that switch, a byte of a later character such as U+201D could
+  then open an OSC. Only a device or program that sends such output on
+  purpose reaches this. Now `--sanitize` writes such a control as text,
+  with `^` for each ESC and `^?` for each UTF-8 C1 control such as
+  `C2 9B`, of it and of the controls it cancelled, as it already did when
+  other bytes took a control past that limit, and the next read is text:
+  `ESC [`, 1100 lone `C2` bytes and then `?42h` give `^[?42h`. A color
+  after such a control is shown as text too (`^[31m`), where it was run
+  before. Outside a UTF-8 locale, with `--strip-ansi` and without a flag
+  the output is unchanged. The effect on a real terminal was not run.
+
 ### Release and QA
 
 - When files failed to download in the Linux archive step, apt could print
