@@ -3434,19 +3434,26 @@ mod tests {
 
     // A source that reads as waiting when it is only closed (a pipe on macOS)
     // holds a line that looks like a prompt and a command for a read that
-    // ends the input, and the line is drawn at the end of input.
+    // ends the input, and the line is drawn at the end of input as it is
+    // drawn when nothing waits. The command holds an address, drawn plain in
+    // a typed command and colored in output, so the line drawn there as
+    // output would differ.
     #[test]
     fn a_line_held_for_a_closed_source_is_drawn_at_the_end_of_input() {
-        let writes =
-            stream_writes_over_a_pipe("generic", &[b"ok\r\n", b"router# sh"], &[false, true], true);
-        assert_eq!(super::strip_ansi(&writes.concat()), b"ok\r\nrouter# sh");
+        let reads = [b"ok\r\n".as_slice(), b"router# ping 192.0.2.1"];
+        let not_waiting = stream_writes_over_a_pipe("generic", &reads, &[false, false], true);
+        assert!(
+            !contains_bytes(&not_waiting.concat(), ADDRESS),
+            "the typed address is drawn plain: {:?}",
+            String::from_utf8_lossy(&not_waiting.concat())
+        );
+        let writes = stream_writes_over_a_pipe("generic", &reads, &[false, true], true);
+        assert_eq!(writes.concat(), not_waiting.concat());
+        assert_eq!(super::strip_ansi(&writes.concat()), reads.concat());
         #[cfg(target_os = "macos")]
         assert_eq!(
-            (
-                writes[1].as_slice(),
-                super::strip_ansi(&writes[2]).as_slice()
-            ),
-            (b"".as_slice(), b"router# sh".as_slice())
+            (writes[1].as_slice(), writes[2].as_slice()),
+            (b"".as_slice(), not_waiting[1].as_slice())
         );
     }
 
@@ -7734,7 +7741,13 @@ mod tests {
     }
 
     fn write_rule_message_probe_config(dir: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        // Private whatever the umask: a runtime directory that the group can
+        // write to turns live reload off.
         std::fs::create_dir_all(dir.join("runtime")).expect("runtime directory creates");
+        std::fs::set_permissions(dir.join("runtime"), std::fs::Permissions::from_mode(0o700))
+            .expect("runtime directory mode");
         std::fs::write(
             dir.join("rules.yml"),
             "rules:\n  - description: runaway rule\n    regex: '^(a+)+$'\n    \

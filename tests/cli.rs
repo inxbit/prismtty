@@ -3595,7 +3595,13 @@ fn long_unterminated_line_still_selects_its_profile() {
 
 #[test]
 fn reload_flag_requests_reload_without_reading_stdin() {
+    use std::os::unix::fs::PermissionsExt;
+
     let runtime = tempfile::tempdir().expect("temp runtime");
+    // A temporary directory takes its mode from the umask, and a runtime
+    // directory that the group can write to is refused.
+    fs::set_permissions(runtime.path(), fs::Permissions::from_mode(0o700))
+        .expect("runtime directory mode");
 
     let mut cmd = Command::cargo_bin("prismtty").expect("binary exists");
     cmd.env("PRISMTTY_RUNTIME_DIR", runtime.path())
