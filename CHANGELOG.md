@@ -53,11 +53,12 @@ All notable changes to PrismTTY are documented here.
   program are written, and a color code can stand at a different place
   next to such a control, since the read is now split behind it. Only a
   device or program that sends such output on purpose reaches this. Outside
-  a UTF-8 locale two cases stay as they were, limits that `SECURITY.md` now
-  states: a Latin-1 letter from C2 to F4 right after such a control is read
-  as a cut-off character and dropped with the run, and a raw SS2 or SS3
-  (`8E`, `8F`) with the byte from A0 to BF that it shifts, right after a
-  letter from F1 to F4, is dropped with the run. Without a flag in a UTF-8
+  a UTF-8 locale two limits remain, which `SECURITY.md` now states: a
+  Latin-1 letter from C2 to F4 right after such a control is read as a
+  cut-off character and goes with the run, and a raw SS2 or SS3 (`8E`,
+  `8F`) with the byte from A0 to BF that it shifts, right after a letter
+  from F1 to F4, can be dropped with the run, depending on what stands in
+  front of the letter and where reads end. Without a flag in a UTF-8
   locale, 1.3.0 and 1.3.10 wrote only `z LF` for that input, the `a` lost
   too; 1.3.11, 1.3.17, 1.4.0, 1.5.0, 1.6.0 and 1.6.9 wrote `a z LF`; 1.7.0
   and 1.7.1 wrote `a ESC ( E2 80 z LF`; 1.0.7 wrote all of it (measured).

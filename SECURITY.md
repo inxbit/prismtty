@@ -182,10 +182,11 @@ examples that preserve only the token shape needed to reproduce the issue.
   as after a dropped string (below). Outside a UTF-8 locale a Latin-1 letter
   from C2 to F4 is read as the start of a character, as in UTF-8, which is a
   known limit: in such a run, at its end or right after a control in front of
-  it, the letter is dropped with the run past the limit, and so is a raw SS2
-  or SS3 in front of the run, with the byte from A0 to BF that it shifts,
-  right after a letter from F1 to F4; at the end of a read such a letter
-  waits for the next read. When the output ends inside such a run,
+  it, the letter is dropped with the run past the limit; a raw SS2 or SS3 in
+  front of the run, with the byte from A0 to BF that it shifts, right after a
+  letter from F1 to F4, can be dropped with it too, depending on what stands
+  in front of the letter and where reads end; at the end of a read such a
+  letter waits for the next read. When the output ends inside such a run,
   the default mode and `--sanitize` write every ESC still carried of it as
   `^`, not only that of the last control: written as they are, the controls
   in front of it would be finished by that `^`. A run that ends in an open
