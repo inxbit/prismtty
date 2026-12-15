@@ -7929,7 +7929,10 @@ mod tests {
     // that its limit drops, nor is a complete control in front of the run
     // (below). Past the limit the run is dropped, the text not. Outside a
     // UTF-8 locale a Latin-1 letter from C2 to F4 right after such a control
-    // is read as a character the run cuts off and is dropped with the run.
+    // is read as a character the run cuts off and is dropped with the run,
+    // and a raw SS2 or SS3 that shifts a byte from A0 to BF right after a
+    // letter from F1 to F4 reads as the rest of one and goes with the run
+    // (below).
     #[test]
     fn text_in_front_of_a_run_past_the_split_cap_is_not_dropped_with_the_carry() {
         let units = 6_000;
@@ -7974,9 +7977,12 @@ mod tests {
     // run: past the limit it is written as it is when nothing follows it, and
     // the run, that character with it, as when nothing stands in front. So
     // `a ESC O T C2`, then `ESC ( E2 80` over and over, and `z LF` in a later
-    // read keep `ESC O T`. Under the limit all of it is written, as in one
-    // read. Text in front of the run keeps its cut-off character, and a
-    // control that the run cancels goes with the run, as before.
+    // read keep `ESC O T`, and outside a UTF-8 locale `a 8F A9 C2` and the
+    // run keep the raw SS3 `8F A9`. Under the limit every byte of it is
+    // written. Text in front of the run keeps its cut-off character, and a
+    // control that the run cancels goes with the run, as before. A control
+    // that reads as the rest of a character cut short goes with the run
+    // (below).
     #[test]
     fn a_complete_control_in_front_of_a_long_run_is_not_dropped_with_it() {
         let pipelines = [
@@ -8041,6 +8047,26 @@ mod tests {
                     "UTF-8 {reads_utf8}, {pipeline:?}"
                 );
             }
+            if !reads_utf8 {
+                // A raw SS3 and the byte it shifts, a control outside a
+                // UTF-8 locale, stays in front the same way.
+                let reads = [[b"a\x8f\xa9".as_slice(), &rest].concat(), b"z\n".to_vec()];
+                let reads: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+                for (pipeline, written) in [
+                    (
+                        ChunkPipeline::Preserve,
+                        b"a\x8f\xa9\x1b(\xe2\x80z\n".as_slice(),
+                    ),
+                    (ChunkPipeline::Sanitize, b"a\x8f\xa9\x1b(\xe2\x80z\n"),
+                    (ChunkPipeline::Strip, b"a\xa9\xe2z\n"),
+                ] {
+                    assert_eq!(
+                        run_chunk_pipeline(&reads, pipeline),
+                        written,
+                        "raw SS3, {pipeline:?}"
+                    );
+                }
+            }
 
             let short = [b"a\x1bOT\xc2".as_slice(), &b"\x1b(\xe2\x80".repeat(4000)].concat();
             let whole = [short.as_slice(), b"z\n"].concat();
@@ -8097,6 +8123,61 @@ mod tests {
                         output,
                         [front, question_mark, b"\xaey\n"].concat(),
                         "UTF-8 {reads_utf8}, {size}-byte reads, {pipeline:?}"
+                    );
+                }
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // Outside a UTF-8 locale a raw SS3 or SS2 can shift a byte that, with a
+    // Latin-1 letter from F1 to F4 in front, reads as a character cut short:
+    // `F4 8F BF` in front of `C2` and a run. Split right after that control,
+    // the bytes in front would end in that character, so the control goes
+    // with the run, as before, and the text in front of it is written.
+    #[test]
+    fn text_stays_in_front_of_a_run_after_a_control_read_as_a_character_cut_short() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        let run = b"\x1b(\xe2\x80".repeat(5000);
+        // The bytes in front of the run, and what each pipeline writes of
+        // them and of the run's last control: the output of the build before
+        // complete controls in front of a run were kept.
+        let cases: [(&[u8], &[u8], &[u8]); 4] = [
+            (
+                b"text \x1b(\xf4\x8f\xbf\xc2",
+                b"text \x1b(\xe2\x80z\n",
+                b"text \xe2z\n",
+            ),
+            (
+                b"text \xf4\x8f\xf4\x8f\xbf\xc2",
+                b"text \xf4\x1b(\xe2\x80z\n",
+                b"text \xf4\xe2z\n",
+            ),
+            (
+                b"text \xf1\x8e\xf1\x8e\xa9\xc2",
+                b"text \xf1\x1b(\xe2\x80z\n",
+                b"text \xf1\xe2z\n",
+            ),
+            (
+                b"\xe2\x80\xf4\x8f\xf4\x8f\xbf\xc2",
+                b"\xe2\x80\xf4\x1b(\xe2\x80z\n",
+                b"\xe2\xf4\xe2z\n",
+            ),
+        ];
+        for (front, kept, stripped) in cases {
+            let first = [front, &run].concat();
+            for size in [first.len(), 8192, 4096] {
+                let mut reads: Vec<&[u8]> = first.chunks(size).collect();
+                reads.push(b"z\n");
+                for (pipeline, written) in [
+                    (ChunkPipeline::Preserve, kept),
+                    (ChunkPipeline::Sanitize, kept),
+                    (ChunkPipeline::Strip, stripped),
+                ] {
+                    assert_eq!(
+                        run_chunk_pipeline(&reads, pipeline),
+                        written,
+                        "{front:02x?}, {size}-byte reads, {pipeline:?}"
                     );
                 }
             }

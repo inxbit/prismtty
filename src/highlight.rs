@@ -6797,8 +6797,11 @@ fn escape_is_incomplete_at(bytes: &[u8], start: usize) -> bool {
 /// the control before, which then ended without it. When that character
 /// begins right where the control before ended on its own, as `C2` after
 /// `ESC O T`, the scan notes the character instead: it goes with the run,
-/// and the control stays in front. Past the allowed splits the read is split
-/// there, once a scan of the prefix has confirmed it.
+/// and the control stays in front. It does so only when the bytes in front
+/// of the character do not end in a cut-off character themselves, as a raw
+/// `8F BF` after `F4` does outside a UTF-8 locale, so that split never
+/// leaves one in front. Past the allowed splits the read is split there,
+/// once a scan of the prefix has confirmed it.
 pub(crate) fn incomplete_sanitize_start(bytes: &[u8]) -> Option<usize> {
     let mut stops: Vec<TopLevelScanStop> = Vec::new();
     let mut previous = TopLevelScanStop::default();
@@ -6813,7 +6816,11 @@ pub(crate) fn incomplete_sanitize_start(bytes: &[u8]) -> Option<usize> {
             let cut_off = incomplete_utf8_start(&bytes[near..start]).map(|cut_off| near + cut_off);
             if cut_off.is_none_or(|cut_off| cut_off > previous.idx) {
                 run_start = start;
-            } else if cut_off == Some(previous.idx) && control_ends_on_its_own(bytes, previous) {
+            } else if cut_off == Some(previous.idx)
+                && control_ends_on_its_own(bytes, previous)
+                && incomplete_utf8_start(&bytes[previous.idx.saturating_sub(3)..previous.idx])
+                    .is_none()
+            {
                 run_start = previous.idx;
             }
         }
@@ -6880,7 +6887,10 @@ fn incomplete_sanitize_start_by_rescans(bytes: &[u8]) -> Option<usize> {
             let cut_off = incomplete_utf8_start(&bytes[..start]);
             if cut_off.is_none_or(|cut_off| cut_off > previous.idx) {
                 run_start = start;
-            } else if cut_off == Some(previous.idx) && control_ends_on_its_own(bytes, previous) {
+            } else if cut_off == Some(previous.idx)
+                && control_ends_on_its_own(bytes, previous)
+                && incomplete_utf8_start(&bytes[..previous.idx]).is_none()
+            {
                 run_start = previous.idx;
             }
         }
@@ -9841,6 +9851,39 @@ rules:
         super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
+    // Outside a UTF-8 locale a raw SS3 or SS2 and the byte it shifts are a
+    // complete control, and stay in front of the run like the others, as
+    // `8F A9` does after `a`. After a Latin-1 letter from F1 to F4, though,
+    // they also read as the rest of a character cut short, `F4 8F BF`: a
+    // split right after them would end the bytes in front in that character
+    // and leave an `ESC (` in front of it open. Such a control goes with the
+    // run, and so does an `ESC (` that the letter ends; the text in front of
+    // them stays and is not carried with the run.
+    #[test]
+    fn sanitize_split_past_its_pass_cap_keeps_text_before_a_control_that_reads_as_cut_off() {
+        let run = b"\x1b(\xe2\x80".repeat(100);
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        for (front, split) in [
+            (b"a\x8f\xa9\xc2".as_slice(), 3),
+            (b"text \x1b(\xf4\x8f\xbf\xc2", 5),
+            (b"text \xf4\x8f\xf4\x8f\xbf\xc2", 6),
+            (b"text \xf1\x8e\xf1\x8e\xa9\xc2", 6),
+            (b"\xe2\x80\xf4\x8f\xf4\x8f\xbf\xc2", 3),
+            (b"a\xf1\x8f\xa9\xc2", 2),
+        ] {
+            let read = [front, &run].concat();
+            assert_eq!(
+                (
+                    super::incomplete_sanitize_start(&read),
+                    super::incomplete_sanitize_start_by_rescans(&read)
+                ),
+                (Some(split), Some(split)),
+                "{front:02x?}"
+            );
+        }
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
     // The first scan looks at the bytes in front of each control for a
     // cut-off character. A character is at most four bytes, so that look must
     // not walk back over a whole run of bytes that only look like the rest of
@@ -9978,21 +10021,33 @@ rules:
         assert!(past_the_cap > 100, "{past_the_cap} inputs past the cap");
 
         // A complete control in front of the run, with a character the run
-        // cuts off between them: the bytes in front of the split end with
-        // that control, not in the character.
-        for control in [b"\x1bOT".as_slice(), b"\x1b[31m", b"\x1b]0;title\x07"] {
-            let input = [b"a", control, b"\xc2", &b"\x1b(\xe2\x80".repeat(20)].concat();
-            let split = super::incomplete_sanitize_start(&input).unwrap_or(input.len());
-            assert_eq!(
-                (
-                    super::incomplete_top_level_escape_start(&input[..split]),
-                    super::incomplete_utf8_start(&input[..split])
-                ),
-                (None, None),
-                "split {split} of {input:02x?}"
-            );
-            assert!(split <= uncapped(&input).0, "split {split} of {input:02x?}");
+        // cuts off between them, in either locale: the split is at that
+        // character, so the bytes in front of it end with the control and
+        // not in a cut-off character. A split at a control can leave one in
+        // front, as `b C2` does, where the character began in text.
+        for reads_utf8 in [true, false] {
+            super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(reads_utf8)));
+            let raw_ss3: &[&[u8]] = if reads_utf8 { &[] } else { &[b"\x8f\xa9"] };
+            for control in [b"\x1bOT".as_slice(), b"\x1b[31m", b"\x1b]0;title\x07"]
+                .iter()
+                .chain(raw_ss3)
+            {
+                let control: &[u8] = control;
+                let input = [b"a", control, b"\xc2", &b"\x1b(\xe2\x80".repeat(20)].concat();
+                let split = super::incomplete_sanitize_start(&input).unwrap_or(input.len());
+                assert_eq!(
+                    (
+                        split,
+                        super::incomplete_top_level_escape_start(&input[..split]),
+                        super::incomplete_utf8_start(&input[..split])
+                    ),
+                    (1 + control.len(), None, None),
+                    "UTF-8 {reads_utf8}: {input:02x?}"
+                );
+                assert!(split <= uncapped(&input).0, "split {split} of {input:02x?}");
+            }
         }
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
     #[test]

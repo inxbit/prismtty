@@ -1854,6 +1854,39 @@ fn a_complete_control_in_front_of_a_long_run_is_not_dropped_with_it() {
     }
 }
 
+// In the C locale `F4 8F BF` after `ESC (` is a raw SS3 shifting `BF`, but
+// it also reads as a character cut short, so the read is not split right
+// after it: the control goes with the run, the `ESC (` that `F4` ends too,
+// and `text ` in front is written, as it was before complete controls in
+// front of a run were kept.
+#[test]
+fn text_stays_in_front_of_a_run_after_a_control_read_as_a_character_cut_short() {
+    let front = b"p".repeat(4565);
+    let run = b"\x1b(\xe2\x80".repeat(5000);
+    let input = [
+        &front,
+        b"text \x1b(\xf4\x8f\xbf\xc2".as_slice(),
+        &run,
+        b"z\n",
+    ]
+    .concat();
+    assert_eq!(input.len() - 2, 3 * 8192);
+    let cases: [(&[&str], &[u8]); 3] = [
+        (&[], b"text \x1b(\xe2\x80z\n"),
+        (&["--sanitize"], b"text \x1b(\xe2\x80z\n"),
+        (&["--strip-ansi"], b"text \xe2z\n"),
+    ];
+    for (args, end) in cases {
+        let output = stdin_mode_output(&input, args, "C");
+        assert!(
+            output == [&front, end].concat(),
+            "{args:?}: {} bytes, ending {:02x?}",
+            output.len(),
+            &output[output.len().saturating_sub(24)..]
+        );
+    }
+}
+
 // A terminal ends a string control at an ESC that does not start ST, so a
 // stray OSC introducer must not hold back or discard the output after it.
 #[test]

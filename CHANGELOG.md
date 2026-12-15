@@ -46,13 +46,18 @@ All notable changes to PrismTTY are documented here.
   character goes with the run and the control is written: that input gives
   `a ESC O T ESC ( E2 80 z LF` without a flag, `a ESC O T ESC (`, U+FFFD,
   `z LF` with `--sanitize` in a UTF-8 locale, and `aT`, U+FFFD, `z LF` with
-  `--strip-ansi` (`aT E2 z LF` in the C locale). Text in front of such a
-  run, a control that the run cancels or that the cut-off character ends,
-  and runs whose carry stays under 16 KiB give the same output as before.
-  Only a device or program that sends such output on purpose reaches this.
-  Outside a UTF-8 locale a Latin-1 letter from C2 to F4 right after such a
-  control is still read as a cut-off character and dropped with the run, a
-  known limit that `SECURITY.md` now states. Without a flag in a UTF-8
+  `--strip-ansi` (`aT E2 z LF` in the C locale). With no highlighting rule
+  in play, text in front of such a run, a control that the run cancels or
+  that the cut-off character ends, and runs whose carry stays under 16 KiB
+  give the same output as before; with a rule, the same bytes of the
+  program are written, and a color code can stand at a different place
+  next to such a control, since the read is now split behind it. Only a
+  device or program that sends such output on purpose reaches this. Outside
+  a UTF-8 locale two cases stay as they were, limits that `SECURITY.md` now
+  states: a Latin-1 letter from C2 to F4 right after such a control is read
+  as a cut-off character and dropped with the run, and a raw SS2 or SS3
+  (`8E`, `8F`) with the byte from A0 to BF that it shifts, right after a
+  letter from F1 to F4, is dropped with the run. Without a flag in a UTF-8
   locale, 1.3.0 and 1.3.10 wrote only `z LF` for that input, the `a` lost
   too; 1.3.11, 1.3.17, 1.4.0, 1.5.0, 1.6.0 and 1.6.9 wrote `a z LF`; 1.7.0
   and 1.7.1 wrote `a ESC ( E2 80 z LF`; 1.0.7 wrote all of it (measured).
