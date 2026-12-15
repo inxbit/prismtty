@@ -170,10 +170,21 @@ examples that preserve only the token shape needed to reproduce the issue.
   depending on where a read ends. A terminal shows
   nothing for a cancelled control, but a C0 control inside one, such as a
   line feed after `ESC [`, is dropped with it, and so are the bytes of an
-  unfinished character in the run. A run that ends in a character a read
+  unfinished character in the run. Text and complete controls in front of
+  the run are not part of it and are not dropped with it, also when a
+  character cut short stands between them and the run, as `C2` between
+  `ESC O T` and `ESC ( E2 80` over and over; that character goes with the
+  run or stays in front of it, depending on where reads end. A run that
+  ends in a character a read
   cut off, so that no control is open at its end, is dropped whole, that
-  character too; in a UTF-8 locale a byte from 80 to BF that comes next
-  then gets a `?` in front, as after a dropped string (below). When the
+  character too, but not what stands in front of the run; in a UTF-8
+  locale a byte from 80 to BF that comes next
+  then gets a `?` in front, as after a dropped string (below). Outside a
+  UTF-8 locale a Latin-1 letter from C2 to F4 is read as the start of a
+  character, as in UTF-8, which is a known limit: in such a run, at its end
+  or right after a control in front of it, the letter is dropped with the
+  run past the limit, and at the end of a read it waits for the next read.
+  When the
   output ends inside such a run,
   the default mode and `--sanitize` write every ESC still carried of it as
   `^`, not only that of the last control: written as they are, the controls
@@ -299,7 +310,11 @@ examples that preserve only the token shape needed to reproduce the issue.
   8-bit bytes, whatever the locale, these flags do not keep every string
   control from reaching it. In a UTF-8 locale, when a filter processes the
   bytes it drops a `C2` that begins no character, so a removal cannot join a
-  `C2` and a raw byte into a C1 control. When it removes a control right
+  `C2` and a raw byte into a C1 control. With `--sanitize` that drop can put
+  the bytes on both sides of the `C2` together: `ESC ( C2 0` is written as
+  `ESC ( 0`, an escape that `--sanitize` also passes when it comes whole; in
+  the inputs tried it formed no control that `--sanitize` removes. When it
+  removes a control right
   after another character cut short and the byte after the control is one
   from 80 to BF, it writes `?` in front of that byte, also when the three
   come in different reads, so `E2 80`, a removed control and `AE` do not
