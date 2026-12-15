@@ -2,6 +2,49 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Security
+
+- Since 1.3.11, `--sanitize`, `--strip-ansi` and the default mode, in a
+  UTF-8 locale, could write a character the program never sent. A run of
+  cut-off controls, each one cancelled by the start of the next, such as
+  `ESC ( E2 80` over and over, that ends in a character a read cut off is
+  dropped whole once it passes the 16 KiB limit of the carry, that
+  character with it. The drop was not remembered, so the first byte of the
+  next read followed what was written before the run. With a character cut
+  short in front of the run, a byte from 80 to BF there made one character
+  with it: `x E2 80`, 4096 such controls and `C2`, then `AE y` in a later
+  read, gave the right-to-left override U+202E in every mode; `x C2`, 4096
+  such controls and `E2 80`, then `9D 0;T BEL`, gave U+009D, which opens an
+  OSC, without a flag. Under `--sanitize` and `--strip-ansi` no such input
+  that was tried gave a control (200 inputs). In 1.3.0 and 1.3.10 the text
+  in front of such a run was dropped with it, so nothing was left to join.
+  Only a device or program that sends such output on purpose reaches this.
+  Now PrismTTY writes `?` in front of such a byte, as it has since 1.6.11
+  after a string control dropped for its size, also when that byte comes
+  with a later read: the first input gives `x`, U+FFFD, `?`, U+FFFD and `y`
+  with `--sanitize` or `--strip-ansi`, and `x E2 80 ? AE y` without a flag.
+  A character that a read cut at the end of such a run now shows as `?` and
+  the rest of it as lone bytes (each U+FFFD with `--sanitize` or
+  `--strip-ansi`). Outside a UTF-8 locale, and when the carry stays
+  under 16 KiB, the output is unchanged. Versions 1.3.11, 1.3.12, 1.3.17,
+  1.4.0, 1.5.0, 1.6.0, 1.6.9, 1.7.0 and 1.7.1 have the bug; 1.3.0 and
+  1.3.10 do not, nor does 1.0.7, which drops nothing there (measured); the
+  others were not run. The effect on a real terminal was not run.
+
+### Release and QA
+
+- The two Dependabot workflows pause while a release pull request is open,
+  and the rebase workflow leaves a pull request alone that has a newer
+  `@dependabot rebase` comment. Anyone could open a pull request with a
+  release title, or write that comment, and so pause them. They now count
+  only a release pull request that the repository's owner opened, among up
+  to 1,000 open pull requests, and only such a comment from someone with
+  push access. A first change tested whether the pull request came from a
+  fork, which was not enough: anyone who can read the repository can open a
+  pull request between two of its branches. No product behavior changed.
+
 ## 1.7.1 - 2026-12-15
 
 ### Security

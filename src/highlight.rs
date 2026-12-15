@@ -325,8 +325,9 @@ pub(crate) fn terminal_reads_utf8() -> bool {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct OversizedStringControlFilter {
     mode: OversizedStringControlMode,
-    /// A dropped string ended with the last byte of a read, so the byte
-    /// after it comes with the next; see [`question_mark_after_dropped_string`].
+    /// A dropped string, or a carry dropped whole at its limit, ended with
+    /// the last byte of a read, so the byte after it comes with the next; see
+    /// [`question_mark_after_dropped_string`].
     dropped_string_ended_read: bool,
 }
 
@@ -671,7 +672,8 @@ impl OversizedStringControlFilter {
     }
 
     /// Whether the next read goes to [`Self::consume_discarded`]: a string
-    /// is being discarded, or one ended with the last read.
+    /// is being discarded, or one, or a carry dropped whole, ended with the
+    /// last read.
     pub(crate) fn takes_next_read(&self) -> bool {
         self.is_discarding() || self.dropped_string_ended_read
     }
@@ -697,8 +699,18 @@ impl OversizedStringControlFilter {
         self.mode = OversizedStringControlMode::Discarding(tracked.into_discarded());
     }
 
+    /// For a caller that has dropped all it carried at the limit, with no
+    /// string being discarded: the next read starts right after what was
+    /// written before, so its first byte is taken as the byte after a dropped
+    /// string.
+    pub(crate) fn dropped_whole_carry(&mut self) {
+        debug_assert!(!self.is_discarding());
+        self.dropped_string_ended_read = true;
+    }
+
     /// Consumes a new input chunk while an already-oversized control is open,
-    /// or the chunk after the one that ended such a control.
+    /// or the chunk after the one that ended such a control or a carry
+    /// dropped whole.
     /// The caller must pass only newly read bytes here, not a reassembled carry.
     /// A returned suffix begins immediately after the terminator/cancellation.
     pub(crate) fn consume_discarded(&mut self, bytes: &[u8]) -> Option<Vec<u8>> {
@@ -852,8 +864,10 @@ impl OversizedStringControlFilter {
 /// string gone the two would make one character the device never sent, and
 /// `C2` with `9D` is U+009D, which opens an OSC. The bytes in front have often
 /// gone out with an earlier read, so the `?` goes in front of the byte after
-/// the string, whatever stands before it. Returns whether `end` is the end of
-/// `bytes`, so that byte comes with the next read.
+/// the string, whatever stands before it. A run of controls dropped whole at
+/// the same limit, with a character cut off at its end, leaves the same gap.
+/// Returns whether `end` is the end of `bytes`, so that byte comes with the
+/// next read.
 fn question_mark_after_dropped_string(output: &mut Vec<u8>, bytes: &[u8], end: usize) -> bool {
     if !terminal_reads_utf8() {
         return false;

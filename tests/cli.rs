@@ -1765,6 +1765,53 @@ fn a_long_run_of_cut_off_controls_through_a_pty_leaks_no_part_of_a_control() {
     }
 }
 
+// A run of `ESC ( E2 80`, each cut off by the next ESC, ending in a character
+// that the third block of 8192 bytes cuts off, takes the carry past 16 KiB
+// with no control open at its end, so the run is dropped whole. In a UTF-8
+// locale the byte from 80 to BF that the fourth block starts with gets a `?`
+// in front, in every mode: with the run gone it would make one character with
+// the character cut short in front of the run, U+202E from `E2 80` and `AE`,
+// or U+009D, which opens an OSC, from `C2` and `9D`. Under the filters a cut
+// piece that is written is written as U+FFFD, and a lone `C2` is dropped.
+// Outside a UTF-8 locale no `?` is written.
+#[test]
+fn a_run_dropped_whole_at_the_carry_limit_joins_no_character_across_it() {
+    let run = b"\x1b(\xe2\x80".repeat(4096);
+    let front = b"p".repeat(8188);
+    let u202e = [&front, b"x\xe2\x80".as_slice(), &run, b"\xc2\xaey\n"].concat();
+    let u009d = [&front, b"x\xc2".as_slice(), &run, b"\xe2\x80\x9d0;T\x07y\n"].concat();
+    assert_eq!(u202e.len() - 3, 3 * 8192);
+    assert_eq!(u009d.len() - 7, 3 * 8192);
+    let in_utf8: [(&[u8], &[&str], &[u8]); 6] = [
+        (&u202e, &[], b"x\xe2\x80?\xaey\n"),
+        (&u202e, &["--sanitize"], b"x\xef\xbf\xbd?\xef\xbf\xbdy\n"),
+        (&u202e, &["--strip-ansi"], b"x\xef\xbf\xbd?\xef\xbf\xbdy\n"),
+        (&u009d, &[], b"x\xc2?\x9d0;T\x07y\n"),
+        (&u009d, &["--sanitize"], b"x?\xef\xbf\xbd0;T\x07y\n"),
+        (&u009d, &["--strip-ansi"], b"x?\xef\xbf\xbd0;T\x07y\n"),
+    ];
+    for (input, args, end) in in_utf8 {
+        let output = stdin_mode_output(input, args, "en_US.UTF-8");
+        assert!(
+            output == [&front, end].concat(),
+            "{args:?}: {} bytes, ending {:02x?}",
+            output.len(),
+            &output[output.len().saturating_sub(24)..]
+        );
+    }
+    for input in [&u202e, &u009d] {
+        for args in [&[][..], &["--sanitize"], &["--strip-ansi"]] {
+            let output = stdin_mode_output(input, args, "C");
+            assert!(
+                !output.contains(&b'?') && output.ends_with(b"y\n"),
+                "C, {args:?}: {} bytes, ending {:02x?}",
+                output.len(),
+                &output[output.len().saturating_sub(24)..]
+            );
+        }
+    }
+}
+
 // A terminal ends a string control at an ESC that does not start ST, so a
 // stray OSC introducer must not hold back or discard the output after it.
 #[test]
