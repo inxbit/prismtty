@@ -7489,6 +7489,22 @@ pub(crate) fn strip_string_escapes_after(reads: &mut FilteredReads, input: &[u8]
                         idx = input.len();
                         break;
                     }
+                    // The stream carries none of a control past the limit
+                    // to the next read but a character cut off at its end,
+                    // and in a UTF-8 locale the lone `C2` bytes that took
+                    // it past the limit are dropped below. What is left can
+                    // be short enough for the highlighter to hold open and
+                    // the next read to finish: `ESC [` and then `?42h`. So
+                    // each introducer of the chain is written as `^` or
+                    // `^?`, as the highlighter writes a control it gives up
+                    // on, and the next read is text.
+                    EscapeScan::IncompleteOversized if terminal_reads_utf8() => {
+                        let mut chain = input[copied..].to_vec();
+                        neutralize_restart_chain(&mut chain, 0, current - copied);
+                        extend_without_lone_c2(&mut sanitized, &chain, 0..chain.len());
+                        idx = input.len();
+                        break;
+                    }
                     EscapeScan::IncompleteWithinLimit | EscapeScan::IncompleteOversized => {
                         extend_without_lone_c2(&mut sanitized, input, copied..input.len());
                         idx = input.len();
@@ -9298,6 +9314,94 @@ rules:
             let input = [b"a", csi, rest].concat();
             assert_eq!(super::strip_string_escapes(&input), input, "{input:02x?}");
         }
+    }
+
+    // A control other than a string that a read leaves open more than 1 KiB
+    // (1024 bytes) after its first byte is not carried to the next read,
+    // apart from a character cut off at the end, so the filter writes it and
+    // keeps nothing of it. In
+    // a UTF-8 locale it drops the lone `C2` bytes that took the control past
+    // the limit, and what was left, `ESC [` alone, was finished by the next
+    // read: `?42h` there made a DECNRCM switch. Now each ESC and C1
+    // introducer of the chain is written as `^` or `^?`, as the highlighter
+    // writes a control it gives up on, and the next read is text. A control
+    // within the limit is carried from its introducer by the stream instead.
+    #[test]
+    fn sanitize_leaves_no_control_open_after_one_past_the_limit() {
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        let lone_c2 = vec![0xc2; 1100];
+        let mixed = [vec![0xc2; 600], vec![0; 600]].concat();
+        let nul = vec![0; 1100];
+        for (read, written) in [
+            ([b"x\x1b[".as_slice(), &lone_c2].concat(), b"x^[".to_vec()),
+            (
+                [b"x\xc2\x9b".as_slice(), &lone_c2].concat(),
+                b"x^?".to_vec(),
+            ),
+            (
+                [b"x\x1b[?4".as_slice(), &lone_c2].concat(),
+                b"x^[?4".to_vec(),
+            ),
+            (
+                [b"x\x1b[".as_slice(), &mixed].concat(),
+                [b"x^[".as_slice(), &[0; 600]].concat(),
+            ),
+            (
+                [b"x\x1b(\x1b[".as_slice(), &lone_c2].concat(),
+                b"x^(^[".to_vec(),
+            ),
+            (
+                [b"x\x1b[1\x1b[".as_slice(), &lone_c2].concat(),
+                b"x^[1^[".to_vec(),
+            ),
+            // 1025 bytes from the introducer.
+            (
+                [b"x\x1b[".as_slice(), &[0xc2; 1023]].concat(),
+                b"x^[".to_vec(),
+            ),
+            // Filler the filter keeps: the bytes the highlighter wrote before.
+            (
+                [b"x\x1b[".as_slice(), &nul].concat(),
+                [b"x^[".as_slice(), &nul].concat(),
+            ),
+        ] {
+            for rest in [b"?42hy".as_slice(), b"?42ly", b"?42ry", b"2hy"] {
+                let mut reads = super::FilteredReads::default();
+                let first = super::strip_string_escapes_after(&mut reads, &read);
+                assert_eq!(first, written, "{read:02x?}");
+                assert_eq!(
+                    super::incomplete_top_level_escape_start(&first),
+                    None,
+                    "a control is left open after {read:02x?}"
+                );
+                assert_eq!(super::strip_string_escapes_after(&mut reads, rest), rest);
+            }
+        }
+
+        // The stream carries a `C2` at the end of a read, which may begin a
+        // character, and judges the control without it: at 1024 bytes it
+        // carries the control too and filters it whole with the next read,
+        // at 1025 it carries only the `C2`.
+        let within = [b"x\x1b[".as_slice(), &[0xc2; 1023]].concat();
+        assert_eq!(super::incomplete_sanitize_start(&within), Some(1));
+        let past = [b"x\x1b[".as_slice(), &[0xc2; 1024]].concat();
+        assert_eq!(
+            super::incomplete_sanitize_start(&past),
+            Some(past.len() - 1)
+        );
+
+        // Outside a UTF-8 locale the filter keeps lone `C2` bytes and writes
+        // these reads as they came, as before, and leaves the control to the
+        // highlighter.
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        for read in [
+            [b"x\x1b[".as_slice(), &lone_c2].concat(),
+            [b"x\x9b".as_slice(), &lone_c2].concat(),
+            [b"x\x1b[".as_slice(), &nul].concat(),
+        ] {
+            assert_eq!(super::strip_string_escapes(&read), read, "{read:02x?}");
+        }
+        super::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
     // Preserve mode keeps such a string as one opaque control, so highlighting
