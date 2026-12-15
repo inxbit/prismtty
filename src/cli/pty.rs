@@ -3966,6 +3966,8 @@ fn call_previous_stack_fault_handler(
         if handler == libc::SIG_DFL || handler == libc::SIG_IGN {
             return;
         }
+        #[cfg(target_os = "linux")]
+        abort_by_default_action();
         if action.sa_flags & libc::SA_SIGINFO != 0 {
             // Rust's stack-overflow action uses SA_SIGINFO | SA_ONSTACK, an
             // empty mask and no SA_RESETHAND, so direct chaining here keeps
@@ -3996,6 +3998,36 @@ fn call_previous_stack_fault_handler(
             }
         }
     });
+}
+
+/// Rust's stack-overflow handler prints its report and calls abort. With
+/// PrismTTY's action on SIGABRT, the kernel puts that signal's frame on the
+/// alternate stack below the stack fault's frame and both handlers' frames.
+/// The standard library sizes that stack as max(SIGSTKSZ, AT_MINSIGSTKSZ),
+/// on x86_64 8192 bytes wherever AT_MINSIGSTKSZ is smaller; where a frame is
+/// large but still below that (AT_MINSIGSTKSZ 3632), the second frame does
+/// not fit and Linux ends the process by SIGSEGV instead. This handler has
+/// already tried the terminal restore, so SIGABRT gets its default action
+/// back first. That gives up the SIGABRT handler's second try, which could
+/// still restore when the first found the snapshot withdrawn during a
+/// raw-mode resume. A disposition PrismTTY did not install is left alone. If
+/// sigaction fails, the action stays as it was. This runs on the alternate
+/// stack before Rust's report, so it uses one action value to stay small.
+#[cfg(target_os = "linux")]
+fn abort_by_default_action() {
+    // SAFETY: sigaction and sigemptyset are async-signal-safe, and `action`
+    // is a valid, initialized local for every call.
+    unsafe {
+        let mut action = mem::zeroed::<libc::sigaction>();
+        if libc::sigaction(libc::SIGABRT, std::ptr::null(), &mut action) == 0
+            && is_fatal_signal_handler(&action)
+        {
+            action.sa_sigaction = libc::SIG_DFL;
+            action.sa_flags = 0;
+            libc::sigemptyset(&mut action.sa_mask);
+            libc::sigaction(libc::SIGABRT, &action, std::ptr::null_mut());
+        }
+    }
 }
 
 fn finish_fatal_signal(signal: libc::c_int) {
@@ -6317,6 +6349,182 @@ mod tests {
             String::from_utf8_lossy(&output)
         );
         assert!(restored, "stack overflow left the terminal raw: {output:?}");
+    }
+
+    // A stack overflow is handled on the thread's alternate signal stack, and
+    // so is a caught SIGABRT raised from that handler, in a second signal
+    // frame below the first. The standard library sizes that stack from the
+    // processor (max(SIGSTKSZ, AT_MINSIGSTKSZ)), so this probe makes the size
+    // the variable: its overflow thread first puts in an alternate stack of
+    // `size` bytes over a guard page, mapped as the standard library maps its
+    // own. The test raises the size from MINSIGSTKSZ in steps of 256 bytes to
+    // the first one at which Rust's report is printed, and goes on for 3072
+    // bytes past it. From 1024 bytes past that first size on, every size must
+    // end by SIGABRT with the terminal restored. The first four may still end
+    // by SIGSEGV after the report, likely because abort() itself runs out of
+    // the stack there, which no SIGABRT action changes; the standard library
+    // never gives a thread a stack that small. How far that reaches depends
+    // on the Rust version's own report and abort code, so the margin is
+    // generous. When SIGABRT takes a second frame, SIGSEGV after the report
+    // reached at least 2048 bytes past the first report in the runs measured,
+    // so those four sizes cannot hide it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stack_overflow_report_ends_in_sigabrt_on_small_alternate_stacks() {
+        use std::io::Write;
+        use std::os::unix::process::ExitStatusExt;
+
+        const REJECTED: &str = "ALTERNATE STACK REJECTED";
+        const SETUP_FAILED: &str = "ALTERNATE STACK SETUP FAILED";
+        let probe = "stack_overflow_report_ends_in_sigabrt_on_small_alternate_stacks";
+        if let Some(size) = probe_state(probe) {
+            #[allow(unconditional_recursion)]
+            #[inline(never)]
+            fn overflow(depth: usize) -> usize {
+                let padding = [0_u8; 1024];
+                std::hint::black_box(&padding);
+                overflow(depth.wrapping_add(1)).wrapping_add(usize::from(padding[depth & 1023]))
+            }
+
+            let size: usize = size.parse().expect("alternate stack size");
+            let session = super::TerminalSession::start(true, false).expect("start raw session");
+            println!("READY");
+            std::io::stdout().flush().expect("flush READY");
+            // No core file for the many crashes of this test: a core_pattern
+            // pipe may ignore the RLIMIT_CORE of 0 that the probe runner sets.
+            // The terminal restore and Rust's report read no /proc file.
+            // SAFETY: PR_SET_DUMPABLE takes one integer argument and changes
+            // only whether this process may be dumped or traced.
+            let undumpable = unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0 as libc::c_ulong) };
+            assert_eq!(undumpable, 0, "make the probe undumpable");
+            let thread = std::thread::Builder::new()
+                .name("overflow-probe".to_owned())
+                .stack_size(64 * 1024)
+                .spawn(move || {
+                    // SAFETY: sysconf has no preconditions.
+                    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
+                    // SAFETY: a new private anonymous mapping, never unmapped,
+                    // so the stack outlives every handler that runs on it.
+                    let base = unsafe {
+                        libc::mmap(
+                            std::ptr::null_mut(),
+                            page + size,
+                            libc::PROT_READ | libc::PROT_WRITE,
+                            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_STACK,
+                            -1,
+                            0,
+                        )
+                    };
+                    if base == libc::MAP_FAILED {
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!("{SETUP_FAILED}: map: {error}"));
+                    }
+                    // SAFETY: the first page of the mapping above is the guard.
+                    if unsafe { libc::mprotect(base, page, libc::PROT_NONE) } != 0 {
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!("{SETUP_FAILED}: guard: {error}"));
+                    }
+                    // SAFETY: stack_t is a plain C struct; the fields used are
+                    // set below and the rest stay zero.
+                    let mut stack = unsafe { std::mem::zeroed::<libc::stack_t>() };
+                    // SAFETY: the mapping holds `page + size` bytes.
+                    stack.ss_sp = unsafe { base.cast::<u8>().add(page) }.cast();
+                    stack.ss_size = size;
+                    // SAFETY: `stack` names the mapping above, and this thread
+                    // is not running on an alternate stack.
+                    if unsafe { libc::sigaltstack(&stack, std::ptr::null_mut()) } != 0 {
+                        let error = std::io::Error::last_os_error();
+                        return Err(format!("{REJECTED}: {error}"));
+                    }
+                    Ok(overflow(0))
+                })
+                .expect("spawn overflow thread");
+            let Ok(Err(line)) = thread.join() else {
+                panic!("stack-overflow probe survived");
+            };
+            drop(session);
+            println!("{line}");
+            assert!(line.starts_with(REJECTED), "{line}");
+            return;
+        }
+
+        let contains = |output: &[u8], text: &str| {
+            output
+                .windows(text.len())
+                .any(|window| window == text.as_bytes())
+        };
+        // SAFETY: getauxval has no preconditions; it returns 0 for an entry
+        // the kernel does not supply.
+        let minimum = unsafe { libc::getauxval(libc::AT_MINSIGSTKSZ) } as usize;
+        let last = 3 * minimum.max(libc::MINSIGSTKSZ) + 4096;
+        let mut table = format!(
+            "alternate stack sizes from {} by 256 to the first report (sought up to \
+             {last}) and 3072 past it, AT_MINSIGSTKSZ {minimum}\n\
+             {:>6}  {:<6}  {:<6}  {:<8}  {:<8}\n",
+            libc::MINSIGSTKSZ,
+            "size",
+            "report",
+            "abort",
+            "end",
+            "restored"
+        );
+        let mut details = String::new();
+        let mut first_report: Option<usize> = None;
+        let mut failed = 0;
+        let mut size = libc::MINSIGSTKSZ;
+        while first_report.map_or(size <= last, |first| size <= first + 3072) {
+            let (status, output, restored, timed_out) =
+                run_raw_fatal_probe_for(probe, &size.to_string());
+            let yes_no = |value: bool| if value { "yes" } else { "no" };
+            if status.success() && contains(&output, REJECTED) {
+                table.push_str(&format!(
+                    "{size:>6}  {:<6}  {:<6}  {:<8}  {:<8}\n",
+                    "-", "-", "rejected", "-"
+                ));
+                size += 256;
+                continue;
+            }
+            let report = contains(&output, "has overflowed its stack");
+            if report && first_report.is_none() {
+                first_report = Some(size);
+            }
+            let end = match (timed_out, status.signal()) {
+                (true, _) => "timeout".to_owned(),
+                (false, Some(libc::SIGABRT)) => "SIGABRT".to_owned(),
+                (false, Some(libc::SIGSEGV)) => "SIGSEGV".to_owned(),
+                (false, Some(libc::SIGBUS)) => "SIGBUS".to_owned(),
+                (false, Some(signal)) => format!("signal {signal}"),
+                (false, None) => format!("exit {}", status.code().unwrap_or(-1)),
+            };
+            let signal = if timed_out { None } else { status.signal() };
+            let holds = match first_report {
+                None => signal.is_some(),
+                Some(first) if size < first + 1024 => {
+                    matches!(signal, Some(libc::SIGABRT | libc::SIGSEGV)) && restored
+                }
+                Some(_) => signal == Some(libc::SIGABRT) && restored,
+            };
+            table.push_str(&format!(
+                "{size:>6}  {:<6}  {:<6}  {end:<8}  {:<8}{}\n",
+                yes_no(report),
+                yes_no(contains(&output, "fatal runtime error")),
+                yes_no(restored),
+                if holds { "" } else { "  FAIL" }
+            ));
+            if !holds {
+                failed += 1;
+                details.push_str(&format!("{size}: {:?}\n", String::from_utf8_lossy(&output)));
+            }
+            size += 256;
+        }
+        assert!(
+            failed == 0 && first_report.is_some(),
+            "{failed} sizes failed, first report at {first_report:?} (from 1024 bytes \
+             past it every size must end by SIGABRT with the terminal restored; the \
+             first four may end by SIGSEGV)\n\
+             {table}{details}"
+        );
+        println!("{table}");
     }
 
     fn saved_stack_action_is_not_fatal(signal: libc::c_int) -> bool {

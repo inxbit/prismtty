@@ -2,6 +2,28 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Since 1.6.9, on Linux, a Rust stack overflow in a session that puts the
+  terminal in raw mode could end PrismTTY by SIGSEGV instead of SIGABRT,
+  after the terminal was restored and Rust had printed its report. PrismTTY
+  also handles SIGABRT there, so the SIGABRT that Rust's report ends with
+  needed a second signal frame on the thread's alternate signal stack,
+  below the stack fault's; where it did not fit, the kernel ended the
+  process by SIGSEGV. Every processor tried without this fix has a range of
+  alternate stack sizes where this happens; the standard library's own size
+  of 8192 bytes on x86-64 lies inside it on processors with AT_MINSIGSTKSZ
+  3632 (seen on two GitHub runner types, with glibc 2.39), and there the
+  unit test `rust_stack_overflow_reports_and_restores_the_terminal` failed.
+  PrismTTY now gives SIGABRT back its default action on that path before
+  it calls Rust's handler, so the process ends by SIGABRT. That gives up a
+  second try at the terminal restore that PrismTTY's SIGABRT handler made.
+  Sessions that do not use raw mode do not handle SIGABRT and are
+  unchanged, and so is macOS. A new Linux unit test checks the end over a
+  range of alternate stack sizes.
+
 ## 1.7.2 - 2026-12-15
 
 ### Security
