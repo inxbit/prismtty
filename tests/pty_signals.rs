@@ -238,9 +238,12 @@ struct CaptureTask {
 impl CaptureTask {
     fn from_master(master: &dyn portable_pty::MasterPty) -> Self {
         let master_fd = master.as_raw_fd().expect("PTY master fd");
-        // SAFETY: `master_fd` is the open PTY master; dup returns a fresh descriptor this test
-        // owns.
-        let reader_fd = unsafe { libc::dup(master_fd) };
+        // Close-on-exec: a child started through std `Command` while this copy
+        // is open would otherwise keep it for its whole life, and the terminal
+        // would not hang up when this test closes its own descriptors.
+        // SAFETY: `master_fd` is the open PTY master; F_DUPFD_CLOEXEC returns a fresh descriptor
+        // this test owns.
+        let reader_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0) };
         assert!(reader_fd >= 0, "duplicate PTY master fd failed");
         // SAFETY: `reader_fd` is a freshly duplicated descriptor that nothing else owns or closes.
         let reader = unsafe { File::from_raw_fd(reader_fd) };
@@ -1480,7 +1483,13 @@ fn ending_signals_restore_raw_terminal_state_and_keep_a_handled_exit_code() {
 /// destructor that removes the session's pid file, so each closed window or
 /// `kill` used to leave one behind in `pids.d`.
 fn assert_pid_file_removed_after(signal: libc::c_int) {
+    use std::os::unix::fs::PermissionsExt;
+
     let runtime_dir = tempfile::tempdir().expect("runtime directory");
+    // A temporary directory takes its mode from the umask, and a runtime
+    // directory that the group can write to is refused.
+    std::fs::set_permissions(runtime_dir.path(), std::fs::Permissions::from_mode(0o700))
+        .expect("runtime directory mode");
     let marker_dir = tempfile::tempdir().expect("signal child marker directory");
     let child_pid_path = marker_dir.path().join("child.pid");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
@@ -3420,11 +3429,23 @@ fn wait_for_own_child(pid: libc::pid_t, timeout: Duration) -> Option<libc::c_int
     }
 }
 
-/// A pipe as two owned files: (read end, write end).
+/// A pipe as two owned files: (read end, write end), close-on-exec from just
+/// after pipe() returns. A child started through std `Command` while an end
+/// is open, by this test or another one, would otherwise keep a copy of it
+/// for its whole life, and the other end would not see it close.
 fn pipe_files() -> (File, File) {
     let mut fds = [0; 2];
     // SAFETY: `fds` is a valid array of two c_int that pipe fills on success.
     assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe");
+    for fd in fds {
+        // SAFETY: F_GETFD and F_SETFD take integer arguments and the descriptor is open.
+        let set = unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            assert!(flags >= 0, "F_GETFD");
+            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC)
+        };
+        assert_eq!(set, 0, "FD_CLOEXEC");
+    }
     // SAFETY: both descriptors were just created and nothing else owns them.
     unsafe { (File::from_raw_fd(fds[0]), File::from_raw_fd(fds[1])) }
 }
@@ -3555,6 +3576,10 @@ fn ask_for_a_reload_short_of_descriptors(
     let (home, runtime) = (dir.path().join("home"), dir.path().join("runtime"));
     for private in [&home, &runtime] {
         std::fs::create_dir(private).expect("private directory");
+        // Private whatever the umask: a runtime directory that the group
+        // can write to is refused.
+        std::fs::set_permissions(private, std::os::unix::fs::PermissionsExt::from_mode(0o700))
+            .expect("private directory mode");
     }
     let arguments: Vec<std::ffi::OsString> = vec![
         "-c".into(),
@@ -3711,9 +3736,10 @@ fn assert_hangup_exits_cleanly(script: &str, pending_input: usize) {
         // Queue more input than the wrapped child's PTY holds, so the input
         // forwarder is blocked writing it when the hangup arrives.
         let master_fd = pair.master.as_raw_fd().expect("PTY master fd");
-        // SAFETY: `master_fd` is the open PTY master; dup returns a fresh descriptor this test
-        // owns.
-        let writer_fd = unsafe { libc::dup(master_fd) };
+        // Close-on-exec for the reason given in `CaptureTask::from_master`.
+        // SAFETY: `master_fd` is the open PTY master; F_DUPFD_CLOEXEC returns a fresh descriptor
+        // this test owns.
+        let writer_fd = unsafe { libc::fcntl(master_fd, libc::F_DUPFD_CLOEXEC, 0) };
         assert!(writer_fd >= 0, "duplicate PTY master fd failed");
         // SAFETY: `writer_fd` is a freshly duplicated descriptor that nothing else owns or closes.
         let mut writer = unsafe { File::from_raw_fd(writer_fd) };
@@ -5489,8 +5515,6 @@ impl OnTerminal {
         start_with_signals(&mut command, Leader::SessionOnTerminal, &signals);
         let wrapper = ProcessGuard::new(command.spawn().expect("spawn ptty"));
         let pid = wrapper.pid();
-        // Made after the spawn: its descriptor is not close-on-exec, and a
-        // wrapper that inherited it would keep the terminal from hanging up.
         let capture = CaptureTask::from_master(&*pair.master);
         let session = Self {
             _sweep: SessionSweep::new(pid, scratch.sessions()),
@@ -6422,14 +6446,6 @@ fn an_output_failure_after_a_handled_term_ends_with_143() {
 
     let scratch = Scratch::new();
     let (mut read_end, write_end) = pipe_files();
-    // Kept from the wrapper, which would otherwise hold the pipe open.
-    for end in [&read_end, &write_end] {
-        // SAFETY: F_GETFD and F_SETFD take integer arguments and the descriptor is open.
-        unsafe {
-            let flags = libc::fcntl(end.as_raw_fd(), libc::F_GETFD);
-            libc::fcntl(end.as_raw_fd(), libc::F_SETFD, flags | libc::FD_CLOEXEC);
-        }
-    }
     let mut command = scratch.wrapper(
         &[],
         // The command writes for a second while it is still running, so

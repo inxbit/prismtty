@@ -16,6 +16,41 @@ All notable changes to PrismTTY are documented here.
   longer stops at ten files handed to its https method, so the method may
   send 11 requests at once where it sent at most 10. apt's retries, their
   delays and the time limits are unchanged. No product behavior changed.
+- Four tests now cover the U+FFFD that 1.7.0 writes at the end of the
+  output: the stream returns the error of that write, `profiles test`
+  writes it before its flush, the stream writes it before the rule
+  messages, and the stream's last flush is made and its error returned.
+  Before, a build with any of these wrong passed every test. No product
+  behavior changed.
+- Three unit tests of the stream from 1.6.14 failed now and then on a
+  loaded Mac (3 of 12 runs of the unit tests at a load average of 50 to
+  100). A command that another test started at the same moment held a copy
+  of the write end of the tests' pipe until its exec, so the pipe the test
+  had closed did not read as closed, and the stream rightly drew the held
+  line one write early. The tests' helper now polls the pipe after the
+  last read and makes the run again on a new pipe when another process
+  still holds the write end. Under child stress the tests failed 346 times
+  in 2,000 runs before and 0 times after. No product behavior changed.
+- More tests were corrected; no product behavior changed.
+  `a_line_held_for_a_closed_source_is_drawn_at_the_end_of_input` passed on
+  a build that drew a line held for the end of input as program output, as
+  before 1.6.14, because its line held nothing such a build draws
+  differently; the line now holds a command with an address and is
+  compared with the bytes written when nothing waits (the hold happens on
+  macOS). The Linux unit test
+  `child_exit_reader_ends_at_a_hangup_alone_without_reading` waited with
+  no limit when a command that another test started held a copy of its
+  terminal's slave; it now asks the master for the hangup first and opens
+  a new terminal pair when another process holds the slave. The three
+  terminal-hangup tests and the two tests that run with few descriptors to
+  spare, in `tests/pty_signals.rs`, could fail on a loaded machine when
+  such a command kept a copy of a terminal master or of a pipe end made
+  without the close-on-exec flag; those copies are now close-on-exec, and
+  for the hangup tests a gap of about 1 ms in the PTY library's own open
+  remains. Four tests failed under a umask of 002, the default for a user
+  on Ubuntu: they made the runtime directory with a mode taken from the
+  umask, and PrismTTY refuses a runtime directory that the group can write
+  to; they now make it private.
 
 ## 1.7.0 - 2026-12-11
 

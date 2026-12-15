@@ -12296,6 +12296,7 @@ mod tests {
     #[test]
     fn child_exit_reader_ends_at_a_hangup_alone_without_reading() {
         use std::io::Read;
+        use std::os::fd::AsRawFd;
 
         struct MustNotRead;
         impl Read for MustNotRead {
@@ -12304,12 +12305,30 @@ mod tests {
             }
         }
 
-        let pty = nix::pty::openpty(None, None).expect("openpty");
-        drop(pty.slave);
+        // A command that another test starts while a pair is open can hold a
+        // copy of its slave: until its exec, or, when it starts between
+        // `openpty` and the close-on-exec flag, for its whole life and that
+        // of the commands it starts. The master then reports no hangup once
+        // this test closes its slave, and the reader, which polls with no
+        // timeout, would wait for that command, so the pair is made again.
+        // Once the master reports a hangup, no copy of the slave is left
+        // anywhere to hand on.
+        let master = (0..100)
+            .find_map(|_| {
+                let pty = nix::pty::openpty(None, None).expect("openpty");
+                for fd in [pty.master.as_raw_fd(), pty.slave.as_raw_fd()] {
+                    super::set_fd_cloexec(fd).expect("close-on-exec");
+                }
+                drop(pty.slave);
+                let [revents] =
+                    super::poll_input([pty.master.as_raw_fd()], 0).expect("poll the master");
+                (revents & libc::POLLHUP != 0).then_some(pty.master)
+            })
+            .expect("the master of every pair reported no hangup once its slave was closed");
         let (exit_read, _exit_write) = test_pipe();
         let mut reader = super::ChildExitReader::new(
             MustNotRead,
-            std::os::fd::AsRawFd::as_raw_fd(&pty.master),
+            master.as_raw_fd(),
             exit_read,
             Arc::new(AtomicBool::new(false)),
         );
