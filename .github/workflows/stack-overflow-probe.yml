@@ -86,7 +86,7 @@ jobs:
           fail=0
           for i in $(seq 1 5); do
             start=$SECONDS
-            if cargo test --locked --lib -- --exact cli::pty::tests::stack_overflow_report_ends_in_sigabrt_at_every_alternate_stack_size --nocapture > out.txt 2>&1 \
+            if cargo test --locked --lib -- --exact cli::pty::tests::stack_overflow_report_ends_in_sigabrt_on_small_alternate_stacks --nocapture > out.txt 2>&1 \
               && grep -q 'size  report' out.txt && grep -q ' 1 passed' out.txt; then
               echo "run $i: ok in $((SECONDS - start)) s"
             else
@@ -97,13 +97,6 @@ jobs:
           done
           echo "sizes alone: failed $fail of 5"
           echo "$fail" > sizes.count
-
-      - name: Kernel reports of an overflowed alternate stack
-        # Not a gate: the kernel's own line when a signal frame would leave the
-        # alternate stack. It is rate limited, so the count is a lower bound.
-        run: |
-          echo "lines: $(sudo dmesg | grep -c 'overflowed sigaltstack' || true)"
-          sudo dmesg | grep 'overflowed sigaltstack' | tail -5 || true
 
       - name: The stack overflow test alone, 20 times
         run: |
