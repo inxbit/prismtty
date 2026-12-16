@@ -1830,6 +1830,39 @@ impl StreamingHighlighter {
         !self.passthrough_single_byte_chunks && flushable_pending_len(&self.pending) > 0
     }
 
+    /// Whether any byte pushed so far is still held back: a tail, a control
+    /// or character cut off at its end, or a read held for the output after
+    /// it. A byte written past the stream comes after every byte pushed
+    /// before it only when none is.
+    pub(crate) fn holds_output(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    /// Draws what is held when all of it is a character cut off at its end
+    /// that the caller has read whole: the byte it read after it does not
+    /// continue it. Nothing otherwise.
+    pub(crate) fn flush_whole_character(&mut self) -> Vec<u8> {
+        if incomplete_utf8_start(&self.pending) != Some(0) {
+            return Vec::new();
+        }
+        let flushed = AnsiChunk::new(std::mem::take(&mut self.pending));
+        let output = self.highlight_output_chunk(&flushed);
+        self.observe_interactive_visible_chunk(&flushed);
+        output
+    }
+
+    /// The character cut off at the end of what is held that
+    /// [`Self::buffered_echo`] leaves out and [`Self::flush_whole_character`]
+    /// draws once the buffered echo is written. Empty when there is none.
+    pub(crate) fn held_character(&self) -> &[u8] {
+        let held = &self.pending[self.buffered_echo().len()..];
+        if incomplete_utf8_start(held) == Some(0) {
+            held
+        } else {
+            &[]
+        }
+    }
+
     /// The raw bytes that [`Self::flush_buffered_echo`] would surface right now:
     /// the buffered trailing token, minus any incomplete trailing escape. Empty
     /// when nothing would flush. The read loop matches these against recently
@@ -10731,6 +10764,40 @@ rules:
             );
             assert_eq!(flushed.finish(), unheld_finish);
         }
+    }
+
+    // What is held is drawn for a letter written after it only when all of
+    // it is a character cut off, which the stream has read whole: not a
+    // control cut off, nor one after such a character. An interactive stream
+    // sees it on the line, as it sees echo it flushes.
+    #[test]
+    fn flush_whole_character_draws_only_a_character_held_alone() {
+        let highlighter =
+            Highlighter::from_config(PrismConfig::default()).expect("empty config compiles");
+        for character in [&b"\xe9"[..], b"\xe2\x80"] {
+            let mut alone = StreamingHighlighter::new(highlighter.clone());
+            let mut written = alone.push(b"ab ");
+            written.extend(alone.push(character));
+            written.extend(alone.flush_held_tail());
+            assert_eq!(written, b"ab ", "{character:02x?}");
+            assert_eq!(alone.held_character(), character);
+            assert_eq!(alone.flush_whole_character(), character);
+            assert!(!alone.holds_output());
+        }
+        for held in [&b"\x1b["[..], b"\xe9\x1b["] {
+            let mut stream = StreamingHighlighter::new(highlighter.clone());
+            stream.push(held);
+            assert_eq!(stream.held_character(), b"", "{held:02x?}");
+            assert_eq!(stream.flush_whole_character(), b"", "{held:02x?}");
+            assert!(stream.holds_output(), "{held:02x?}");
+        }
+        let mut prompt = StreamingHighlighter::new_interactive(highlighter);
+        prompt.push(b"FGT01 # ");
+        assert_eq!(prompt.push(b"\xe9"), b"");
+        assert_eq!(prompt.held_character(), b"\xe9");
+        assert_eq!(prompt.flush_whole_character(), b"\xe9");
+        assert!(!prompt.holds_output());
+        assert!(prompt.visible_line_tail.ends_with(b"# \xe9"));
     }
 
     // A read that ends in a prompt and a typed command, held while output

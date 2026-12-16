@@ -492,6 +492,92 @@ fn wrapped_command_draws_a_held_prompt_on_a_pipe_once_its_output_is_quiet() {
     assert_eq!(output, b"Choice 1:2:\nx\n");
 }
 
+// Outside a UTF-8 locale a Latin-1 letter at the end of the input so far is
+// held as the start of a character. Once the input is quiet it is written,
+// before more input comes, under every flag. The bytes after it are read with
+// it in front, as if it had not been written: `E9 80 9D` is one character,
+// and its `9D` is not read as the start of an OSC.
+#[test]
+fn stdin_mode_writes_a_latin1_letter_that_ends_the_input_once_it_is_quiet() {
+    use std::io::Read;
+    use std::time::Instant;
+
+    let home = tempfile::tempdir().expect("scratch home");
+    let config = home.path().join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    for flags in [&[][..], &["--sanitize"], &["--strip-ansi"]] {
+        let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", home.path())
+            .env("XDG_CONFIG_HOME", home.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", home.path().join("runtime"))
+            .env("LC_ALL", "C")
+            .args(["--profile", "generic", "--config"])
+            .arg(&config)
+            .args(flags)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("prismtty starts");
+        let mut stdin = child.stdin.take().expect("stdin pipe");
+        stdin.write_all(b"caf\xe9").expect("input writes");
+        let mut stdout = child.stdout.take().expect("stdout pipe");
+        let (chunks, received) = std::sync::mpsc::channel();
+        let reader = thread::spawn(move || {
+            let mut buffer = [0_u8; 4096];
+            while let Ok(read @ 1..) = stdout.read(&mut buffer) {
+                if chunks.send(buffer[..read].to_vec()).is_err() {
+                    break;
+                }
+            }
+        });
+        // The letter is due 250 ms after it was written; without the quiet
+        // release it never comes before the rest, however long this waits.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut output = Vec::new();
+        while !output.ends_with(b"\xe9") {
+            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            match received.recv_timeout(left) {
+                Ok(chunk) => output.extend(chunk),
+                Err(_) => break,
+            }
+        }
+        let before_the_rest = output.clone();
+        stdin.write_all(b"\x80\x9d ok\n").expect("rest writes");
+        drop(stdin);
+        output.extend(received.iter().flatten());
+        reader.join().expect("reader ends");
+        assert!(child.wait().expect("prismtty exits").success());
+        assert_eq!(without_colors(&before_the_rest), b"caf\xe9", "{flags:?}");
+        assert_eq!(
+            without_colors(&output),
+            b"caf\xe9\x80\x9d ok\n",
+            "{flags:?}"
+        );
+    }
+}
+
+/// `output` without the SGR sequences the highlighter writes, byte for byte.
+fn without_colors(output: &[u8]) -> Vec<u8> {
+    let mut plain = Vec::new();
+    let mut at = 0;
+    while at < output.len() {
+        if output[at..].starts_with(b"\x1b[") {
+            if let Some(end) = output[at..].iter().position(|byte| *byte == b'm') {
+                at += end + 1;
+                continue;
+            }
+        }
+        plain.push(output[at]);
+        at += 1;
+    }
+    plain
+}
+
 /// Runs prismtty in stdin mode with `args` in a scratch home, its stdin a pipe
 /// that holds all of `input` before it starts, so that its first read takes
 /// the first 8 KiB and the rest is already waiting. With `terminal`, its

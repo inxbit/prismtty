@@ -23,6 +23,26 @@ All notable changes to PrismTTY are documented here.
   Sessions that do not use raw mode do not handle SIGABRT and are
   unchanged, and so is macOS. A new Linux unit test checks the end over a
   range of alternate stack sizes.
+- Outside a UTF-8 locale, for example with `LC_ALL=C`, a byte from `C2` to
+  `F4` that ended a read was held as the start of a UTF-8 character until
+  more output came. There such a byte is a letter, such as the Latin-1 `E9`
+  at the end of a prompt, so a program's last letter showed late and the
+  echo of a typed accented letter showed one key late. When nothing else
+  is held, a byte from `C3` to `F4` is now written once the output has been
+  quiet for 250 ms, or at once when it is the echo of a key just typed;
+  `ab E9 E9` shows both letters. The bytes after it are read as before, so
+  the output is that of one read of the same bytes, with two differences:
+  the letter stays where one read drops it with a run of cut-off controls
+  past the 16 KiB carry limit, and a color that one read starts or ends in
+  front of the letter can start or end after it. A lone `C2` still waits
+  for the next read, because the next read can make it part of a control;
+  a letter that ends a recalled or completed command line is not matched
+  to a key and waits for the 250 ms; input read from a regular file is
+  never quiet, and there the letter waits for the next read. A UTF-8
+  locale is unchanged. By measurement on macOS, the echo of a typed letter
+  was late since 1.0.12 and a program's last letter on a terminal since
+  1.0.10; on a pipe it was late in every version run, 1.0.7 the oldest.
+  The fix was run on macOS and on Linux.
 
 ## 1.7.2 - 2026-12-15
 

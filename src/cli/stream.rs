@@ -15,7 +15,7 @@ use crate::highlight::{
     OversizedStringControlFilter, RuleIdentityRegistry, StreamingHighlighter,
     incomplete_sanitize_start, is_incomplete_utf8_prefix, open_control_start,
     read_screen_titles_as_apc, strip_ansi, strip_ansi_after, strip_string_escapes,
-    strip_string_escapes_after,
+    strip_string_escapes_after, terminal_reads_utf8,
 };
 use crate::profile_runtime::{Foreground, GroupState, ProfileRuntime, TerminalProbe};
 use crate::profiles::ProfileStore;
@@ -42,6 +42,48 @@ struct ChunkFilterState {
     carry: Vec<u8>,
     oversized_string_controls: OversizedStringControlFilter,
     filtered_reads: FilteredReads,
+    written_letter: WrittenLetter,
+}
+
+/// Where the letter is that the stream wrote ahead of the read after it (see
+/// [`ChunkFilterState::held_letter`]). It stays in front of the bytes that
+/// read brings, so they are read as if it had not been written, and the
+/// session takes it out of what it writes for them, where it is still there.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WrittenLetter {
+    #[default]
+    None,
+    /// It is the first byte of the carry.
+    Carried,
+    /// It, or a byte the same as it, is the first byte of the chunk the
+    /// last read made.
+    InChunk(u8),
+}
+
+impl ChunkFilterState {
+    /// The byte to write once the source is quiet, or at once when it is the
+    /// echo of a key: outside a UTF-8 locale, a carry that is one byte from
+    /// C3 to F4 and nothing else. It is held as the start of a character the
+    /// next read may complete; in Latin-1 it is a letter, which would
+    /// otherwise wait for that read. A lone `C2` waits: the filters read it
+    /// with a byte from 80 to 9F after it as a C1 control in every locale, so
+    /// the next read can still make it part of a control to remove. A carry
+    /// of more bytes holds one from 80 to BF after it, which is a C1 control
+    /// on an 8-bit terminal that the next read can still make part of a
+    /// control to remove, so it waits. So does a letter while a string is
+    /// being dropped.
+    fn held_letter(&self) -> Option<u8> {
+        match self.carry.as_slice() {
+            [letter @ 0xc3..=0xf4]
+                if self.written_letter == WrittenLetter::None
+                    && !terminal_reads_utf8()
+                    && !self.oversized_string_controls.takes_next_read() =>
+            {
+                Some(*letter)
+            }
+            _ => None,
+        }
+    }
 }
 
 /// Cumulative per-rule matching time after which the session warns once that a
@@ -640,6 +682,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         trace.log("FLUSH", reason.as_bytes());
         session.flush_input_echo(writer, &trace)?;
     }
+    flush_echoed_letter(&mut session, &mut chunk_filter, writer, &trace, &input)?;
     report_rule_messages(&mut session, writer, &trace, &input)?;
     flush_before_wait(&mut session, writer, &trace, &input)?;
 
@@ -652,13 +695,14 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         // The watched command's prompt is the waiting line: once the
         // terminal stays quiet for the same holdback, check that the
         // command ended.
-        if held_output_pending(&session, &profile_runtime, &input)
+        if held_output_pending(&session, &profile_runtime, &input, &chunk_filter)
             && !session.child_exit_seen()
             && input.quiet_for(PROGRAM_OUTPUT_HOLDBACK)
         {
             flush_held_after_quiet(
                 &mut session,
                 &mut profile_runtime,
+                &mut chunk_filter,
                 terminal,
                 writer,
                 &trace,
@@ -670,6 +714,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
                 flush_held_after_quiet(
                     &mut session,
                     &mut profile_runtime,
+                    &mut chunk_filter,
                     terminal,
                     writer,
                     &trace,
@@ -689,6 +734,10 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             options.sanitize,
             &mut chunk_filter,
         );
+        if let WrittenLetter::InChunk(letter) = chunk_filter.written_letter {
+            chunk_filter.written_letter = WrittenLetter::None;
+            session.letter_written_ahead = Some(letter);
+        }
         input_bytes += read;
         if let Some(next_profile_names) = observe_dynamic_profile(
             &mut profile_runtime,
@@ -777,6 +826,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             trace.log("FLUSH", reason.as_bytes());
             session.flush_input_echo(writer, &trace)?;
         }
+        flush_echoed_letter(&mut session, &mut chunk_filter, writer, &trace, &input)?;
         report_rule_messages(&mut session, writer, &trace, &input)?;
         flush_before_wait(&mut session, writer, &trace, &input)?;
     }
@@ -794,6 +844,11 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     }
 
     if !chunk_filter.carry.is_empty() {
+        // A letter written ahead is still the first byte of the carry. The
+        // filters below take out no control in front of it.
+        if chunk_filter.written_letter == WrittenLetter::Carried {
+            session.letter_written_ahead = Some(chunk_filter.carry[0]);
+        }
         let trailing = if is_incomplete_utf8_prefix(&chunk_filter.carry) {
             std::mem::take(&mut chunk_filter.carry)
         } else if options.strip_ansi {
@@ -827,12 +882,14 @@ fn held_output_pending(
     session: &HighlightSession<'_>,
     profile_runtime: &Option<ProfileRuntime>,
     input: &InputSource,
+    chunk_filter: &ChunkFilterState,
 ) -> bool {
     (input.interactive && !session.buffered_echo().is_empty())
         || session.holds_tail()
         || profile_runtime
             .as_ref()
             .is_some_and(ProfileRuntime::waiting_prompt_pending)
+        || chunk_filter.held_letter().is_some()
 }
 
 /// Draws only state held for a quiet-source decision. The stream itself stays
@@ -841,6 +898,7 @@ fn held_output_pending(
 fn flush_held_after_quiet<W: Write>(
     session: &mut HighlightSession<'_>,
     profile_runtime: &mut Option<ProfileRuntime>,
+    chunk_filter: &mut ChunkFilterState,
     terminal: &dyn TerminalProbe,
     writer: &mut W,
     trace: &IoTrace,
@@ -873,7 +931,83 @@ fn flush_held_after_quiet<W: Write>(
         report_rule_messages(session, writer, trace, input)?;
         flush_before_wait(session, writer, trace, input)?;
     }
+    write_held_letter(session, chunk_filter, writer, trace, b"holdback")
+}
+
+/// Writes the letter of [`ChunkFilterState::held_letter`] when the
+/// highlighter holds nothing back, so that it comes after every byte before
+/// it. A character it holds as cut off at the end of what it was given is
+/// written first: the stream reads a character whole or carries it, and the
+/// letter, which comes after that one, does not continue it. A color the
+/// highlighter left open is closed in front of the letter, which would
+/// otherwise show in it: on a terminal read from stdin while the loop waits,
+/// and in a wrapped session where one read closes it in front of the letter.
+/// The letter stays in the carry, marked as written: the next read is read
+/// with it in front, as if it had not been written, and the session leaves
+/// it out of what it writes for that read (see
+/// `HighlightSession::write_output`).
+fn write_held_letter<W: Write>(
+    session: &mut HighlightSession<'_>,
+    chunk_filter: &mut ChunkFilterState,
+    writer: &mut W,
+    trace: &IoTrace,
+    reason: &[u8],
+) -> Result<(), CliError> {
+    let Some(letter) = chunk_filter.held_letter() else {
+        return Ok(());
+    };
+    session.flush_whole_character(writer, trace)?;
+    if session.streaming.holds_output() {
+        return Ok(());
+    }
+    trace.log("FLUSH", reason);
+    session.close_interactive_overlay(writer, trace)?;
+    write_rendered(writer, trace, vec![letter])?;
+    writer.flush()?;
+    chunk_filter.written_letter = WrittenLetter::Carried;
     Ok(())
+}
+
+/// Writes the letter of [`ChunkFilterState::held_letter`] at once when it is
+/// the echo of a key just typed: the buffered tail, a character held as cut
+/// off after it and the letter pass the echo-suffix trigger of
+/// [`should_flush_input_echo`], the same idle gate and the same match against
+/// the recent input, which a match consumes. That character is drawn with
+/// the letter, so the keys must match it too, unless it is all that is held
+/// and is the letter written ahead of this read, which is on the screen
+/// already and is not drawn again. The tail is written first, then the
+/// character and the letter.
+fn flush_echoed_letter<W: Write>(
+    session: &mut HighlightSession<'_>,
+    chunk_filter: &mut ChunkFilterState,
+    writer: &mut W,
+    trace: &IoTrace,
+    input: &InputSource,
+) -> Result<(), CliError> {
+    let Some(letter) = chunk_filter.held_letter() else {
+        return Ok(());
+    };
+    let held = session.streaming.held_character();
+    let held = match session.letter_written_ahead {
+        Some(ahead) if session.buffered_echo().is_empty() && held == [ahead] => &[],
+        _ => held,
+    };
+    let echo = [session.buffered_echo(), held, &[letter]].concat();
+    let Some(reason) = should_flush_input_echo(
+        input.interactive,
+        input.pty_fd,
+        &echo,
+        false,
+        false,
+        input.recent_input.as_deref(),
+    ) else {
+        return Ok(());
+    };
+    if !session.buffered_echo().is_empty() {
+        trace.log("FLUSH", reason.as_bytes());
+        session.flush_input_echo(writer, trace)?;
+    }
+    write_held_letter(session, chunk_filter, writer, trace, reason.as_bytes())
 }
 
 /// A signal handler that returns may interrupt a plain `Read::read`. The
@@ -1014,6 +1148,9 @@ struct HighlightSession<'a> {
     /// The places (`StreamingHighlighter::rule_errors`) of the rules whose
     /// match error has been reported.
     reported_rule_errors: HashSet<usize>,
+    /// A letter that the stream wrote ahead of its read (`WrittenLetter`),
+    /// given to the highlighter as the first byte of what it writes next.
+    letter_written_ahead: Option<u8>,
     #[cfg(any(target_os = "linux", test))]
     child_exit_seen: Option<Arc<AtomicBool>>,
 }
@@ -1070,6 +1207,7 @@ impl<'a> HighlightSession<'a> {
             rejected_profile_sets: VecDeque::new(),
             slow_rule_warned: false,
             reported_rule_errors: HashSet::new(),
+            letter_written_ahead: None,
             #[cfg(any(target_os = "linux", test))]
             child_exit_seen: None,
         })
@@ -1195,8 +1333,60 @@ impl<'a> HighlightSession<'a> {
         trace: &IoTrace,
         chunk: &AnsiChunk,
     ) -> Result<(), CliError> {
-        write_rendered(writer, trace, self.streaming.push_chunk(chunk))?;
+        let rendered = self.streaming.push_chunk(chunk);
+        self.write_output(writer, trace, rendered)?;
         Ok(())
+    }
+
+    /// Writes what the highlighter returned, without a letter written ahead
+    /// of its read (`letter_written_ahead`). The highlighter writes the
+    /// program's bytes in their order, it held nothing when the letter was
+    /// written, and the letter is the first byte it was given since, so the
+    /// first byte it writes past the colors it puts in front is that letter.
+    /// Should it write another byte there, the letter stays, and so does all
+    /// that comes after it.
+    fn write_output<W: Write>(
+        &mut self,
+        writer: &mut W,
+        trace: &IoTrace,
+        mut rendered: Vec<u8>,
+    ) -> io::Result<()> {
+        if let Some(letter) = self.letter_written_ahead {
+            let mut front = 0;
+            while rendered[front..].starts_with(b"\x1b[") {
+                let Some(end) = rendered[front + 2..]
+                    .iter()
+                    .position(|byte| (0x40..=0x7e).contains(byte))
+                else {
+                    break;
+                };
+                front += end + 3;
+            }
+            if let Some(byte) = rendered.get(front) {
+                if *byte == letter {
+                    rendered.remove(front);
+                    // The bytes after it that make it a UTF-8 character go
+                    // in front of those colors, which would otherwise come
+                    // inside that character on a terminal that reads UTF-8.
+                    // Bytes that make no character of it stay: a byte from
+                    // 80 to 9F among them is a C1 control, which the colors
+                    // must not come inside.
+                    let rest = match letter {
+                        0xc2..=0xdf => 1,
+                        0xe0..=0xef => 2,
+                        _ => 3,
+                    };
+                    let completes = rendered.get(front..front + rest).is_some_and(|after| {
+                        std::str::from_utf8(&[&[letter][..], after].concat()).is_ok()
+                    });
+                    if completes {
+                        rendered[..front + rest].rotate_right(rest);
+                    }
+                }
+                self.letter_written_ahead = None;
+            }
+        }
+        write_rendered(writer, trace, rendered)
     }
 
     fn flush_input_echo<W: Write>(
@@ -1204,7 +1394,8 @@ impl<'a> HighlightSession<'a> {
         writer: &mut W,
         trace: &IoTrace,
     ) -> Result<(), CliError> {
-        write_rendered(writer, trace, self.streaming.flush_buffered_echo())?;
+        let rendered = self.streaming.flush_buffered_echo();
+        self.write_output(writer, trace, rendered)?;
         Ok(())
     }
 
@@ -1293,12 +1484,26 @@ impl<'a> HighlightSession<'a> {
         writer: &mut W,
         trace: &IoTrace,
     ) -> Result<(), CliError> {
-        write_rendered(writer, trace, self.streaming.flush_held_tail())?;
+        let rendered = self.streaming.flush_held_tail();
+        self.write_output(writer, trace, rendered)?;
+        Ok(())
+    }
+
+    /// Writes a character the highlighter holds as cut off, when it is all
+    /// it holds and the stream has read it whole (see `write_held_letter`).
+    fn flush_whole_character<W: Write>(
+        &mut self,
+        writer: &mut W,
+        trace: &IoTrace,
+    ) -> Result<(), CliError> {
+        let rendered = self.streaming.flush_whole_character();
+        self.write_output(writer, trace, rendered)?;
         Ok(())
     }
 
     fn finish<W: Write>(&mut self, writer: &mut W, trace: &IoTrace) -> Result<(), CliError> {
-        write_rendered(writer, trace, self.streaming.finish())?;
+        let rendered = self.streaming.finish();
+        self.write_output(writer, trace, rendered)?;
         Ok(())
     }
 
@@ -1548,6 +1753,10 @@ fn prepare_chunk(
     };
     let mut combined = std::mem::take(&mut state.carry);
     combined.extend_from_slice(&incoming);
+    // A letter written ahead of this read is the first byte of the carry,
+    // so this read is read with it in front, as if it had not been written.
+    let written_letter =
+        (std::mem::take(&mut state.written_letter) == WrittenLetter::Carried).then(|| combined[0]);
     if sanitize {
         // Before the split below: an unfinished title string has to be
         // carried to the next read like any other string, not let through.
@@ -1581,7 +1790,7 @@ fn prepare_chunk(
         };
         state.carry.drain(..keep.unwrap_or(state.carry.len()));
     }
-    if strip_existing_ansi {
+    let chunk = if strip_existing_ansi {
         AnsiChunk::new(strip_ansi_after(
             &mut state.filtered_reads,
             &combined[..split],
@@ -1593,7 +1802,19 @@ fn prepare_chunk(
         ))
     } else {
         AnsiChunk::from_slice(&combined[..split])
-    }
+    };
+    // The letter leaves the carry with a chunk, as its first byte, unless it
+    // is dropped with a run past the carry limit. Then it stays. A byte the
+    // same as it at the front of the chunk or the carry takes its place:
+    // written ahead or not, it is the same byte between the same bytes.
+    state.written_letter = match written_letter {
+        Some(letter) if split == 0 && state.carry.first() == Some(&letter) => {
+            WrittenLetter::Carried
+        }
+        Some(letter) if chunk.bytes().first() == Some(&letter) => WrittenLetter::InChunk(letter),
+        _ => WrittenLetter::None,
+    };
+    chunk
 }
 
 /// Decides whether to surface the buffered interactive input echo now.
@@ -1611,7 +1832,11 @@ fn prepare_chunk(
 ///    forwarded input ([`consume_echo_suffix`], after ignoring a trailing
 ///    completion-trigger byte the device consumed), gated on the lenient
 ///    [`input_source_idle`] (a poll error counts as idle so raw-mode/ssh echo
-///    still surfaces). Consumes the matched `recent_input`.
+///    still surfaces). Consumes the matched `recent_input`. Outside a UTF-8
+///    locale the read loop also asks it about the token, a character held as
+///    cut off after it and the letter the carry holds after that
+///    ([`flush_echoed_letter`]), so a typed Latin-1 letter is drawn with its
+///    echo.
 /// 2. Prompt-echo: the buffered token was split off a prompt-echo redraw
 ///    remainder (`buffered_prompt_echo`), a device redrawing `prompt# command`
 ///    after a Tab/`?` completion, where a device-completed word breaks the byte
@@ -1634,9 +1859,9 @@ fn prepare_chunk(
 /// `recent_input`, so a non-echoed secret is never drawn (it produces no
 /// buffered token).
 ///
-/// A tail none of these match is program output and stays buffered, but only
-/// for [`PROGRAM_OUTPUT_HOLDBACK`]: the read loop draws it once the source has
-/// been quiet that long.
+/// A tail none of these match is program output and stays buffered, as does
+/// such a letter, but only for [`PROGRAM_OUTPUT_HOLDBACK`]: the read loop
+/// draws it once the source has been quiet that long.
 fn should_flush_input_echo(
     interactive: bool,
     pty_fd: Option<RawFd>,
@@ -4878,6 +5103,1196 @@ mod tests {
             }
             assert_eq!(writer.0, b"a", "{filters:?}");
         }
+    }
+
+    /// A step of [`written_with_letter`]: a read, a quiet time, or a read
+    /// that finds the output idle, as a terminal's does on macOS once its
+    /// output has been quiet (`TransientEofReader`).
+    #[derive(Clone, Copy)]
+    enum LetterStep<'a> {
+        Read(&'a [u8]),
+        Quiet,
+        Idle,
+        /// Keys typed: the echo test's recent input gets them, and the read
+        /// goes on to the next step.
+        Typed(&'a [u8]),
+    }
+
+    /// The flags: none, `--sanitize`, `--strip-ansi`, both.
+    const MODES: [(bool, bool); 4] = [(false, false), (false, true), (true, false), (true, true)];
+
+    /// The PTY master that an echo test leaves idle, and the input it says
+    /// was typed last.
+    type Echo = (std::os::fd::RawFd, std::sync::Arc<Mutex<Vec<u8>>>);
+
+    /// Runs `script` through `highlight_stream` with the generic profile,
+    /// under the flags `(strip_ansi, sanitize)`, as an interactive session (a
+    /// wrapped command on a terminal) or not (a pipe), in a locale that reads
+    /// UTF-8 or not. With `echo`, the echo trigger polls that PTY master and
+    /// matches that typed input. Returns the output as it was when each step
+    /// was taken (each read and idle read, then the read that finds the end;
+    /// a quiet time as the loop starts to wait it out, or as the next read
+    /// passes it when the loop waits for none), and the whole output.
+    fn written_with_letter(
+        script: &[LetterStep<'_>],
+        mode: (bool, bool),
+        interactive: bool,
+        reads_utf8: bool,
+        echo: Option<Echo>,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        written_with_config("rules: []\n", script, mode, interactive, reads_utf8, echo)
+    }
+
+    /// [`written_with_letter`] with the rules of `config`.
+    fn written_with_config(
+        config: &str,
+        script: &[LetterStep<'_>],
+        (strip_ansi, sanitize): (bool, bool),
+        interactive: bool,
+        reads_utf8: bool,
+        echo: Option<Echo>,
+    ) -> (Vec<Vec<u8>>, Vec<u8>) {
+        enum Owned {
+            Read(Vec<u8>),
+            Quiet,
+            Idle,
+            Typed(Vec<u8>),
+        }
+        type State = std::sync::Arc<Mutex<(std::collections::VecDeque<Owned>, Vec<Vec<u8>>)>>;
+        struct ScriptedReader {
+            state: State,
+            output: SharedOutput,
+            typed: Option<std::sync::Arc<Mutex<Vec<u8>>>>,
+        }
+
+        impl Read for ScriptedReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let mut state = self.state.lock().expect("script");
+                let written = self.output.0.lock().expect("output").clone();
+                state.1.push(written.clone());
+                loop {
+                    match state.0.pop_front() {
+                        Some(Owned::Read(bytes)) => {
+                            buf[..bytes.len()].copy_from_slice(&bytes);
+                            return Ok(bytes.len());
+                        }
+                        Some(Owned::Quiet) => state.1.push(written.clone()),
+                        Some(Owned::Idle) => return Err(super::provisional_eof_idle()),
+                        Some(Owned::Typed(keys)) => self
+                            .typed
+                            .as_ref()
+                            .expect("an echo test")
+                            .lock()
+                            .expect("typed")
+                            .extend_from_slice(&keys),
+                        None => return Ok(0),
+                    }
+                }
+            }
+        }
+
+        let mut config_file = tempfile::NamedTempFile::new().expect("temp config");
+        std::io::Write::write_all(&mut config_file, config.as_bytes()).expect("write temp config");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            config: Some(config_file.path().to_path_buf()),
+            strip_ansi,
+            sanitize,
+            // True color whatever the terminal says, so that a test can
+            // name the bytes of a color.
+            force_rgb: true,
+            ..Default::default()
+        };
+        let session = super::HighlightSession::new(
+            &options,
+            crate::profiles::ProfileStore::builtin(),
+            interactive,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds");
+        let state: State = std::sync::Arc::default();
+        state
+            .lock()
+            .expect("script")
+            .0
+            .extend(script.iter().map(|step| match step {
+                LetterStep::Read(bytes) => Owned::Read(bytes.to_vec()),
+                LetterStep::Quiet => Owned::Quiet,
+                LetterStep::Idle => Owned::Idle,
+                LetterStep::Typed(keys) => Owned::Typed(keys.to_vec()),
+            }));
+        let output = SharedOutput::default();
+        let holdback = {
+            let (state, output) = (std::sync::Arc::clone(&state), output.clone());
+            move || {
+                let mut state = state.lock().expect("script");
+                if !matches!(state.0.front(), Some(Owned::Quiet)) {
+                    return false;
+                }
+                state.0.pop_front();
+                let written = output.0.lock().expect("output").clone();
+                state.1.push(written);
+                true
+            }
+        };
+        let (pty_fd, recent_input) = match echo {
+            Some((fd, typed)) => (Some(fd), Some(typed)),
+            None => (None, None),
+        };
+        let input = super::InputSource {
+            interactive,
+            pty_fd,
+            idle_fd: None,
+            recent_input,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(holdback)),
+        };
+        let reader = ScriptedReader {
+            state: std::sync::Arc::clone(&state),
+            output: output.clone(),
+            typed: input.recent_input.clone(),
+        };
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+            .with(|switch| switch.set(Some(reads_utf8)));
+        let result = super::highlight_stream(
+            reader,
+            &mut output.clone(),
+            super::PreparedSession { session },
+            input,
+            None,
+            super::IoTrace::open(None).expect("no-op trace"),
+            None,
+        );
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        result.expect("highlight_stream succeeds");
+        let at_steps = std::mem::take(&mut state.lock().expect("script").1);
+        let written = output.0.lock().expect("output").clone();
+        (at_steps, written)
+    }
+
+    /// The same script with its quiet times and idle reads taken out: the
+    /// reads come one after the other, as when the program does not pause.
+    fn written_without_quiet(
+        script: &[LetterStep<'_>],
+        mode: (bool, bool),
+        interactive: bool,
+        reads_utf8: bool,
+    ) -> Vec<u8> {
+        let reads = script
+            .iter()
+            .copied()
+            .filter(|step| matches!(step, LetterStep::Read(_)))
+            .collect::<Vec<_>>();
+        written_with_letter(&reads, mode, interactive, reads_utf8, None).1
+    }
+
+    /// Whether `paused` is `whole` with one more byte, `letter`, and no
+    /// other difference: where the one read removes the letter with a
+    /// control that the bytes after it make of it, a letter written in a
+    /// quiet stays on the screen.
+    fn is_whole_and_the_letter(paused: &[u8], whole: &[u8], letter: u8) -> bool {
+        paused.len() == whole.len() + 1
+            && (0..paused.len()).any(|at| {
+                paused[at] == letter
+                    && paused[..at] == whole[..at]
+                    && paused[at + 1..] == whole[at..]
+            })
+    }
+
+    /// `output` without the `ESC [ ... m` sequences, byte for byte. Unlike
+    /// `strip_ansi` it leaves every other control in place, a C1 control
+    /// among them.
+    fn without_sgr(output: &[u8]) -> Vec<u8> {
+        let mut plain = Vec::new();
+        let mut at = 0;
+        while at < output.len() {
+            if output[at..].starts_with(b"\x1b[") {
+                if let Some(end) = output[at..].iter().position(|byte| *byte == b'm') {
+                    at += end + 1;
+                    continue;
+                }
+            }
+            plain.push(output[at]);
+            at += 1;
+        }
+        plain
+    }
+
+    // Outside a UTF-8 locale a Latin-1 letter that ends a read is held as
+    // the start of a character. Once the source is quiet it is written,
+    // after the word held in front of it, on a terminal and on a pipe and
+    // under every flag, and the output is that of one read.
+    #[test]
+    fn a_latin1_letter_that_ends_a_read_is_written_once_the_source_is_quiet() {
+        use LetterStep::{Quiet, Read};
+        // With a word held in front of it, and alone.
+        for first in [&b"abc\xe9"[..], b"abc\n\xe9"] {
+            let script = [Read(first), Quiet, Read(b"x\n")];
+            for mode in MODES {
+                for interactive in [true, false] {
+                    let (at_steps, written) =
+                        written_with_letter(&script, mode, interactive, false, None);
+                    assert_eq!(
+                        super::strip_ansi(&at_steps[2]),
+                        first,
+                        "written before the next read, {mode:?}, interactive {interactive}"
+                    );
+                    assert_eq!(
+                        written,
+                        written_without_quiet(&script, mode, interactive, false),
+                        "{mode:?}, interactive {interactive}"
+                    );
+                }
+            }
+        }
+        // One letter, then another, with a byte between them and right after
+        // it; the first is then given to the highlighter, which holds it as a
+        // character cut off.
+        for (second, shown) in [
+            (&b"x\xe8"[..], &b"ab\xe9x\xe8"[..]),
+            (b"\xe8", b"ab\xe9\xe8"),
+            (b"\xe9", b"ab\xe9\xe9"),
+        ] {
+            let script = [Read(b"ab\xe9"), Quiet, Read(second), Quiet, Read(b"y\n")];
+            for mode in MODES {
+                for interactive in [true, false] {
+                    let (at_steps, written) =
+                        written_with_letter(&script, mode, interactive, false, None);
+                    assert_eq!(
+                        super::strip_ansi(&at_steps[4]),
+                        shown,
+                        "{mode:?}, interactive {interactive}"
+                    );
+                    assert_eq!(
+                        written,
+                        written_without_quiet(&script, mode, interactive, false),
+                        "{mode:?}, interactive {interactive}"
+                    );
+                }
+            }
+        }
+        // Two letters, or the start of a character and a letter, that end one
+        // read: the highlighter holds the first as a character cut off, the
+        // carry the second.
+        for first in [
+            &b"ab\xe9\xe9"[..],
+            b"ab \xe4\xe4",
+            b"\xe9\xe8",
+            b"ab\xe2\x80\xe9",
+            b"ab\xf0\xa0\x80\xc3",
+        ] {
+            let script = [Read(first), Quiet, Read(b"y\n")];
+            for mode in MODES {
+                for interactive in [true, false] {
+                    let (at_steps, written) =
+                        written_with_letter(&script, mode, interactive, false, None);
+                    assert_eq!(
+                        super::strip_ansi(&at_steps[2]),
+                        super::strip_ansi(first),
+                        "{first:02x?}, {mode:?}, interactive {interactive}"
+                    );
+                    assert_eq!(
+                        written,
+                        written_without_quiet(&script, mode, interactive, false),
+                        "{first:02x?}, {mode:?}, interactive {interactive}"
+                    );
+                }
+            }
+        }
+    }
+
+    // A letter written in a quiet comes without the color the highlighter
+    // gives the word it starts, which the next read completes: colors may
+    // change with the time the output takes, the program's bytes do not. On
+    // a terminal that reads UTF-8 the letter can be the start of a character
+    // the next read completes; the color then starts right after that
+    // character, not inside it. Bytes that make no character of it, such as
+    // a C1 control from 80 to 9F, stay behind the color.
+    #[test]
+    fn a_letter_written_in_a_quiet_keeps_its_place_in_front_of_a_color() {
+        use LetterStep::{Quiet, Read};
+        let rule = |regex: &str| {
+            format!("rules:\n  - description: letter\n    regex: '{regex}'\n    color: f#ff0000\n")
+        };
+        for (regex, first, second, character) in [
+            ("\\xe9x", &b"ab\xe9"[..], &b"x\n"[..], &b"\xe9"[..]),
+            (
+                "\\xe2\\x80\\x9dx",
+                b"ab\xe2",
+                b"\x80\x9dx\n",
+                b"\xe2\x80\x9d",
+            ),
+            ("\\xc3\\xa9x", b"ab\xc3", b"\xa9x\n", b"\xc3\xa9"),
+            ("\\xc3\\xa9\\xa9x", b"ab\xc3", b"\xa9\xa9x\n", b"\xc3\xa9"),
+            ("\\xe9x", b"ab\xe9", b"\x9b1mx\n", b"\xe9"),
+            ("\\xe9x", b"ab\xe9", b"\x9d0;T\x07x\n", b"\xe9"),
+        ] {
+            let config = rule(regex);
+            let script = [Read(first), Quiet, Read(second)];
+            for mode in MODES {
+                for interactive in [true, false] {
+                    let (at_steps, paused) =
+                        written_with_config(&config, &script, mode, interactive, false, None);
+                    let whole = written_with_config(
+                        &config,
+                        &[Read(&[first, second].concat())],
+                        mode,
+                        interactive,
+                        false,
+                        None,
+                    )
+                    .1;
+                    assert!(
+                        whole.starts_with(b"ab\x1b["),
+                        "the rule colors the letter: {whole:02x?}"
+                    );
+                    assert_eq!(super::strip_ansi(&at_steps[2]), first);
+                    assert_eq!(
+                        without_sgr(&paused),
+                        without_sgr(&whole),
+                        "{mode:?}, interactive {interactive}: {paused:02x?}"
+                    );
+                    let in_front = [character, b"\x1b["].concat();
+                    assert!(
+                        paused
+                            .windows(in_front.len())
+                            .any(|bytes| bytes == in_front),
+                        "{mode:?}, interactive {interactive}: {paused:02x?}"
+                    );
+                }
+            }
+        }
+    }
+
+    // A letter written in a quiet leaves no color open: on a terminal read
+    // from stdin, where nothing else closes a color before the loop waits,
+    // and in a wrapped session, where one read closes the color of the word
+    // in front of the letter before it. A letter the highlighter holds in
+    // front of it is drawn in its rule's color; the letter written ahead
+    // shows without the color the next read gives it.
+    #[test]
+    fn a_letter_written_in_a_quiet_leaves_no_color_open() {
+        use LetterStep::{Quiet, Read};
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let master = std::os::fd::AsRawFd::as_raw_fd(&pty.master);
+        let letter = "rules:\n  - description: letter\n    regex: '\\xe9'\n    color: f#ff0000\n";
+        let word = "rules:\n  - description: word\n    regex: 'ab'\n    color: f#00ff00\n";
+        for (config, wrapped, first, second, at_wait, at_end) in [
+            (
+                letter,
+                false,
+                &b"ab\xe9\xe9"[..],
+                &b"x\n"[..],
+                &b"ab\x1b[38;2;255;0;0m\xe9\x1b[39m\xe9"[..],
+                &b"ab\x1b[38;2;255;0;0m\xe9\x1b[39m\xe9\x1b[38;2;255;0;0m\x1b[39mx\n"[..],
+            ),
+            (
+                letter,
+                false,
+                b"ab \xe9\xe9",
+                b"x\n",
+                b"ab \x1b[38;2;255;0;0m\xe9\x1b[39m\xe9",
+                b"ab \x1b[38;2;255;0;0m\xe9\x1b[39m\xe9\x1b[38;2;255;0;0m\x1b[39mx\n",
+            ),
+            (
+                letter,
+                false,
+                b"ab\xe9",
+                b"x\n",
+                b"ab\xe9",
+                b"ab\xe9\x1b[38;2;255;0;0m\x1b[39mx\n",
+            ),
+            (
+                word,
+                true,
+                b"ab\xe9",
+                b" x\n",
+                b"\x1b[38;2;0;255;0mab\x1b[39m\xe9",
+                b"\x1b[38;2;0;255;0mab\x1b[39m\xe9 x\n",
+            ),
+        ] {
+            let echo = || wrapped.then(|| (master, std::sync::Arc::new(Mutex::new(Vec::new()))));
+            for mode in MODES {
+                let script = [Read(first), Quiet, Read(second)];
+                let (at_steps, written) =
+                    written_with_config(config, &script, mode, true, false, echo());
+                assert_eq!(at_steps[2], at_wait, "{first:02x?}, {mode:?}");
+                assert_eq!(written, at_end, "{first:02x?}, {mode:?}");
+                if wrapped {
+                    let whole = [first, second].concat();
+                    let one =
+                        written_with_config(config, &[Read(&whole)], mode, true, false, echo());
+                    assert_eq!(written, one.1, "{first:02x?}, {mode:?}");
+                }
+            }
+        }
+    }
+
+    // In a UTF-8 locale such a byte is not a character yet, and waits for
+    // the next read as before.
+    #[test]
+    fn in_a_utf8_locale_a_byte_that_ends_a_read_waits_for_the_next_read() {
+        use LetterStep::{Quiet, Read};
+        let script = [Read(b"abc\xe9"), Quiet, Read(b"x\n")];
+        for mode in MODES {
+            for interactive in [true, false] {
+                let (at_steps, written) =
+                    written_with_letter(&script, mode, interactive, true, None);
+                assert_eq!(
+                    super::strip_ansi(&at_steps[2]),
+                    b"abc",
+                    "{mode:?}, interactive {interactive}"
+                );
+                assert_eq!(
+                    written,
+                    written_without_quiet(&script, mode, interactive, true),
+                    "{mode:?}, interactive {interactive}"
+                );
+            }
+        }
+    }
+
+    // Only a carry of one byte from C3 to F4 is written: two bytes of a
+    // character cut off (the second a C1 control on an 8-bit terminal), a
+    // lone ESC and a raw C1 control wait for the next read.
+    #[test]
+    fn only_one_cut_off_byte_from_c3_to_f4_is_written_once_the_source_is_quiet() {
+        use LetterStep::{Quiet, Read};
+        for (first, second) in [
+            (&b"ab\xe2\x80"[..], &b"\x9dz\n"[..]),
+            (b"ab\xf0\x9f", b"\x98\x80z\n"),
+            (b"ab\x1b", b"[31mz\n"),
+            (b"ab\x9b", b"31mz\n"),
+            (b"ab\x9d", b"0;T\x07z\n"),
+        ] {
+            let script = [Read(first), Quiet, Read(second)];
+            for mode in MODES {
+                for interactive in [true, false] {
+                    let (at_steps, written) =
+                        written_with_letter(&script, mode, interactive, false, None);
+                    assert_eq!(
+                        super::strip_ansi(&at_steps[2]),
+                        b"ab",
+                        "{first:02x?}, {mode:?}, interactive {interactive}"
+                    );
+                    assert_eq!(
+                        written,
+                        written_without_quiet(&script, mode, interactive, false),
+                        "{first:02x?}, {mode:?}, interactive {interactive}"
+                    );
+                }
+            }
+        }
+    }
+
+    // A letter is written once: a later idle read, which the loop takes as
+    // another quiet time, the end of the output right after it, or bytes
+    // that leave it cut off write it no more.
+    #[test]
+    fn a_letter_written_in_a_quiet_is_not_written_again() {
+        use LetterStep::{Idle, Quiet, Read};
+        for script in [
+            &[Read(b"abc\xe9"), Quiet, Idle, Read(b"x\n")][..],
+            &[Read(b"abc\xe9"), Idle, Idle, Read(b"x\n")],
+            &[Read(b"abc\xe9"), Quiet][..],
+            &[Read(b"ab\xe2"), Quiet, Read(b"\x80")][..],
+            &[
+                Read(b"ab\xe2"),
+                Quiet,
+                Read(b"\x80"),
+                Quiet,
+                Read(b"\x9dz\n"),
+            ][..],
+            &[
+                Read(b"ab\xf0"),
+                Quiet,
+                Read(b"\x9f"),
+                Read(b"\x98"),
+                Read(b"\x80z\n"),
+            ][..],
+        ] {
+            for mode in MODES {
+                for interactive in [true, false] {
+                    let (_, written) = written_with_letter(script, mode, interactive, false, None);
+                    assert_eq!(
+                        written,
+                        written_without_quiet(script, mode, interactive, false),
+                        "{script_bytes:02x?}, {mode:?}, interactive {interactive}",
+                        script_bytes = script
+                            .iter()
+                            .map(|step| match step {
+                                Read(bytes) => bytes.to_vec(),
+                                _ => b"|".to_vec(),
+                            })
+                            .collect::<Vec<_>>()
+                    );
+                }
+            }
+        }
+    }
+
+    // The bytes after a letter written in a quiet are read with the letter
+    // in front: the rest of a character it starts is written whole, without
+    // a C1 control read out of it, and a C1 control that is no part of one
+    // as in one read. The output is that of the reads without the quiet,
+    // also after it.
+    #[test]
+    fn bytes_after_a_letter_written_in_a_quiet_are_read_as_in_one_read() {
+        use LetterStep::{Quiet, Read};
+        for (first, second) in [
+            (&b"ab\xe2"[..], &b"\x80\x9dz\n\xe9\n"[..]),
+            (b"caf\xc3", b"\xa9 ok\n\xe9\n"),
+            (b"ab\xf0", b"\x9f\x98\x80z\n\xe9\n"),
+            (b"ab\xe9", b"\x9b31mred\x9b0m z\n\xe9\n"),
+            (b"ab\xe9", b"\x9d0;T\x07z\n\xe9\n"),
+            (b"ab\xc3", b"\x9b31mred\x1b[0m z\n\xe9\n"),
+            (b"ab\xc3", b"\x9d0;T\x07z\n\xe9\n"),
+            (b"ab\xc3", b"\x9b31mred\x1b[0m z\n"),
+            (b"ab\xc3", b"\x9d0;T\x07\x1b[31m\xc2x\n"),
+            (b"ab\xc3", b"\x9b"),
+            (b"ab\xc3", b"\x9b31"),
+            (b"ab\xe9", b"\x1b(\xe2\x80\x1b(\xe2\x80"),
+            (b"ab\xe9", b"\x1b[31m"),
+        ] {
+            // With more output after it, and with the output ending there.
+            for script in [
+                &[Read(first), Quiet, Read(second), Read(b"\xe8\n")][..],
+                &[Read(first), Quiet, Read(second)],
+            ] {
+                for mode in MODES {
+                    for interactive in [true, false] {
+                        let (at_steps, paused) =
+                            written_with_letter(script, mode, interactive, false, None);
+                        let whole = written_without_quiet(script, mode, interactive, false);
+                        let letter = *first.last().expect("a letter");
+                        assert!(
+                            super::strip_ansi(&at_steps[2]).ends_with(&[letter]),
+                            "{first:02x?}, {mode:?}, interactive {interactive}"
+                        );
+                        assert_eq!(
+                            paused, whole,
+                            "{first:02x?} {second:02x?}, {mode:?}, interactive {interactive}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    // A letter written in a quiet that one read drops with a run past the
+    // carry limit stays, and only it: a color and the same letter after the
+    // run are written as one read writes them, also when nothing of the run
+    // is written after its drop.
+    #[test]
+    fn a_letter_dropped_with_a_run_leaves_what_follows_the_run_alone() {
+        use LetterStep::{Quiet, Read};
+        for runs in [4096, 4095, 5000] {
+            let second = [&LONG_RUN.repeat(runs)[..], b"\x1b[31m\xe9z\n"].concat();
+            let mut script = vec![Read(b"ab\xe9"), Quiet];
+            script.extend(second.chunks(8192).map(Read));
+            for mode in MODES {
+                for interactive in [true, false] {
+                    let (_, paused) = written_with_letter(&script, mode, interactive, false, None);
+                    let whole = written_without_quiet(&script, mode, interactive, false);
+                    // The letter that stays is the one written in the quiet,
+                    // right after `ab`, not the one after the run.
+                    let letter_stays = paused.len() == whole.len() + 1
+                        && paused.starts_with(b"ab\xe9")
+                        && whole.starts_with(b"ab")
+                        && paused[3..] == whole[2..];
+                    assert!(
+                        paused == whole || letter_stays,
+                        "{runs} {mode:?}, interactive {interactive}: {:02x?} against {:02x?}",
+                        &paused[paused.len().saturating_sub(16)..],
+                        &whole[whole.len().saturating_sub(16)..]
+                    );
+                }
+            }
+        }
+    }
+
+    /// The second reads of the sweep: each byte from 00 to FF, or those of
+    /// `bytes`, then bytes that may finish a character a letter starts, or
+    /// make a control of it or of themselves, controls left open, and runs
+    /// of cut-off controls, one past the carry limit.
+    fn sweep_second_reads(bytes: impl Iterator<Item = u8>) -> Vec<Vec<u8>> {
+        let mut reads = bytes.map(|byte| vec![byte]).collect::<Vec<_>>();
+        for sequence in [
+            &b"\x80\x9d"[..],
+            b"\x80\x80",
+            b"\x9f\x98\x80",
+            b"\x9b1m",
+            b"\x9d0;T\x07",
+            b"\x90q\x9c",
+            b"\x98q\x9c",
+            b"\x9eq\x9c",
+            b"\x9fq\x9c",
+            b"\x1b[31m",
+            b"\x1b]0;T\x07",
+            b"\x1bPq\x1b\\",
+            b"\x1b(0",
+            b"\x9b31m",
+            b"\x1b[31",
+            b"\x1b]0;T",
+            b"\x1bPq",
+        ] {
+            reads.push(sequence.to_vec());
+        }
+        reads.push(LONG_RUN.repeat(3));
+        reads.push(LONG_RUN.repeat(5000));
+        // A run dropped past the carry limit in the second part of the read,
+        // in front of a control left open that starts with `C2`, and a CSI
+        // open past the limit.
+        reads.push([&LONG_RUN.repeat(4095)[..], b"\xc2\x9b12"].concat());
+        reads.push([&b"\x9b"[..], &b"1".repeat(16_400), b"m"].concat());
+        // Strings past their limit, ended at the end or in front of a letter,
+        // and one that a cut-off control in front of it starts.
+        let payload = b"a".repeat(17_000);
+        for (front, end) in [
+            (&b"\x9d"[..], &b"\x07"[..]),
+            (b"\x9d", b"\x07\xe9"),
+            (b"\x9b\x1b]", b"\x07"),
+        ] {
+            reads.push([front, &payload, end].concat());
+        }
+        reads
+    }
+
+    /// A control cut off by a character cut off: 5000 of them are a run
+    /// past the carry limit.
+    const LONG_RUN: &[u8] = b"\x1b(\xe2\x80";
+
+    /// The second read of the sweep as the report names it.
+    fn sweep_label(second: &[u8]) -> String {
+        if second.len() <= 64 {
+            format!("{second:02x?}")
+        } else if second.starts_with(LONG_RUN) {
+            let runs = second
+                .chunks(LONG_RUN.len())
+                .take_while(|run| *run == LONG_RUN)
+                .count();
+            let rest = &second[runs * LONG_RUN.len()..];
+            if rest.is_empty() {
+                format!("{runs} x {LONG_RUN:02x?}")
+            } else {
+                format!("{runs} x {LONG_RUN:02x?}, then {rest:02x?}")
+            }
+        } else {
+            format!(
+                "{:02x?}, {} bytes, {:02x?}",
+                &second[..3],
+                second.len(),
+                &second[second.len() - 2..]
+            )
+        }
+    }
+
+    /// What the sweep found: the cases, those with the same output with and
+    /// without the quiet, those where the output with the quiet has the
+    /// letter more (by flags and second read, with the leads), and the
+    /// others.
+    #[derive(Default)]
+    struct SweepCounts {
+        cases: usize,
+        equal: usize,
+        letter_only: std::collections::BTreeMap<((bool, bool), String), Vec<u8>>,
+        other: Vec<String>,
+    }
+
+    /// Runs `ab` and each lead in `leads` as one read, then each read of
+    /// `seconds` with `tail` after it, on a terminal and on a pipe, under
+    /// each flag, outside a UTF-8 locale: once with a quiet time between the
+    /// two reads and once without. Without it, the two are one read; a
+    /// second read past the 8192 bytes a read takes is read in such parts,
+    /// both times, and without the quiet the first read stays apart. With
+    /// `ahead`, `ab` and that letter are the first read, and the lead the
+    /// next, after a quiet time that writes that letter. The bytes of
+    /// `before` come right in front of the lead, in its read.
+    fn letter_sweep(
+        ahead: Option<u8>,
+        before: &[u8],
+        leads: impl Iterator<Item = u8>,
+        seconds: &[Vec<u8>],
+        tail: &[u8],
+    ) -> SweepCounts {
+        use LetterStep::{Quiet, Read};
+        let mut counts = SweepCounts::default();
+        for lead in leads {
+            let firsts = match ahead {
+                Some(letter) => vec![vec![b'a', b'b', letter], [before, &[lead]].concat()],
+                None => vec![[b"ab", before, &[lead]].concat()],
+            };
+            for label_read in seconds {
+                let second = &[label_read, tail].concat();
+                let whole = [firsts.concat().as_slice(), second].concat();
+                let mut paused = vec![];
+                let mut unpaused = vec![];
+                for first in &firsts {
+                    paused.extend([Read(first), Quiet]);
+                    if whole.len() > 8192 {
+                        unpaused.push(Read(first));
+                    }
+                }
+                if whole.len() <= 8192 {
+                    unpaused.push(Read(&whole));
+                }
+                for part in second.chunks(8192) {
+                    paused.push(Read(part));
+                    if whole.len() > 8192 {
+                        unpaused.push(Read(part));
+                    }
+                }
+                for mode in MODES {
+                    for interactive in [true, false] {
+                        counts.cases += 1;
+                        let (at_steps, with_quiet) =
+                            written_with_letter(&paused, mode, interactive, false, None);
+                        let without =
+                            written_with_letter(&unpaused, mode, interactive, false, None).1;
+                        let case = format!(
+                            "{ahead:02x?} {lead:02x} | {}, {mode:?}, interactive {interactive}",
+                            sweep_label(label_read)
+                        );
+                        if !super::strip_ansi(&at_steps[2 * firsts.len()]).ends_with(&[lead]) {
+                            counts
+                                .other
+                                .push(format!("{case}: not written in the quiet"));
+                        } else if with_quiet == without {
+                            counts.equal += 1;
+                        } else if is_whole_and_the_letter(&with_quiet, &without, lead) {
+                            counts
+                                .letter_only
+                                .entry((mode, sweep_label(label_read)))
+                                .or_default()
+                                .push(lead);
+                        } else {
+                            counts
+                                .other
+                                .push(format!("{case}: {with_quiet:02x?} against {without:02x?}"));
+                        }
+                    }
+                }
+            }
+        }
+        counts
+    }
+
+    // A letter written in a quiet changes nothing but itself. For the lead
+    // of a character of two bytes and one of three, and second reads that
+    // start with a byte of each kind, the output is that of one read, or
+    // that output with the letter more where the one read drops it with a
+    // run of cut-off controls past the carry limit. So it is after another
+    // letter written in a quiet, and after a character in front of the lead
+    // in its read, which the highlighter holds as cut off (one with no byte
+    // that opens a control outside a UTF-8 locale), here with the shorter
+    // second reads and more output after them. A sweep over every lead from
+    // C3 to F4 and every byte is too slow to run here.
+    #[test]
+    fn a_letter_written_in_a_quiet_gives_the_output_of_one_read() {
+        let bytes = [
+            0x00, 0x07, 0x0a, 0x18, 0x1b, 0x20, 0x5b, 0x7f, 0x80, 0x85, 0x90, 0x9b, 0x9c, 0x9d,
+            0x9f, 0xa0, 0xa9, 0xbf, 0xc2, 0xe2, 0xe9, 0xf0, 0xff,
+        ];
+        let seconds = sweep_second_reads(bytes.into_iter());
+        let short = seconds
+            .iter()
+            .filter(|read| read.len() <= 64)
+            .cloned()
+            .collect::<Vec<_>>();
+        // With more output after the second read, and with the output ending
+        // there; after a letter written ahead, and after a character in front
+        // of the lead, with more output.
+        let check =
+            |ahead: Option<u8>, before: &[u8], leads: &[u8], seconds: &[Vec<u8>], tail: &[u8]| {
+                let counts = letter_sweep(ahead, before, leads.iter().copied(), seconds, tail);
+                assert!(
+                    counts.other.is_empty(),
+                    "{ahead:02x?} {before:02x?} {tail:02x?}: {:#?}",
+                    counts.other
+                );
+                for ((mode, second), leads) in &counts.letter_only {
+                    assert!(
+                        second.contains(" x [1b, 28, e2, 80]"),
+                        "{ahead:02x?} {before:02x?} {tail:02x?}: {mode:?}, {second}: {leads:02x?}"
+                    );
+                }
+                assert_eq!(
+                    counts.equal + counts.letter_only.values().map(Vec::len).sum::<usize>(),
+                    counts.cases
+                );
+            };
+        check(None, b"", &[0xc3, 0xe9], &seconds, b"z\n");
+        check(None, b"", &[0xc3, 0xe9], &seconds, b"");
+        check(Some(0xe9), b"", &[0xc3, 0xe9], &short, b"z\n");
+        check(None, b"\xe2\x80", &[0xe9], &short, b"z\n");
+    }
+
+    // A lone `C2` that ends a read waits for the next read, as before. It is
+    // the one lead that the filters read with the byte after it as a C1
+    // control in every locale, so the next read can make it part of a
+    // control that one read removes. `E9` in its place is written, after the
+    // quiet or as the echo of its key.
+    #[test]
+    fn a_lone_c2_that_ends_a_read_waits_for_the_next_read() {
+        use LetterStep::{Quiet, Read};
+        for second in [
+            &b"\x9b31mred\x1b[0m z\n\xe9\n"[..],
+            b"\x9b31mred\x1b[0m z\n",
+            b"\x9d0;T\x07z\n\xe9\n",
+            b"\x9d0;T\x07\x1b[31m\xc2x\n",
+            b"\x9b",
+            b"\x9b31",
+            b"z\n",
+        ] {
+            for (lead, shown) in [(0xc2, &b"ab"[..]), (0xe9, b"ab\xe9")] {
+                let first = [b"ab", &[lead][..]].concat();
+                let script = [Read(&first), Quiet, Read(second)];
+                for mode in MODES {
+                    for interactive in [true, false] {
+                        let (at_steps, written) =
+                            written_with_letter(&script, mode, interactive, false, None);
+                        assert_eq!(
+                            super::strip_ansi(&at_steps[2]),
+                            shown,
+                            "{lead:02x} {second:02x?}, {mode:?}, interactive {interactive}"
+                        );
+                        if lead == 0xc2 {
+                            assert_eq!(
+                                written,
+                                written_without_quiet(&script, mode, interactive, false),
+                                "{second:02x?}, {mode:?}, interactive {interactive}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let master = std::os::fd::AsRawFd::as_raw_fd(&pty.master);
+        for (lead, shown) in [(0xc2, &b""[..]), (0xe9, b"\xe9")] {
+            for mode in MODES {
+                let typed_input = std::sync::Arc::new(Mutex::new(vec![lead]));
+                let (at_steps, _) = written_with_letter(
+                    &[Read(&[lead]), Read(b"a")],
+                    mode,
+                    true,
+                    false,
+                    Some((master, std::sync::Arc::clone(&typed_input))),
+                );
+                assert_eq!(
+                    super::strip_ansi(&at_steps[1]),
+                    shown,
+                    "{lead:02x} {mode:?}"
+                );
+                let consumed = typed_input.lock().expect("typed").is_empty();
+                assert_eq!(consumed, !shown.is_empty(), "{lead:02x} {mode:?}");
+            }
+        }
+    }
+
+    // A letter that is the echo of a key just typed is written at once,
+    // with the token held in front of it that is echo too, in the first read
+    // and in a later one; the typed input is matched as for any echo, and
+    // consumed. Output that is not that echo waits for the quiet as before.
+    #[test]
+    fn a_typed_latin1_letter_is_written_with_its_echo() {
+        use LetterStep::{Read, Typed};
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let master = std::os::fd::AsRawFd::as_raw_fd(&pty.master);
+        for prompt in [&b""[..], b"$ "] {
+            for (echo, typed, shown) in [
+                (&b"\xe9"[..], &b"\xe9"[..], &b"\xe9"[..]),
+                (b"caf\xe9", b"caf\xe9", b"caf\xe9"),
+                (b"\xc3", b"\xc3", b"\xc3"),
+                (b"\xe9", b"x", b""),
+            ] {
+                let mut script = vec![Read(prompt), Read(echo), Read(b"a")];
+                if prompt.is_empty() {
+                    script.remove(0);
+                }
+                let after_echo = script.len() - 1;
+                for mode in MODES {
+                    let typed_input = std::sync::Arc::new(Mutex::new(typed.to_vec()));
+                    let (at_steps, written) = written_with_letter(
+                        &script,
+                        mode,
+                        true,
+                        false,
+                        Some((master, std::sync::Arc::clone(&typed_input))),
+                    );
+                    assert_eq!(
+                        super::strip_ansi(&at_steps[after_echo]),
+                        [prompt, shown].concat(),
+                        "{prompt:02x?} {echo:02x?} {mode:?}"
+                    );
+                    assert_eq!(
+                        super::strip_ansi(&written),
+                        [prompt, echo, b"a"].concat(),
+                        "{prompt:02x?} {echo:02x?} {mode:?}"
+                    );
+                    let consumed = typed_input.lock().expect("typed").is_empty();
+                    assert_eq!(
+                        consumed,
+                        !shown.is_empty(),
+                        "{prompt:02x?} {echo:02x?} {mode:?}"
+                    );
+                }
+                // In a UTF-8 locale the byte is not a character yet.
+                let typed_input = std::sync::Arc::new(Mutex::new(typed.to_vec()));
+                let (at_steps, _) = written_with_letter(
+                    &script,
+                    (false, false),
+                    true,
+                    true,
+                    Some((master, typed_input)),
+                );
+                assert!(
+                    !super::strip_ansi(&at_steps[after_echo]).ends_with(&echo[echo.len() - 1..]),
+                    "{prompt:02x?} {echo:02x?} in a UTF-8 locale"
+                );
+            }
+        }
+        // A letter typed twice, and two letters: the echo of the second comes
+        // while the first, written, is still the start of the carry.
+        for typed in [&b"\xe4\xe4"[..], b"\xe9\xe8"] {
+            let script = [
+                Read(&typed[..1]),
+                Typed(&typed[1..]),
+                Read(&typed[1..]),
+                Read(b"a"),
+            ];
+            for mode in MODES {
+                let typed_input = std::sync::Arc::new(Mutex::new(typed[..1].to_vec()));
+                let (at_steps, written) = written_with_letter(
+                    &script,
+                    mode,
+                    true,
+                    false,
+                    Some((master, std::sync::Arc::clone(&typed_input))),
+                );
+                assert_eq!(
+                    super::strip_ansi(&at_steps[1]),
+                    &typed[..1],
+                    "{typed:02x?} {mode:?}"
+                );
+                assert_eq!(
+                    super::strip_ansi(&at_steps[2]),
+                    typed,
+                    "{typed:02x?} {mode:?}"
+                );
+                assert_eq!(
+                    super::strip_ansi(&written),
+                    [typed, b"a"].concat(),
+                    "{typed:02x?} {mode:?}"
+                );
+                assert!(
+                    typed_input.lock().expect("typed").is_empty(),
+                    "{typed:02x?} {mode:?}"
+                );
+            }
+        }
+    }
+
+    // A file read in has no quiet time: a letter at the end of a read waits
+    // for the next read there, as before. The same input with a quiet time
+    // shows the letter, so the test sees one written.
+    #[test]
+    fn a_letter_read_from_a_file_waits_for_the_next_read() {
+        let mut file = tempfile::tempfile().expect("temp file");
+        std::io::Write::write_all(&mut file, b"abc\xe9x\n").expect("file writes");
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("config writes");
+        for ((strip_ansi, sanitize), quiet) in MODES
+            .into_iter()
+            .flat_map(|mode| [(mode, false), (mode, true)])
+        {
+            let options = crate::cli::args::Options {
+                profiles: vec!["generic".to_string()],
+                no_auto_detect: true,
+                no_dynamic_profile: true,
+                config: Some(config.path().to_path_buf()),
+                strip_ansi,
+                sanitize,
+                ..Default::default()
+            };
+            let holdback: Option<std::sync::Arc<dyn Fn() -> bool + Send + Sync>> = if quiet {
+                Some(std::sync::Arc::new(|| true))
+            } else {
+                None
+            };
+            let input = super::InputSource {
+                interactive: false,
+                pty_fd: None,
+                idle_fd: Some(std::os::fd::AsRawFd::as_raw_fd(&file)),
+                recent_input: None,
+                terminal: None,
+                holdback,
+            };
+            let writer = SharedWriter::default();
+            let mut reader = BlockingPointReader {
+                chunk: Some(b"abc\xe9".to_vec()),
+                written: writer.clone(),
+                shown_while_blocked: None,
+            };
+            let prepared = super::prepare_session(&options, false).expect("session prepares");
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(false)));
+            let result = super::highlight_stream(
+                &mut reader,
+                &mut writer.clone(),
+                prepared,
+                input,
+                None,
+                super::IoTrace::open(None).expect("no-op trace"),
+                None,
+            );
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+            result.expect("stream succeeds");
+            let shown = reader.shown_while_blocked.expect("blocking snapshot");
+            assert_eq!(
+                shown.contains(&0xe9),
+                quiet,
+                "{:?}, quiet {quiet}: {shown:02x?}",
+                (strip_ansi, sanitize)
+            );
+            assert_eq!(super::strip_ansi(&writer.0.borrow()), b"abc\xe9");
+        }
+    }
+
+    // The letter is not written while a string past its limit is being
+    // dropped, as the read loop holds more than that one byte then. No read
+    // seen so far leaves the carry at one such byte in that state, so the
+    // state is set up here.
+    #[test]
+    fn a_letter_waits_while_a_string_is_dropped() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        let state = super::ChunkFilterState {
+            carry: vec![0xe9],
+            ..Default::default()
+        };
+        assert_eq!(state.held_letter(), Some(0xe9));
+        let mut dropping = super::ChunkFilterState::default();
+        let mut string = b"\x1b]0;".to_vec();
+        string.resize(super::MAX_INCOMPLETE_ESCAPE_BYTES + 1, b'a');
+        for part in string.chunks(8192) {
+            super::prepare_chunk(part, false, false, &mut dropping);
+        }
+        assert!(dropping.oversized_string_controls.takes_next_read());
+        dropping.carry = vec![0xe9];
+        assert_eq!(dropping.held_letter(), None);
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // A character the highlighter holds as cut off in front of a typed
+    // letter is drawn with the letter, so the keys typed must match it too:
+    // a read that ends in such a character and the letter, where only the
+    // letter was typed, draws nothing at once. Two letters typed and echoed
+    // in one read are drawn at once.
+    #[test]
+    fn a_character_cut_off_in_front_of_a_typed_letter_is_drawn_only_as_echo() {
+        use LetterStep::{Read, Typed};
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let master = std::os::fd::AsRawFd::as_raw_fd(&pty.master);
+        for (echo, typed, shown) in [
+            (&b"\xe2\x80\xe9"[..], &b"\xe9"[..], &b""[..]),
+            (b"\xe4\xe9", b"\xe9", b""),
+            (b"\xe4\xe9", b"\xe4\xe9", b"\xe4\xe9"),
+        ] {
+            for mode in MODES {
+                let typed_input = std::sync::Arc::new(Mutex::new(typed.to_vec()));
+                let (at_steps, written) = written_with_letter(
+                    &[Read(echo), Read(b"a")],
+                    mode,
+                    true,
+                    false,
+                    Some((master, std::sync::Arc::clone(&typed_input))),
+                );
+                assert_eq!(
+                    super::strip_ansi(&at_steps[1]),
+                    shown,
+                    "{echo:02x?} {typed:02x?} {mode:?}"
+                );
+                let consumed = typed_input.lock().expect("typed").is_empty();
+                assert_eq!(
+                    consumed,
+                    !shown.is_empty(),
+                    "{echo:02x?} {typed:02x?} {mode:?}"
+                );
+                let typed_input = std::sync::Arc::new(Mutex::new(typed.to_vec()));
+                let one = written_with_letter(
+                    &[Read(&[echo, b"a"].concat())],
+                    mode,
+                    true,
+                    false,
+                    Some((master, typed_input)),
+                );
+                assert_eq!(written, one.1, "{echo:02x?} {typed:02x?} {mode:?}");
+            }
+        }
+        // After a letter written as the echo of its key, a character held is
+        // matched as any other: the second `E9` of `x E9 E8` was not typed
+        // there.
+        for mode in MODES {
+            let typed_input = std::sync::Arc::new(Mutex::new(b"\xe9".to_vec()));
+            let script = [
+                Read(b"\xe9"),
+                Typed(b"\xe9x\xe8"),
+                Read(b"x\xe9\xe8"),
+                Read(b"a"),
+            ];
+            let (at_steps, written) = written_with_letter(
+                &script,
+                mode,
+                true,
+                false,
+                Some((master, std::sync::Arc::clone(&typed_input))),
+            );
+            assert_eq!(super::strip_ansi(&at_steps[2]), b"\xe9x", "{mode:?}");
+            assert_eq!(super::strip_ansi(&written), b"\xe9x\xe9\xe8a", "{mode:?}");
+        }
+    }
+
+    // The letter is not written while the highlighter holds output in front
+    // of it that is not a character the letter shows to be whole: written,
+    // it would come before that output. The read loop draws such a tail
+    // first, so the state is set up here.
+    #[test]
+    fn a_letter_waits_while_the_highlighter_holds_output_in_front_of_it() {
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            ..Default::default()
+        };
+        let mut session = super::HighlightSession::new(
+            &options,
+            crate::profiles::ProfileStore::builtin(),
+            false,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds");
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut written = Vec::new();
+        session
+            .push(
+                &mut written,
+                &trace,
+                &crate::highlight::AnsiChunk::from_slice(b"abc"),
+            )
+            .expect("push");
+        assert!(session.streaming.holds_output(), "the word is held");
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(false)));
+        let mut state = super::ChunkFilterState {
+            carry: vec![0xe9],
+            ..Default::default()
+        };
+        super::write_held_letter(&mut session, &mut state, &mut written, &trace, b"test")
+            .expect("write");
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        assert!(!written.contains(&0xe9), "{written:02x?}");
+        assert_eq!(state.written_letter, super::WrittenLetter::None);
     }
 
     // GNU screen and tmux read `ESC k title ST` as the window title. With

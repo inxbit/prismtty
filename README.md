@@ -310,7 +310,11 @@ character, such as a Latin-1 `é` (byte `E9`), is held: the byte is shown when
 more output arrives or the output ends. Under `--sanitize` or `--strip-ansi`
 in a UTF-8 locale it is written as U+FFFD when the output after it does not
 complete a character (a lone `C2` is dropped there, as before) or the output
-ends.
+ends. Outside a UTF-8 locale, such as with `LC_ALL=C`, where such a byte is a
+letter, one from `C3` to `F4` is also shown once the output has been quiet for
+250 ms, or at once when it is the echo of a key you typed; a lone `C2` still
+waits. Input read from a regular file is never quiet, so there the letter
+waits for the next read.
 
 A read can end in the middle of a word or an address. PrismTTY holds back
 such a tail, at most 512 bytes, so that it is colored as one with the read
