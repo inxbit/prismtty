@@ -185,8 +185,31 @@ examples that preserve only the token shape needed to reproduce the issue.
   it, the letter is dropped with the run past the limit; a raw SS2 or SS3 in
   front of the run, with the byte from A0 to BF that it shifts, right after a
   letter from F1 to F4, can be dropped with it too, depending on what stands
-  in front of the letter and where reads end; at the end of a read such a
-  letter waits for the next read. When the output ends inside such a run,
+  in front of the letter and where reads end. At the end of a read such a
+  letter is held for the next read. When nothing else is held but a letter
+  from `C3` to `F4` and a character in front of it that it shows to be whole,
+  such as the first of two letters, with no control open and no string being
+  dropped, they are written once the output has been quiet for 250 ms, or at
+  once when they are the echo of keys just typed in an interactive session. A
+  letter that ends a line the shell redraws, such as a recalled or completed
+  command, is not matched to a key and waits for the 250 ms, a known limit.
+  Input read from a regular file is never quiet, and there the letter waits
+  for the next read. So does a lone `C2` everywhere: the filters read it with
+  a byte from 80 to 9F after it as a C1 control in every locale, so the next
+  read could make it part of a control that one read removes. The read after a
+  letter written ahead is read with the letter in front, as if it had not been
+  written, but a read can no longer take back a letter already on the screen:
+  the letter stays, and the rest is written as one read writes it, where one
+  read would drop the letter with a run past the limit. Only colors can differ
+  otherwise: the letter is written without a highlight color and before any
+  color change the next read makes in front of it, so a color that one read
+  starts or ends in front of the letter, or keeps on over it, starts or ends
+  after it, and after the bytes of the next read that make it a UTF-8
+  character, so that no color comes inside a character on a terminal that
+  reads UTF-8. A terminal that reads 8-bit bytes runs a byte from 80 to 9F in
+  such a character as a C1 control, such as the `9D` of `E2 80 9D`, and there
+  the color comes after that byte, inside the control, where one read writes
+  it in front of the letter. When the output ends inside such a run,
   the default mode and `--sanitize` write every ESC still carried of it as
   `^`, not only that of the last control: written as they are, the controls
   in front of it would be finished by that `^`. A run that ends in an open
