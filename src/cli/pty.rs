@@ -3379,7 +3379,10 @@ fn forward_stdin_to_pty<R: Read, W: Write>(
     recent_input: &Mutex<Vec<u8>>,
 ) -> io::Result<()> {
     let mut buffer = [0_u8; 1024];
-    let mut echo_state = LocalEchoState::default();
+    let mut echo_state = LocalEchoState {
+        reads_utf8: crate::highlight::terminal_reads_utf8(),
+        ..LocalEchoState::default()
+    };
     loop {
         let read = reader.read(&mut buffer)?;
         if read == 0 {
@@ -3483,6 +3486,15 @@ fn local_echo_bytes(input: &[u8]) -> Vec<u8> {
 #[derive(Default)]
 struct LocalEchoState {
     pending: Vec<u8>,
+    /// Whether the terminal reads UTF-8: there a C1 control is `C2 80` to
+    /// `C2 9F`, elsewhere a byte from 80 to 9F.
+    reads_utf8: bool,
+    /// The `C2` bytes read but not yet echoed, where the terminal reads
+    /// UTF-8. They wait, across reads and keys and controls that echo
+    /// nothing, for the next byte that is echoed: one from 80 to 9F makes a
+    /// C1 control with the last of them, which is not echoed; in front of
+    /// anything else they are echoed as they came.
+    held_c2: usize,
 }
 
 impl LocalEchoState {
@@ -3493,24 +3505,40 @@ impl LocalEchoState {
         let mut idx = 0;
 
         while idx < bytes.len() {
-            match local_echo_step(&bytes, idx) {
+            match local_echo_step(&bytes, idx, self.reads_utf8, self.held_c2 > 0) {
+                LocalEchoStep::Echo(0xc2) if self.reads_utf8 => {
+                    self.held_c2 += 1;
+                    idx += 1;
+                }
                 LocalEchoStep::Echo(byte) => {
+                    self.echo_held_c2(&mut output);
                     output.push(byte);
                     idx += 1;
                 }
                 LocalEchoStep::Backspace => {
+                    self.echo_held_c2(&mut output);
                     output.extend_from_slice(b"\x08 \x08");
                     idx += 1;
                 }
                 LocalEchoStep::Newline => {
+                    self.echo_held_c2(&mut output);
                     output.extend_from_slice(b"\r\n");
                     idx += 1;
                 }
                 LocalEchoStep::Skip(next_idx) => idx = next_idx,
+                LocalEchoStep::Control(next_idx) => {
+                    // The last `C2` held in front of a C1 control is its
+                    // first byte.
+                    self.held_c2 = self.held_c2.saturating_sub(1);
+                    idx = next_idx;
+                }
                 LocalEchoStep::Incomplete => {
                     let incomplete = &bytes[idx..];
                     if incomplete.len() <= MAX_LOCAL_ECHO_PENDING_BYTES {
                         self.pending.extend_from_slice(incomplete);
+                    } else if (0x80..=0x9f).contains(&incomplete[0]) {
+                        // A C1 control dropped whole takes its `C2` along.
+                        self.held_c2 = self.held_c2.saturating_sub(1);
                     }
                     break;
                 }
@@ -3519,6 +3547,10 @@ impl LocalEchoState {
 
         output
     }
+
+    fn echo_held_c2(&mut self, output: &mut Vec<u8>) {
+        output.extend(std::iter::repeat_n(0xc2, mem::take(&mut self.held_c2)));
+    }
 }
 
 enum LocalEchoStep {
@@ -3526,17 +3558,52 @@ enum LocalEchoStep {
     Backspace,
     Newline,
     Skip(usize),
+    /// A C1 control, skipped up to the index.
+    Control(usize),
     Incomplete,
 }
 
-fn local_echo_step(input: &[u8], idx: usize) -> LocalEchoStep {
+/// A byte from 80 to 9F is a C1 control where the terminal reads 8-bit
+/// bytes, skipped alone: in UTF-8 text typed there it is part of a
+/// character, and the keys after it are still typed. Where the terminal
+/// reads UTF-8 it is one only `after_c2`, after a held `C2`.
+fn local_echo_step(input: &[u8], idx: usize, reads_utf8: bool, after_c2: bool) -> LocalEchoStep {
     match input[idx] {
         0x08 | 0x7f => LocalEchoStep::Backspace,
         b'\r' | b'\n' => LocalEchoStep::Newline,
         0x1b => local_echo_escape_step(input, idx),
         byte if byte.is_ascii_control() => LocalEchoStep::Skip(idx + 1),
+        0x80..=0x9f if !reads_utf8 => LocalEchoStep::Control(idx + 1),
+        code @ 0x80..=0x9f if after_c2 => local_echo_c1_step(input, code, idx + 1),
         byte => LocalEchoStep::Echo(byte),
     }
+}
+
+/// A C1 control `C2 80` to `C2 9F` whose second byte ends before `body`,
+/// handled as its 7-bit form is: CSI (`9B`) is skipped through its final
+/// byte, SS3 (`8F`) with one final byte, and any other control only as far
+/// as its second byte.
+fn local_echo_c1_step(input: &[u8], code: u8, body: usize) -> LocalEchoStep {
+    match code {
+        0x9b => local_echo_csi_end(input, body)
+            .map_or(LocalEchoStep::Incomplete, LocalEchoStep::Control),
+        0x8f => match input.get(body) {
+            None => LocalEchoStep::Incomplete,
+            Some(0x40..=0x7e) => LocalEchoStep::Control(body + 1),
+            Some(_) => LocalEchoStep::Control(body),
+        },
+        _ => LocalEchoStep::Control(body),
+    }
+}
+
+/// The index after the final byte of a CSI whose parameters start at
+/// `body`, once that byte has been read.
+fn local_echo_csi_end(input: &[u8], body: usize) -> Option<usize> {
+    let mut end = body;
+    while end < input.len() && !(0x40..=0x7e).contains(&input[end]) {
+        end += 1;
+    }
+    (end < input.len()).then_some(end + 1)
 }
 
 fn local_echo_escape_step(input: &[u8], idx: usize) -> LocalEchoStep {
@@ -3556,15 +3623,7 @@ fn local_echo_escape_step(input: &[u8], idx: usize) -> LocalEchoStep {
     if *next != b'[' {
         return LocalEchoStep::Skip(idx + 1);
     }
-
-    let mut end = idx + 2;
-    while end < input.len() && !(0x40..=0x7e).contains(&input[end]) {
-        end += 1;
-    }
-    if end >= input.len() {
-        return LocalEchoStep::Incomplete;
-    }
-    LocalEchoStep::Skip(end + 1)
+    local_echo_csi_end(input, idx + 2).map_or(LocalEchoStep::Incomplete, LocalEchoStep::Skip)
 }
 
 struct SessionSignalMask {
@@ -8051,6 +8110,145 @@ mod tests {
             echo.pending.len() <= super::MAX_LOCAL_ECHO_PENDING_BYTES,
             "retained local-echo state must stay bounded"
         );
+    }
+
+    fn utf8_local_echo() -> super::LocalEchoState {
+        super::LocalEchoState {
+            reads_utf8: true,
+            ..super::LocalEchoState::default()
+        }
+    }
+
+    // Where the terminal reads UTF-8, `C2 80` to `C2 9F` is a C1 control. It
+    // is not echoed, and what follows it is handled as after its 7-bit form:
+    // a CSI is skipped through its final byte, an SS3 with one final byte,
+    // and any other control is only its introducer.
+    #[test]
+    fn local_echo_skips_c1_controls_in_their_utf8_form() {
+        for (typed, echoed) in [
+            (&b"a\xc2\x9b31mb"[..], &b"ab"[..]),
+            (b"a\xc2\x9d0;T\x07b", b"a0;Tb"),
+            (b"a\xc2\x85b", b"ab"),
+            (b"a\xc2\x8fAb", b"ab"),
+            (b"a\xc2\x8f\rb", b"a\r\nb"),
+            // Text is echoed as it came: U+00A9, U+00DB, U+201B, U+1F600,
+            // and a byte from 80 to 9F that no `C2` starts, which such a
+            // terminal does not read as a control.
+            (
+                b"\xc2\xa9\xc3\x9b\xe2\x80\x9b\xf0\x9f\x98\x80",
+                b"\xc2\xa9\xc3\x9b\xe2\x80\x9b\xf0\x9f\x98\x80",
+            ),
+            (b"a\x9bb", b"a\x9bb"),
+        ] {
+            assert_eq!(utf8_local_echo().push(typed), echoed, "{typed:02x?}");
+        }
+    }
+
+    // A `C2` waits for the next byte that is echoed: one from 80 to 9F makes
+    // the two a C1 control, also in the next read or after keys and controls
+    // that echo nothing; in front of anything else the `C2` is echoed once,
+    // as it came.
+    #[test]
+    fn local_echo_holds_a_c2_until_the_next_echoed_byte() {
+        let mut echo = utf8_local_echo();
+        assert_eq!(echo.push(b"a\xc2"), b"a");
+        assert_eq!(echo.push(b"\xa9b"), b"\xc2\xa9b");
+
+        let mut echo = utf8_local_echo();
+        assert_eq!(echo.push(b"a\xc2"), b"a");
+        assert_eq!(echo.push(b"\x9b31mb"), b"b");
+
+        let mut echo = utf8_local_echo();
+        assert!(echo.push(b"\xc2\x9b3").is_empty());
+        assert_eq!(echo.push(b"1mb"), b"b");
+
+        let mut echo = utf8_local_echo();
+        assert!(echo.push(b"\xc2\x01").is_empty());
+        assert_eq!(echo.push(b"\x9d0;T\x07b"), b"0;Tb");
+
+        for (typed, echoed) in [
+            (&b"\xc2\x01\x9b31mb"[..], &b"b"[..]),
+            (b"\xc2\x1b[A\x9b31mb", b"b"),
+            (b"\xc2\x1b\x9b31mb", b"b"),
+            (b"\xc2Ab", b"\xc2Ab"),
+            (b"\xc2\x7f", b"\xc2\x08 \x08"),
+            (b"\xc2\r", b"\xc2\r\n"),
+            (b"\xc2\xc2\xa9", b"\xc2\xc2\xa9"),
+            (b"\xc2\x01\xa9", b"\xc2\xa9"),
+            // Of several, the last makes the control, and the one before it
+            // still waits: echoed now, it would make one with the next `91`.
+            (b"\xc2\xc2\x9b1mA", b"\xc2A"),
+            (b"\xc2\xc2\x91\x91A", b"A"),
+        ] {
+            assert_eq!(utf8_local_echo().push(typed), echoed, "{typed:02x?}");
+        }
+
+        // Any other character cut across reads is echoed as its bytes come.
+        let mut echo = utf8_local_echo();
+        assert_eq!(echo.push(b"\xf0\x9f"), b"\xf0\x9f");
+        assert_eq!(echo.push(b"\x98\x80"), b"\x98\x80");
+    }
+
+    // Outside a UTF-8 locale a byte from 80 to 9F is a C1 control, skipped
+    // alone: what follows it is echoed as typed. The bytes from A0 to FF are
+    // letters, `C2` among them, echoed at once.
+    #[test]
+    fn local_echo_skips_raw_c1_controls_outside_utf8() {
+        for (typed, echoed) in [
+            (&b"a\x9b31mb"[..], &b"a31mb"[..]),
+            (b"a\x9d0;T\x07b", b"a0;Tb"),
+            (b"a\xc2\x9b31mb", b"a\xc231mb"),
+            (b"a\x85b", b"ab"),
+            (b"a\x8fAb", b"aAb"),
+            (b"a\x8f\rb", b"a\r\nb"),
+            (b"a\xe9b", b"a\xe9b"),
+            // UTF-8 text typed there loses its bytes from 80 to 9F and
+            // nothing else: U+015B, U+00CF and U+201B, then Enter.
+            (b"\xc5\x9bwiat", b"\xc5wiat"),
+            (b"\xc3\x8fle", b"\xc3le"),
+            (b"\xe2\x80\x9b\r123\rshow", b"\xe2\r\n123\r\nshow"),
+        ] {
+            assert_eq!(super::local_echo_bytes(typed), echoed, "{typed:02x?}");
+        }
+
+        // A raw `9B` or `8F` at the end of a read holds nothing back.
+        let mut echo = super::LocalEchoState::default();
+        assert_eq!(echo.push(b"a\xc2"), b"a\xc2");
+        assert!(echo.push(b"\x9b").is_empty());
+        assert!(echo.pending.is_empty());
+        assert_eq!(echo.push(b"31mb"), b"31mb");
+        assert!(echo.push(b"\x8f").is_empty());
+        assert!(echo.pending.is_empty());
+        assert_eq!(echo.push(b"Ab"), b"Ab");
+    }
+
+    // An incomplete `C2 9B` is held and dropped at the same limit as
+    // `ESC [`, and nothing of it, the `C2` included, is echoed later. A `C2`
+    // in front of an oversized `ESC [` is not part of it and still waits.
+    // Outside a UTF-8 locale a raw `9B` holds nothing.
+    #[test]
+    fn local_echo_state_bounds_incomplete_c1_csi_and_recovers() {
+        let mut echo = utf8_local_echo();
+        let mut incomplete = b"\xc2\x9b".to_vec();
+        incomplete.resize(1 + super::MAX_LOCAL_ECHO_PENDING_BYTES, b'1');
+        assert!(echo.push(&incomplete).is_empty());
+        assert_eq!(echo.pending.len(), super::MAX_LOCAL_ECHO_PENDING_BYTES);
+        assert!(echo.push(b"1").is_empty());
+        assert!(echo.pending.is_empty());
+        assert_eq!(echo.push(b"show"), b"show");
+
+        let mut echo = utf8_local_echo();
+        let mut oversized = b"\xc2\x1b[".to_vec();
+        oversized.resize(3 + 300, b'1');
+        assert!(echo.push(&oversized).is_empty());
+        assert_eq!(echo.push(b"A"), b"\xc2A");
+        assert_eq!(echo.push(b"x"), b"x");
+
+        let mut echo = super::LocalEchoState::default();
+        let mut raw = b"\x9b".to_vec();
+        raw.resize(super::MAX_LOCAL_ECHO_PENDING_BYTES, b'1');
+        assert_eq!(echo.push(&raw), &raw[1..]);
+        assert!(echo.pending.is_empty());
     }
 
     #[test]

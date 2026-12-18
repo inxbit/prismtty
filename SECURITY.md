@@ -376,8 +376,17 @@ examples that preserve only the token shape needed to reproduce the issue.
   they came, so Latin-1 text keeps its characters; bytes from 80 to 9F are C1
   controls there, as described above, so neither flag keeps binary data whole
   in either locale. All of this holds for the program's output taken alone.
-  `--local-echo` echoes typed input as it reads it, with no hold for a cut
-  character, and these flags do not touch that echo. What is written apart
+  `--local-echo` echoes typed input as it reads it, and these flags do not
+  touch that echo. For a terminal that reads as the locale says, it echoes
+  no C1 control. Outside a UTF-8 locale it skips each byte from 80 to 9F by
+  itself and echoes the bytes after it as typed. In one it holds a `C2`
+  until the next byte it echoes and skips the two when that byte is from 80
+  to 9F, after a CSI (`C2 9B`) also the bytes up to its final byte and after
+  an SS3 (`C2 8F`) one final byte, as for `ESC [` and `ESC O`; a byte from
+  80 to 9F with no `C2` held is echoed as text. It holds back no other cut
+  character. UTF-8 text typed where the locale is not a UTF-8 one loses its
+  bytes from 80 to 9F in the echo (U+00DC, `C3 9C`, is echoed as `C3`); the
+  device still receives every byte. What is written apart
   from the program's output (that echo, the terminal's own echo of typed keys
   in stdin mode, warnings on stderr) can come at any place in the program's
   output; a U+FFFD that stands for a cut-off start at the end of one write
