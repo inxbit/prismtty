@@ -2,6 +2,24 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Release and QA
+
+- Five job-control tests failed now and then on a loaded Mac, in 1 to 6 of
+  100 runs of the test binary: macOS can strand the start of a job, so that
+  the wrapper runs in the shell's own process group and ends with an I/O
+  error. Such a test now starts again on a new terminal, at most three
+  times, and only when the race left its own sign: the shell's line "Cannot
+  set tty process group", or the wrapper seen in the shell's process group.
+  It says so each time, and after three it fails. The terminal-hangup tests
+  now check that the hangup can arrive before they wait for it. No product
+  behavior changed.
+- Two tests that 1.7.4 already holds and its section does not list: one
+  pins that a session blocked on output removes its pid file before it ends
+  from SIGTERM or SIGHUP, the other pins the address color in a stream test.
+  No product behavior changed.
+
 ## 1.7.4 - 2026-12-18
 
 ### Fixed
