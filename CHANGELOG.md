@@ -2,6 +2,17 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Documentation
+
+- SECURITY.md now says how a message repeats text from a config or profile
+  file (a value longer than 203 characters is cut to its first and last 100,
+  and control characters are written as escapes) and names a limit: spaces
+  are kept, so a rule description padded with spaces can wrap a line of the
+  `--benchmark` report and make a screen row begin with text of its choice.
+  No control byte is involved.
+
 ## 1.7.3 - 2026-12-16
 
 ### Fixed
