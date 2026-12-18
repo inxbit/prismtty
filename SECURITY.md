@@ -87,6 +87,19 @@ examples that preserve only the token shape needed to reproduce the issue.
   at most once per configuration generation when a rule reaches five seconds of
   cumulative wall-clock matching time; the warning names the rule and does not
   switch it off. Use `--benchmark` to identify slow rules in a config.
+- A config or profile file is the user's own input. Where a message repeats
+  text from one (a rule description in the slow-rule warning, in the notice
+  for a rule that a match error switched off and in the `--benchmark` report;
+  a profile name in the notices about profiles), a value longer than 203
+  characters is cut to its first and last 100 with `...` between, and each
+  control character, line or paragraph separator and bidirectional control
+  in it is written as an escape such as `\x1b` or `\u{202e}`. Spaces are kept
+  as they are. So a description padded with spaces can wrap a report line on
+  a terminal of a known width and make a screen row begin with text of its
+  choice, such as a line that looks like an error from PrismTTY. No control
+  byte is involved, and PrismTTY does not know where the terminal wraps a
+  line, so it cannot tell such padding from an ordinary description. Read a
+  config from someone else before you load it.
 - Whether the terminal reads UTF-8 is inferred once, at startup, from the
   text of the locale variables: the first of `LC_ALL`, `LC_CTYPE` and `LANG`
   that is set and not empty must name the UTF-8 codeset (`en_US.UTF-8`,

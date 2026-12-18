@@ -29,8 +29,11 @@ jobs:
           PR_URL: ${{ github.event.pull_request.html_url }}
         run: |
           # A release PR merges and then its exact commit is tagged; a merge in
-          # between would send the release PR back through CI. The hourly
-          # rebase job arms this PR after the release, when it falls behind.
+          # between would send the release PR back through CI. After the
+          # release this PR is behind main: the hourly rebase job asks
+          # Dependabot to rebase it, and this workflow's run on the new head
+          # arms it. A release PR closed without a merge leaves this PR
+          # unarmed until main moves.
           # Only a pull request that the repository's owner opened counts:
           # anyone can open one with this title, from a fork or between two
           # branches that already exist here.
