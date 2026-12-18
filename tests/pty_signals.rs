@@ -12,7 +12,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::process::Child;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering},
     mpsc,
 };
 use std::thread;
@@ -2169,6 +2169,29 @@ const JOB_CONTROL_SHELL: &str = "/bin/dash";
 #[cfg(not(target_os = "macos"))]
 const JOB_CONTROL_SHELL: &str = "sh";
 
+/// What dash prints when a job it starts in the foreground cannot take the
+/// terminal. dash and the child it forks for a job both put the job in a
+/// process group of its own with `setpgid`. On a loaded Mac the child's call
+/// can fail with EPERM: if dash's has not landed yet either, the child's
+/// `tcsetpgrp` fails, and it prints this line and exits 2 without running the
+/// command; or, with the exec right after, the job can end up in the shell's
+/// own process group (see `StrandWatch`). Either way the job start was
+/// stranded, and the run does not test what its script means to.
+const STRANDED_JOB_LINE: &[u8] = b"Cannot set tty process group";
+/// How many times in all a job-control test starts its shell when the job
+/// start was stranded.
+const JOB_START_ATTEMPTS: u32 = 3;
+/// How long a finished run waits for dash's line to reach the capture.
+const STRANDED_LINE_GRACE: Duration = Duration::from_millis(100);
+/// How often `StrandWatch` looks at the shell's process group: a stranded
+/// wrapper lives some 30 to 200 ms before the terminal's EIO ends it.
+const STRAND_WATCH_INTERVAL: Duration = Duration::from_millis(10);
+/// How long `StrandWatch` keeps looking once the wrapped command has written
+/// its pid marker.
+const STRAND_WATCH_GRACE: Duration = Duration::from_millis(200);
+/// How long a job-control test waits for a pid marker.
+const MARKER_WAIT: Duration = Duration::from_secs(10);
+
 /// Runs `script` with `JOB_CONTROL_SHELL -c` as the session leader of a fresh
 /// PTY. With `set -m` the shell does job control like an interactive one: it
 /// can start the wrapper as a background job and move it between foreground
@@ -2180,12 +2203,192 @@ struct JobControlShell {
     // Dropped first, so the wrapper and the wrapped child are killed before
     // the shell, whatever state the test left them in.
     _guards: (PidGuard, PidGuard),
+    strand_watch: StrandWatch,
     session: PtySession,
     master: Box<dyn portable_pty::MasterPty + Send>,
     wrapper_pid_path: std::path::PathBuf,
     child_pid_path: std::path::PathBuf,
     spawned_at: Instant,
     _marker_dir: tempfile::TempDir,
+}
+
+/// Watches the process group of a job-control shell during its job start for
+/// a wrapper that runs in it: one whose job start was stranded in the shell's
+/// own group (see `STRANDED_JOB_LINE`). The shell leads the session and this
+/// test, its parent, is outside it, so that group is orphaned: a wrapper in it
+/// that reads the terminal from the background gets EIO and exits within a
+/// fraction of a second. So it is looked for every `STRAND_WATCH_INTERVAL`,
+/// not once a test has failed, but only until the job has started: walking
+/// the process list goes with more of the race it looks for. Each script
+/// starts the wrapper once, and the command the wrapper runs writes the child
+/// pid marker as it starts, so the wrapper's group is settled by then; the
+/// watch ends `STRAND_WATCH_GRACE` after that marker. The race is one of
+/// macOS; elsewhere nothing is watched.
+struct StrandWatch {
+    found: Arc<AtomicI32>,
+    stop: Arc<AtomicBool>,
+    thread: Option<thread::JoinHandle<()>>,
+}
+
+impl StrandWatch {
+    fn start(shell: libc::pid_t, child_marker: std::path::PathBuf) -> Self {
+        let found = Arc::new(AtomicI32::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let thread = cfg!(target_os = "macos").then(|| {
+            let (found, stop) = (Arc::clone(&found), Arc::clone(&stop));
+            thread::spawn(move || {
+                // A backstop for a wrapper that ends before it starts its
+                // command, so that the marker never comes: the watch waits
+                // for the marker as long as a test does (`marked_pid`), far
+                // longer than a loaded shell takes to start the wrapper.
+                let marker_wait_ends = Instant::now() + MARKER_WAIT;
+                let mut marked_at = None;
+                while !stop.load(Ordering::Acquire) {
+                    if let Some(pid) = wrapper_in_group(shell) {
+                        found.store(pid, Ordering::Release);
+                        return;
+                    }
+                    let now = Instant::now();
+                    if marked_at.is_none() && pid_in_marker(&child_marker).is_some() {
+                        marked_at = Some(now);
+                    }
+                    if marked_at.is_some_and(|at| now.duration_since(at) >= STRAND_WATCH_GRACE)
+                        || now >= marker_wait_ends
+                    {
+                        return;
+                    }
+                    thread::sleep(STRAND_WATCH_INTERVAL);
+                }
+            })
+        });
+        Self {
+            found,
+            stop,
+            thread,
+        }
+    }
+
+    /// The pid of a wrapper seen in the shell's process group, if one was.
+    fn found(&self) -> Option<libc::pid_t> {
+        Some(self.found.load(Ordering::Acquire)).filter(|pid| *pid > 0)
+    }
+}
+
+impl Drop for StrandWatch {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// A process named `ptty` in the process group `group` now, other than its
+/// leader, if there is one. Its group and its name are read in one snapshot,
+/// so a job that dash has forked and that has not exec'd yet (it is still
+/// named dash) does not count, nor one that leaves the group between the
+/// listing and that read.
+#[cfg(target_os = "macos")]
+fn wrapper_in_group(group: libc::pid_t) -> Option<libc::pid_t> {
+    let mut pids = [0 as libc::pid_t; 64];
+    // SAFETY: `pids` is valid for writes of the size passed.
+    let count = unsafe {
+        libc::proc_listpgrppids(
+            group,
+            pids.as_mut_ptr().cast(),
+            std::mem::size_of_val(&pids) as libc::c_int,
+        )
+    };
+    pids.into_iter()
+        .take(usize::try_from(count).unwrap_or(0))
+        .filter(|pid| *pid > 0 && *pid != group)
+        .find(|pid| {
+            let mut info = std::mem::MaybeUninit::<libc::proc_bsdshortinfo>::zeroed();
+            let size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+            // SAFETY: the buffer is a valid, exclusively borrowed proc_bsdshortinfo of the size
+            // passed.
+            let read = unsafe {
+                libc::proc_pidinfo(
+                    *pid,
+                    libc::PROC_PIDT_SHORTBSDINFO,
+                    0,
+                    info.as_mut_ptr().cast(),
+                    size,
+                )
+            };
+            if read != size {
+                return false;
+            }
+            // SAFETY: proc_pidinfo reported it filled the whole structure.
+            let info = unsafe { info.assume_init() };
+            // The name is `ptty` when a NUL follows its four bytes.
+            let name = info.pbsi_comm[..5].iter().map(|byte| *byte as u8);
+            info.pbsi_pgid == group as u32 && name.eq(*b"ptty\0")
+        })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn wrapper_in_group(_group: libc::pid_t) -> Option<libc::pid_t> {
+    None
+}
+
+/// Runs `test` on a `JobControlShell` that runs `script`. A run whose job
+/// start was stranded (see `JobControlShell::stranded`) did not test what the
+/// script means to, whether it passed or failed, so it is made again on a new
+/// shell and terminal, `JOB_START_ATTEMPTS` times in all, and the test says so
+/// on its standard error. A run that was not stranded counts as it is.
+fn job_control_test(script: &str, test: impl Fn(&JobControlShell)) {
+    let name = thread::current()
+        .name()
+        .unwrap_or("a job-control test")
+        .to_owned();
+    let mut stranded = Vec::new();
+    let mut last_outcome = String::new();
+    for run in 1..=JOB_START_ATTEMPTS {
+        let shell = JobControlShell::spawn(script);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| test(&shell)));
+        let Some(why) = shell.stranded(STRANDED_LINE_GRACE) else {
+            if let Err(panic) = result {
+                std::panic::resume_unwind(panic);
+            }
+            return;
+        };
+        let outcome = match &result {
+            Ok(()) => "passed".to_owned(),
+            Err(panic) => format!("failed ({})", panic_message(&**panic)),
+        };
+        // Past the test harness's capture, so that the output of a test that
+        // passes in the end shows it too, and in one write, so that the
+        // harness's own lines cannot split it.
+        let line = format!(
+            "{name}: run {run} of {JOB_START_ATTEMPTS} {outcome}, but its job start was \
+             stranded: {why}; starting again on a new terminal\n"
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+        stranded.push(why);
+        last_outcome = outcome;
+    }
+    panic!(
+        "the job start was stranded {JOB_START_ATTEMPTS} times in a row: either the macOS race \
+         (a job's setpgid fails under load) struck every time, or the wrapper leaves its own \
+         process group, which looks the same; last run {last_outcome}; signatures: {stranded:?}"
+    );
+}
+
+/// The pid in the marker at `path`, if it has been written.
+fn pid_in_marker(path: &std::path::Path) -> Option<libc::pid_t> {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|contents| contents.trim().parse().ok())
+}
+
+/// The message of a caught panic.
+fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
+    payload
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| payload.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "no message".to_owned())
 }
 
 impl JobControlShell {
@@ -2216,9 +2419,11 @@ impl JobControlShell {
             .expect("spawn job-control shell");
         let spawned_at = Instant::now();
         drop(pair.slave);
+        let session = PtySession::new(child, &*pair.master);
         Self {
             _guards: guards,
-            session: PtySession::new(child, &*pair.master),
+            strand_watch: StrandWatch::start(session.pid(), child_pid_path.clone()),
+            session,
             master: pair.master,
             wrapper_pid_path,
             child_pid_path,
@@ -2228,11 +2433,59 @@ impl JobControlShell {
     }
 
     fn wrapper_pid(&self) -> libc::pid_t {
-        wait_for_pid_file(&self.wrapper_pid_path, Duration::from_secs(10))
+        self.marked_pid(&self.wrapper_pid_path)
     }
 
     fn child_pid(&self) -> libc::pid_t {
-        wait_for_pid_file(&self.child_pid_path, Duration::from_secs(10))
+        self.marked_pid(&self.child_pid_path)
+    }
+
+    /// The pid in the marker at `path`, once it is written. A stranded job
+    /// start may never write it, so the wait ends as soon as it shows.
+    fn marked_pid(&self, path: &std::path::Path) -> libc::pid_t {
+        let mut pid = None;
+        wait_for_condition(MARKER_WAIT, || {
+            pid = pid_in_marker(path);
+            pid.is_some() || self.stranded(Duration::ZERO).is_some()
+        });
+        pid.unwrap_or_else(|| {
+            panic!(
+                "pid marker was not written: {}; the shell's terminal received: {:?}",
+                path.display(),
+                String::from_utf8_lossy(&self.output())
+            )
+        })
+    }
+
+    /// What the shell's terminal has received so far.
+    fn output(&self) -> Vec<u8> {
+        self.session.capture().wait_until(Duration::ZERO, |_| true)
+    }
+
+    /// Why the start of a job was stranded in this run, if it was: dash
+    /// printed `STRANDED_JOB_LINE`, so a foreground job never ran, or the
+    /// wrapper ran in the shell's own process group (`StrandWatch`). `grace`
+    /// lets the capture catch up with the terminal.
+    fn stranded(&self, grace: Duration) -> Option<String> {
+        let output = self
+            .session
+            .capture()
+            .wait_until(grace, |out| contains_bytes(out, STRANDED_JOB_LINE));
+        if let Some(line) = output
+            .split(|byte| *byte == b'\n')
+            .find(|line| contains_bytes(line, STRANDED_JOB_LINE))
+        {
+            return Some(format!(
+                "the shell printed {:?}",
+                String::from_utf8_lossy(line).trim_end()
+            ));
+        }
+        self.strand_watch.found().map(|pid| {
+            format!(
+                "the wrapper (pid {pid}) ran in the shell's own process group {}",
+                self.session.pid()
+            )
+        })
     }
 
     /// The shell's terminal, opened so its settings can be read and set.
@@ -2269,20 +2522,22 @@ impl JobControlShell {
 /// requests are stale: it must keep running and forward input.
 #[test]
 fn background_wrapper_keeps_running_after_fg() {
-    let shell = JobControlShell::spawn(
+    job_control_test(
         "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $$ > \"$PRISMTTY_CHILD_PID\"; read line; echo \"GOT-$((1+1)):$line\"' & echo $! > \"$PRISMTTY_WRAPPER_PID\"; sleep 1; fg %1; echo \"FG-DONE-$((1+1)):$?\"",
-    );
-    // Typed input waits in the terminal until the wrapper, once in the
-    // foreground, reads it.
-    let mut writer = shell.master.take_writer().expect("take writer");
-    writer.write_all(b"hello\r").expect("type a line");
-    writer.flush().expect("flush typed line");
+        |shell| {
+            // Typed input waits in the terminal until the wrapper, once in the
+            // foreground, reads it.
+            let mut writer = shell.master.take_writer().expect("take writer");
+            writer.write_all(b"hello\r").expect("type a line");
+            writer.flush().expect("flush typed line");
 
-    let output = shell.wait_for_output(b"FG-DONE-2");
-    assert!(
-        contains_bytes(&output, b"GOT-2:hello") && contains_bytes(&output, b"FG-DONE-2:0"),
-        "wrapper stopped again after fg: {:?}",
-        String::from_utf8_lossy(&output)
+            let output = shell.wait_for_output(b"FG-DONE-2");
+            assert!(
+                contains_bytes(&output, b"GOT-2:hello") && contains_bytes(&output, b"FG-DONE-2:0"),
+                "wrapper stopped again after fg: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+        },
     );
 }
 
@@ -2292,33 +2547,35 @@ fn background_wrapper_keeps_running_after_fg() {
 fn background_wrapper_enters_raw_mode_only_once_in_the_foreground() {
     use nix::sys::termios::{LocalFlags, tcgetattr};
 
-    let shell = JobControlShell::spawn(
+    job_control_test(
         "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30' & echo $! > \"$PRISMTTY_WRAPPER_PID\"; sleep 2; fg %1",
-    );
-    let tty = shell.tty();
-    let original = tcgetattr(&tty).expect("original tty attrs");
-    let sample_until = shell.spawned_at + Duration::from_millis(1500);
-    while Instant::now() < sample_until {
-        let attrs = tcgetattr(&tty).expect("tty attrs");
-        assert!(
-            attrs.local_flags.contains(LocalFlags::ISIG),
-            "a background wrapper put the shell's terminal in raw mode"
-        );
-        thread::sleep(Duration::from_micros(500));
-    }
-    assert_eq!(
-        tcgetattr(&tty).expect("tty attrs"),
-        original,
-        "a background wrapper changed the shell's terminal settings"
-    );
+        |shell| {
+            let tty = shell.tty();
+            let original = tcgetattr(&tty).expect("original tty attrs");
+            let sample_until = shell.spawned_at + Duration::from_millis(1500);
+            while Instant::now() < sample_until {
+                let attrs = tcgetattr(&tty).expect("tty attrs");
+                assert!(
+                    attrs.local_flags.contains(LocalFlags::ISIG),
+                    "a background wrapper put the shell's terminal in raw mode"
+                );
+                thread::sleep(Duration::from_micros(500));
+            }
+            assert_eq!(
+                tcgetattr(&tty).expect("tty attrs"),
+                original,
+                "a background wrapper changed the shell's terminal settings"
+            );
 
-    assert!(
-        wait_for_condition(Duration::from_secs(10), || {
-            tcgetattr(&tty)
-                .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
-                .unwrap_or(false)
-        }),
-        "the wrapper never entered raw mode after fg"
+            assert!(
+                wait_for_condition(Duration::from_secs(10), || {
+                    tcgetattr(&tty)
+                        .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
+                        .unwrap_or(false)
+                }),
+                "the wrapper never entered raw mode after fg"
+            );
+        },
     );
 }
 
@@ -2330,37 +2587,42 @@ fn background_wrapper_enters_raw_mode_only_once_in_the_foreground() {
 fn wrapper_resumed_with_bg_leaves_the_shells_terminal_settings_alone() {
     use nix::sys::termios::{LocalFlags, tcgetattr};
 
-    let shell = JobControlShell::spawn(
+    job_control_test(
         "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30'; stty -echo; bg %1; echo \"BG-$((1+1))\"; sleep 30",
-    );
-    let wrapper_pid = shell.wrapper_pid();
-    let tty = shell.tty();
-    assert!(
-        wait_for_condition(Duration::from_secs(10), || {
-            tcgetattr(&tty)
-                .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
-                .unwrap_or(false)
-        }),
-        "the foreground wrapper never entered raw mode"
-    );
-    shell.settle();
+        |shell| {
+            let wrapper_pid = shell.wrapper_pid();
+            let tty = shell.tty();
+            assert!(
+                wait_for_condition(Duration::from_secs(10), || {
+                    tcgetattr(&tty)
+                        .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
+                        .unwrap_or(false)
+                }),
+                "the foreground wrapper never entered raw mode"
+            );
+            shell.settle();
 
-    // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
-    assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGTSTP) }, 0);
-    let output = shell.wait_for_output(b"BG-2");
-    assert!(
-        contains_bytes(&output, b"BG-2"),
-        "the shell never resumed the wrapper with bg: {:?}",
-        String::from_utf8_lossy(&output)
-    );
-    thread::sleep(Duration::from_millis(500));
+            // SAFETY: kill has no memory-safety preconditions; the target is a process this test
+            // spawned.
+            assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGTSTP) }, 0);
+            let output = shell.wait_for_output(b"BG-2");
+            assert!(
+                contains_bytes(&output, b"BG-2"),
+                "the shell never resumed the wrapper with bg: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            thread::sleep(Duration::from_millis(500));
 
-    let attrs = tcgetattr(&tty).expect("tty attrs");
-    assert!(
-        !attrs.local_flags.contains(LocalFlags::ECHO)
-            && attrs.local_flags.contains(LocalFlags::ICANON),
-        "a background wrapper overwrote the shell's terminal settings: {:?}",
-        attrs.local_flags
+            let attrs = tcgetattr(&tty).expect("tty attrs");
+            assert!(
+                !attrs.local_flags.contains(LocalFlags::ECHO)
+                    && attrs.local_flags.contains(LocalFlags::ICANON),
+                "a background wrapper overwrote the shell's terminal settings: {:?}; the shell's \
+                 terminal received: {:?}",
+                attrs.local_flags,
+                String::from_utf8_lossy(&shell.output())
+            );
+        },
     );
 }
 
@@ -2375,54 +2637,61 @@ fn wrapper_resumed_with_bg_leaves_the_shells_terminal_settings_alone() {
 fn termination_in_the_background_leaves_the_shells_terminal_settings_alone() {
     use nix::sys::termios::{LocalFlags, tcgetattr};
 
-    let shell = JobControlShell::spawn(
+    job_control_test(
         "set -m; trap '' CONT; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; exec sleep 30'; stty sane -echo; echo \"STOPPED-$((1+1))\"; sleep 30",
-    );
-    let wrapper_pid = shell.wrapper_pid();
-    let child_pid = shell.child_pid();
-    let tty = shell.tty();
-    assert!(
-        wait_for_condition(Duration::from_secs(10), || {
-            tcgetattr(&tty)
-                .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
-                .unwrap_or(false)
-        }),
-        "the foreground wrapper never entered raw mode"
-    );
-    shell.settle();
+        |shell| {
+            let wrapper_pid = shell.wrapper_pid();
+            let child_pid = shell.child_pid();
+            let tty = shell.tty();
+            assert!(
+                wait_for_condition(Duration::from_secs(10), || {
+                    tcgetattr(&tty)
+                        .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
+                        .unwrap_or(false)
+                }),
+                "the foreground wrapper never entered raw mode"
+            );
+            shell.settle();
 
-    // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
-    assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGSTOP) }, 0);
-    let output = shell.wait_for_output(b"STOPPED-2");
-    assert!(
-        contains_bytes(&output, b"STOPPED-2"),
-        "the shell never took the terminal back: {:?}",
-        String::from_utf8_lossy(&output)
-    );
-    // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
-    assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGTERM) }, 0);
-    // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
-    assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGCONT) }, 0);
-    assert!(
-        wait_for_condition(Duration::from_secs(10), || {
-            // A background read can reach the watcher before the termination
-            // and stop the wrapper again; continue it so the termination runs.
-            if process_is_stopped(wrapper_pid) {
-                // SAFETY: kill has no memory-safety preconditions; the target is a process this
-                // test spawned.
-                unsafe { libc::kill(wrapper_pid, libc::SIGCONT) };
-            }
-            !process_exists(child_pid)
-        }),
-        "the wrapper never ended the wrapped command after SIGTERM"
-    );
+            // SAFETY: kill has no memory-safety preconditions; the target is a process this test
+            // spawned.
+            assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGSTOP) }, 0);
+            let output = shell.wait_for_output(b"STOPPED-2");
+            assert!(
+                contains_bytes(&output, b"STOPPED-2"),
+                "the shell never took the terminal back: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            // SAFETY: kill has no memory-safety preconditions; the target is a process this test
+            // spawned.
+            assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGTERM) }, 0);
+            // SAFETY: kill has no memory-safety preconditions; the target is a process this test
+            // spawned.
+            assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGCONT) }, 0);
+            assert!(
+                wait_for_condition(Duration::from_secs(10), || {
+                    // A background read can reach the watcher before the termination
+                    // and stop the wrapper again; continue it so the termination runs.
+                    if process_is_stopped(wrapper_pid) {
+                        // SAFETY: kill has no memory-safety preconditions; the target is a
+                        // process this test spawned.
+                        unsafe { libc::kill(wrapper_pid, libc::SIGCONT) };
+                    }
+                    !process_exists(child_pid)
+                }),
+                "the wrapper never ended the wrapped command after SIGTERM"
+            );
 
-    let attrs = tcgetattr(&tty).expect("tty attrs");
-    assert!(
-        !attrs.local_flags.contains(LocalFlags::ECHO)
-            && attrs.local_flags.contains(LocalFlags::ICANON),
-        "a background wrapper overwrote the shell's terminal settings on exit: {:?}",
-        attrs.local_flags
+            let attrs = tcgetattr(&tty).expect("tty attrs");
+            assert!(
+                !attrs.local_flags.contains(LocalFlags::ECHO)
+                    && attrs.local_flags.contains(LocalFlags::ICANON),
+                "a background wrapper overwrote the shell's terminal settings on exit: {:?}; the \
+                 shell's terminal received: {:?}",
+                attrs.local_flags,
+                String::from_utf8_lossy(&shell.output())
+            );
+        },
     );
 }
 
@@ -2431,40 +2700,43 @@ fn termination_in_the_background_leaves_the_shells_terminal_settings_alone() {
 /// size once `fg` resumes the wrapper.
 #[test]
 fn resize_while_stopped_reaches_the_wrapped_pty_after_fg() {
-    let shell = JobControlShell::spawn(
+    job_control_test(
         "set -m; \"$PTTY\" -c \"$CONFIG\" sh -c 'echo $PPID > \"$PRISMTTY_WRAPPER_PID\"; echo $$ > \"$PRISMTTY_CHILD_PID\"; while true; do echo \"SZ=$(stty size)\"; sleep 0.05; done'; echo \"STOPPED-$((1+1))\"; sleep 1; fg %1",
-    );
-    let wrapper_pid = shell.wrapper_pid();
-    let output = shell.wait_for_output(b"SZ=24 80");
-    assert!(
-        contains_bytes(&output, b"SZ=24 80"),
-        "the wrapped command never reported its size: {:?}",
-        String::from_utf8_lossy(&output)
-    );
-    shell.settle();
+        |shell| {
+            let wrapper_pid = shell.wrapper_pid();
+            let output = shell.wait_for_output(b"SZ=24 80");
+            assert!(
+                contains_bytes(&output, b"SZ=24 80"),
+                "the wrapped command never reported its size: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            shell.settle();
 
-    // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
-    assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGTSTP) }, 0);
-    let output = shell.wait_for_output(b"STOPPED-2");
-    assert!(
-        contains_bytes(&output, b"STOPPED-2"),
-        "the wrapper never stopped: {:?}",
-        String::from_utf8_lossy(&output)
-    );
-    shell
-        .master
-        .resize(PtySize {
-            rows: 40,
-            cols: 120,
-            ..PtySize::default()
-        })
-        .expect("resize the shell's terminal");
+            // SAFETY: kill has no memory-safety preconditions; the target is a process this test
+            // spawned.
+            assert_eq!(unsafe { libc::kill(wrapper_pid, libc::SIGTSTP) }, 0);
+            let output = shell.wait_for_output(b"STOPPED-2");
+            assert!(
+                contains_bytes(&output, b"STOPPED-2"),
+                "the wrapper never stopped: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+            shell
+                .master
+                .resize(PtySize {
+                    rows: 40,
+                    cols: 120,
+                    ..PtySize::default()
+                })
+                .expect("resize the shell's terminal");
 
-    let output = shell.wait_for_output(b"SZ=40 120");
-    assert!(
-        contains_bytes(&output, b"SZ=40 120"),
-        "the wrapped PTY kept its old size after fg: {:?}",
-        String::from_utf8_lossy(&output)
+            let output = shell.wait_for_output(b"SZ=40 120");
+            assert!(
+                contains_bytes(&output, b"SZ=40 120"),
+                "the wrapped PTY kept its old size after fg: {:?}",
+                String::from_utf8_lossy(&output)
+            );
+        },
     );
 }
 
@@ -3758,11 +4030,88 @@ fn reload_works_at_the_lowest_descriptor_limit_that_registers_it() {
     panic!("no limit registered the session for live reload");
 }
 
+/// How many times in all a terminal-hangup test runs on a new terminal when
+/// another process held the master of the one it hung up (see `hung_up`).
+const HANGUP_ATTEMPTS: u32 = 3;
+/// How long a terminal-hangup test gives the master it closed to read as
+/// closed: its own capture thread, or a command that another test is just
+/// starting, can hold a copy for some milliseconds more.
+const HANGUP_PROBE_WAIT: Duration = Duration::from_secs(1);
+
+/// Whether the terminal that `tty` has open has hung up, for a test that has
+/// just closed its last descriptor of the master. portable-pty opens a pair
+/// and only then sets close-on-exec on it, so a command that another test
+/// starts through std `Command` in between keeps the master open for its
+/// whole life, and the hangup reaches the wrapper only once that command
+/// ends. Tests that start together catch that window often, so `OnTerminal`
+/// opens its terminal close-on-exec from the start (see `open_terminal`);
+/// `assert_hangup_exits_cleanly` starts the wrapper through portable-pty's
+/// slave and keeps its pair. On macOS the slave reads POLLHUP once no process
+/// holds the master, and POLLNVAL once the wrapper, its session leader, has
+/// exited, which revokes it. Both count as hung up: the test's own asserts
+/// judge how the wrapper ended.
+#[cfg(target_os = "macos")]
+fn hung_up(tty: &File) -> bool {
+    let mut probe = libc::pollfd {
+        fd: tty.as_raw_fd(),
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    // SAFETY: `probe` is one valid, initialized entry; `poll` only reads `fd`
+    // and `events` and writes `revents`. The zero timeout makes it nonblocking.
+    let ready = unsafe { libc::poll(&mut probe, 1, 0) };
+    ready > 0 && probe.revents & (libc::POLLHUP | libc::POLLNVAL) != 0
+}
+
+/// Not probed elsewhere: every try counts.
+#[cfg(not(target_os = "macos"))]
+fn hung_up(_tty: &File) -> bool {
+    true
+}
+
+/// Runs `run`, one try of a terminal-hangup test on a new terminal, until it
+/// returns true, `HANGUP_ATTEMPTS` times at most. A try returns false when
+/// another process still held the master once the test had closed it, so
+/// the hangup could not reach the wrapper (see `hung_up`); the test says so
+/// on its standard error.
+fn until_the_hangup_reaches_the_wrapper(run: impl Fn() -> bool) {
+    let name = thread::current()
+        .name()
+        .unwrap_or("a terminal-hangup test")
+        .to_owned();
+    for attempt in 1..=HANGUP_ATTEMPTS {
+        if run() {
+            return;
+        }
+        // Past the test harness's capture, so that the output of a test that
+        // passes in the end shows it too, and in one write, so that the
+        // harness's own lines cannot split it.
+        let line = format!(
+            "{name}: run {attempt} of {HANGUP_ATTEMPTS}: another process held the terminal's \
+             master once the test had closed it, so the hangup could not reach the wrapper; \
+             starting again on a new terminal\n"
+        );
+        let _ = std::io::stderr().write_all(line.as_bytes());
+    }
+    panic!(
+        "another process held the terminal's master {HANGUP_ATTEMPTS} times once the test had \
+         closed it"
+    );
+}
+
 /// Closing the outer terminal (a window close, or a dropped ssh link) hangs
 /// up the wrapper's controlling tty: stderr becomes unwritable and SIGHUP
 /// arrives. Cleanup diagnostics must not panic there, so the wrapper still
 /// reaps the wrapped child and exits 128+SIGHUP instead of aborting.
 fn assert_hangup_exits_cleanly(script: &str, pending_input: usize) {
+    until_the_hangup_reaches_the_wrapper(|| hangup_exits_cleanly(script, pending_input));
+}
+
+/// One try of `assert_hangup_exits_cleanly`, false when the hangup could not
+/// reach the wrapper (see `until_the_hangup_reaches_the_wrapper`).
+fn hangup_exits_cleanly(script: &str, pending_input: usize) -> bool {
+    use std::os::unix::fs::OpenOptionsExt;
+
     let marker_dir = tempfile::tempdir().expect("hangup marker directory");
     let child_pid_path = marker_dir.path().join("child.pid");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
@@ -3822,8 +4171,18 @@ fn assert_hangup_exits_cleanly(script: &str, pending_input: usize) {
         thread::sleep(Duration::from_millis(200));
     }
 
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(pair.master.tty_name().expect("outer PTY tty name"))
+        .expect("open outer slave tty");
     capture.stop_bounded();
     drop(pair.master);
+    if !wait_for_condition(HANGUP_PROBE_WAIT, || hung_up(&tty)) {
+        return false;
+    }
+    drop(tty);
 
     assert_eq!(
         ptty.wait_for_exit(Duration::from_secs(10)),
@@ -3835,6 +4194,7 @@ fn assert_hangup_exits_cleanly(script: &str, pending_input: usize) {
         "wrapped child survived a terminal hangup"
     );
     child_guard.disarm();
+    true
 }
 
 #[test]
@@ -4119,19 +4479,34 @@ fn run_on_terminal(
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
+    let tty_path = pair.master.tty_name().expect("outer PTY tty name");
     let tty = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(libc::O_NOCTTY)
-        .open(pair.master.tty_name().expect("outer PTY tty name"))
+        .open(&tty_path)
         .expect("open outer slave tty");
     // SAFETY: termios is a plain C struct that tcgetattr fills before it is read.
     let mut attrs = unsafe { std::mem::zeroed::<libc::termios>() };
     // SAFETY: `tty` is an open terminal and `attrs` a valid termios for both calls.
     unsafe {
-        assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut attrs), 0);
+        assert_eq!(
+            libc::tcgetattr(tty.as_raw_fd(), &mut attrs),
+            0,
+            "tcgetattr on the outer terminal {} (descriptor {}) before the shell starts: {}",
+            tty_path.display(),
+            tty.as_raw_fd(),
+            std::io::Error::last_os_error()
+        );
         attrs.c_oflag |= outer_oflag;
-        assert_eq!(libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &attrs), 0);
+        assert_eq!(
+            libc::tcsetattr(tty.as_raw_fd(), libc::TCSANOW, &attrs),
+            0,
+            "tcsetattr on the outer terminal {} (descriptor {}) before the shell starts: {}",
+            tty_path.display(),
+            tty.as_raw_fd(),
+            std::io::Error::last_os_error()
+        );
     }
     let mut builder = CommandBuilder::new("/bin/sh");
     builder.env_clear();
@@ -4159,8 +4534,34 @@ fn run_on_terminal(
             .capture()
             .wait_until(Duration::from_secs(10), |out| contains_bytes(out, drawn));
         // SAFETY: `tty` is an open terminal and `attrs` a valid termios.
-        unsafe {
-            assert_eq!(libc::tcgetattr(tty.as_raw_fd(), &mut attrs), 0);
+        let read = unsafe { libc::tcgetattr(tty.as_raw_fd(), &mut attrs) };
+        if read != 0 {
+            // Read first: the calls below can change errno.
+            let error = std::io::Error::last_os_error();
+            let shell_pid = shell.pid();
+            let shell_state = match shell.wait_for_exit(Duration::ZERO) {
+                Some(code) => format!(
+                    "had exited with exit code {code} (portable-pty reports 1 also for a death \
+                     by signal)"
+                ),
+                None => "was still running".to_owned(),
+            };
+            panic!(
+                "tcgetattr on the outer terminal {} (descriptor {}) after the wait for {:?}, \
+                 which {}, failed: {error}; the shell (pid {shell_pid}, the terminal's session \
+                 leader) {shell_state}; the wrapper's status file: {:?}; the terminal received: \
+                 {:?}",
+                tty_path.display(),
+                tty.as_raw_fd(),
+                String::from_utf8_lossy(drawn),
+                if contains_bytes(&seen, drawn) {
+                    "was drawn"
+                } else {
+                    "was not drawn within 10 s"
+                },
+                std::fs::read_to_string(home.path().join("status")).ok(),
+                String::from_utf8_lossy(&seen)
+            );
         }
         assert!(
             contains_bytes(&seen, drawn) && attrs.c_lflag & libc::ICANON == 0,
@@ -5537,6 +5938,128 @@ impl Redirected {
     }
 }
 
+/// A terminal for `OnTerminal`: its master, the path of its slave, and the
+/// slave, open. On macOS the master is open close-on-exec from the start:
+/// one from portable-pty is not for a moment, and a command that another test
+/// starts then keeps it open, so a hangup would not reach the wrapper (see
+/// `hung_up`).
+#[cfg(target_os = "macos")]
+fn open_terminal() -> (
+    Box<dyn portable_pty::MasterPty + Send>,
+    std::path::PathBuf,
+    File,
+) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // std opens every file close-on-exec in the same call.
+    let open = |path: &std::path::Path| {
+        OpenOptions::new()
+            .read(true)
+            .write(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(path)
+    };
+    let master = open("/dev/ptmx".as_ref()).expect("open /dev/ptmx");
+    let fd = master.as_raw_fd();
+    let mut name = [0 as libc::c_char; 128];
+    // SAFETY: `fd` is an open PTY master; TIOCPTYGNAME writes a NUL-terminated
+    // name of at most 128 bytes into `name`.
+    unsafe {
+        assert_eq!(libc::grantpt(fd), 0, "grantpt failed");
+        assert_eq!(libc::unlockpt(fd), 0, "unlockpt failed");
+        assert_eq!(
+            libc::ioctl(fd, libc::TIOCPTYGNAME.into(), name.as_mut_ptr()),
+            0,
+            "the terminal's name could not be read"
+        );
+    }
+    // SAFETY: TIOCPTYGNAME wrote a NUL-terminated string into `name`.
+    let name = unsafe { std::ffi::CStr::from_ptr(name.as_ptr()) };
+    let tty_path = std::path::PathBuf::from(name.to_str().expect("terminal name"));
+    let tty = open(&tty_path).expect("open outer slave tty");
+    // The size portable-pty gives a new terminal. A terminal takes a size only
+    // while its slave is open, and drops it when the slave is last closed.
+    let size = libc::winsize {
+        ws_row: 24,
+        ws_col: 80,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
+    };
+    // SAFETY: `tty` is an open terminal; TIOCSWINSZ only reads `size`.
+    let set = unsafe { libc::ioctl(tty.as_raw_fd(), libc::TIOCSWINSZ, &size) };
+    assert_eq!(
+        set,
+        0,
+        "set the terminal's size: {}",
+        std::io::Error::last_os_error()
+    );
+    let master = CloseOnExecMaster {
+        master,
+        tty_path: tty_path.clone(),
+    };
+    (Box::new(master), tty_path, tty)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn open_terminal() -> (
+    Box<dyn portable_pty::MasterPty + Send>,
+    std::path::PathBuf,
+    File,
+) {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let pair = native_pty_system()
+        .openpty(PtySize::default())
+        .expect("openpty");
+    let tty_path = pair.master.tty_name().expect("outer PTY tty name");
+    let tty = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(&tty_path)
+        .expect("open outer slave tty");
+    (pair.master, tty_path, tty)
+}
+
+/// A PTY master that `open_terminal` opened. `OnTerminal` only reads its
+/// descriptor and its slave's path.
+#[cfg(target_os = "macos")]
+struct CloseOnExecMaster {
+    master: File,
+    tty_path: std::path::PathBuf,
+}
+
+#[cfg(target_os = "macos")]
+impl portable_pty::MasterPty for CloseOnExecMaster {
+    fn resize(&self, _size: PtySize) -> anyhow::Result<()> {
+        anyhow::bail!("OnTerminal does not resize its terminal")
+    }
+
+    fn get_size(&self) -> anyhow::Result<PtySize> {
+        anyhow::bail!("OnTerminal does not read its terminal's size")
+    }
+
+    fn try_clone_reader(&self) -> anyhow::Result<Box<dyn Read + Send>> {
+        anyhow::bail!("OnTerminal reads its terminal through CaptureTask")
+    }
+
+    fn take_writer(&self) -> anyhow::Result<Box<dyn Write + Send>> {
+        anyhow::bail!("OnTerminal does not write to its terminal")
+    }
+
+    fn process_group_leader(&self) -> Option<libc::pid_t> {
+        None
+    }
+
+    fn as_raw_fd(&self) -> Option<std::os::fd::RawFd> {
+        Some(self.master.as_raw_fd())
+    }
+
+    fn tty_name(&self) -> Option<std::path::PathBuf> {
+        Some(self.tty_path.clone())
+    }
+}
+
 /// A wrapper on a terminal of its own, as its controlling terminal, as a
 /// shell runs a command at its prompt. It waits for READY and raw mode.
 struct OnTerminal {
@@ -5553,20 +6076,8 @@ struct OnTerminal {
 
 impl OnTerminal {
     fn start(scratch: &Scratch, extra: &[&std::ffi::OsStr], script: &str) -> Self {
-        use std::os::unix::fs::OpenOptionsExt;
-
-        let pair = native_pty_system()
-            .openpty(PtySize::default())
-            .expect("openpty");
-        let tty_path = pair.master.tty_name().expect("outer PTY tty name");
-        let tty = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NOCTTY)
-            .open(&tty_path)
-            .expect("open outer slave tty");
-        drop(pair.slave);
-        let cooked = outer_terminal_settings(&tty, &*pair.master);
+        let (master, tty_path, tty) = open_terminal();
+        let cooked = outer_terminal_settings(&tty, &*master);
         let mut command = scratch.wrapper(extra, script);
         command
             .stdin(tty.try_clone().expect("stdin tty"))
@@ -5577,7 +6088,7 @@ impl OnTerminal {
         start_with_signals(&mut command, Leader::SessionOnTerminal, &signals);
         let wrapper = ProcessGuard::new(command.spawn().expect("spawn ptty"));
         let pid = wrapper.pid();
-        let capture = CaptureTask::from_master(&*pair.master);
+        let capture = CaptureTask::from_master(&*master);
         let session = Self {
             _sweep: SessionSweep::new(pid, scratch.sessions()),
             wrapper,
@@ -5585,7 +6096,7 @@ impl OnTerminal {
             capture,
             tty_path,
             tty: Some(tty),
-            master: Some(pair.master),
+            master: Some(master),
             cooked,
         };
         let ready = session
@@ -5645,11 +6156,13 @@ impl OnTerminal {
     }
 
     /// Closes every descriptor of the terminal this test holds, which hangs
-    /// up the terminal the wrapper leads.
-    fn hang_up(&mut self) {
+    /// up the terminal the wrapper leads. False when the hangup could not
+    /// reach the wrapper (see `until_the_hangup_reaches_the_wrapper`).
+    fn hang_up(&mut self) -> bool {
         self.capture.stop_bounded();
         drop(self.master.take());
-        drop(self.tty.take());
+        let tty = self.tty.take().expect("terminal open");
+        wait_for_condition(HANGUP_PROBE_WAIT, || hung_up(&tty))
     }
 
     /// Reads the terminal again after `capture.stop_bounded`.
@@ -6545,25 +7058,30 @@ fn an_output_failure_after_a_handled_term_ends_with_143() {
 fn a_terminal_hangup_the_command_handles_ends_with_129_or_its_code() {
     use std::os::unix::process::ExitStatusExt;
 
-    let scratch = Scratch::new();
-    let mut session = OnTerminal::start(
-        &scratch,
-        &[],
-        &format!("trap 'sleep 0.3; echo bye; exit 0' HUP; echo READY; {IDLE}"),
-    );
-    session.hang_up();
-    let status = session.wait(Duration::from_secs(10));
-    assert!(
-        matches!(
-            (status.signal(), status.code()),
-            (None, Some(0)) | (None, Some(129))
-        ),
-        "{status:?}"
-    );
-    assert!(
-        !scratch.pid_file(session.pid).exists(),
-        "the session's pid file was not removed"
-    );
+    until_the_hangup_reaches_the_wrapper(|| {
+        let scratch = Scratch::new();
+        let mut session = OnTerminal::start(
+            &scratch,
+            &[],
+            &format!("trap 'sleep 0.3; echo bye; exit 0' HUP; echo READY; {IDLE}"),
+        );
+        if !session.hang_up() {
+            return false;
+        }
+        let status = session.wait(Duration::from_secs(10));
+        assert!(
+            matches!(
+                (status.signal(), status.code()),
+                (None, Some(0)) | (None, Some(129))
+            ),
+            "{status:?}"
+        );
+        assert!(
+            !scratch.pid_file(session.pid).exists(),
+            "the session's pid file was not removed"
+        );
+        true
+    });
 }
 
 /// A message that kills the command ends the session at once even while a
