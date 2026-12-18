@@ -3670,10 +3670,28 @@ mod tests {
     // ends the input, and the line is drawn at the end of input as it is
     // drawn when nothing waits. The command holds an address, drawn plain in
     // a typed command and colored in output, so the line drawn there as
-    // output would differ.
+    // output would differ; the same line ended as output shows that the
+    // address is colored there at all. On macOS the test sees the hold:
+    // nothing is written once the line is read, and the end of input draws
+    // it. On Linux a closed empty pipe reports a hangup without POLLIN, so
+    // it does not read as waiting and nothing is held: both runs draw the
+    // line at once, and the test sees only that they agree, that the text
+    // is kept, and how the address is drawn. A defect in the hold or in its
+    // release at the end of input cannot fail it there.
     #[test]
     fn a_line_held_for_a_closed_source_is_drawn_at_the_end_of_input() {
         let reads = [b"ok\r\n".as_slice(), b"router# ping 192.0.2.1"];
+        let as_output = stream_writes_over_a_pipe(
+            "generic",
+            &[b"ok\r\n", b"router# ping 192.0.2.1\r\n"],
+            &[false, false],
+            true,
+        );
+        assert!(
+            contains_bytes(&as_output.concat(), ADDRESS),
+            "the address is colored in an output line: {:?}",
+            String::from_utf8_lossy(&as_output.concat())
+        );
         let not_waiting = stream_writes_over_a_pipe("generic", &reads, &[false, false], true);
         assert!(
             !contains_bytes(&not_waiting.concat(), ADDRESS),
