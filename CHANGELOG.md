@@ -4,6 +4,25 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Fixed
+
+- Since 0.2.1, `--local-echo` echoed a C1 control in typed or pasted text to
+  the terminal: in a UTF-8 locale `C2 80` to `C2 9F`, such as the CSI
+  `C2 9B`, and outside one, for example with `LC_ALL=C`, a byte from 80 to
+  9F. On a terminal that acts on C1 controls, a pasted `C2 9B 31 6D` could
+  turn its text red, and a `C2 9D` could leave an OSC string open. The echo
+  now skips them. In a UTF-8 locale what follows is handled as for the 7-bit
+  forms: a CSI through its final byte, an SS3 with one final byte, any
+  other only the control itself; and a `C2` waits for the next byte that is
+  echoed, also when it comes in a later read, and is echoed in front of it
+  unless the two make a C1 control. Outside a UTF-8 locale each byte from
+  80 to 9F is skipped by itself, and the bytes after it are echoed as
+  typed. Text, Latin-1 letters outside a UTF-8 locale, Backspace, Enter and
+  the 7-bit keys are echoed as before. One thing is lost: outside a UTF-8
+  locale, UTF-8 text typed on a terminal that reads UTF-8 is echoed without
+  its bytes from 80 to 9F (U+00DC, `C3 9C`, is echoed as `C3`). The device
+  still receives every byte, and a UTF-8 locale keeps the echo whole.
+
 ### Documentation
 
 - SECURITY.md now says how a message repeats text from a config or profile

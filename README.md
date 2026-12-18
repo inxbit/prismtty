@@ -561,6 +561,9 @@ Important options:
   auto-detection on, a selection that stays `generic` is not reported, so a
   session that never leaves `generic` prints nothing.
 - `--local-echo` locally echoes printable typed keys for no-echo device sessions.
+  For a terminal that reads as the locale says, it echoes no C1 control;
+  where the locale is not a UTF-8 one it skips each byte from 80 to 9F, so
+  UTF-8 text typed there is echoed incomplete.
 - `--no-minimal-reset` uses full SGR resets in interactive streams for terminal
   emulators that ignore minimal foreground/background resets. It can also be
   enabled with `PRISMTTY_NO_MINIMAL_RESET=1` or `PRISMTTY_NO_39_49_RESETS=1`.
