@@ -1481,7 +1481,12 @@ fn ending_signals_restore_raw_terminal_state_and_keep_a_handled_exit_code() {
 
 /// A terminating signal ends the session through `_exit`, which skips the
 /// destructor that removes the session's pid file, so each closed window or
-/// `kill` used to leave one behind in `pids.d`.
+/// `kill` used to leave one behind in `pids.d`. Here the command dies at
+/// once, and the read loop, which owns the registration, usually returns
+/// and drops it before the signal watcher's `_exit`: its destructor removes
+/// the file then, and this test fails only when neither removes it. The
+/// test after it keeps the read loop from returning, so that only the
+/// removal before `_exit` can.
 fn assert_pid_file_removed_after(signal: libc::c_int) {
     use std::os::unix::fs::PermissionsExt;
 
@@ -1548,6 +1553,63 @@ fn assert_pid_file_removed_after(signal: libc::c_int) {
 fn terminating_signals_remove_the_session_pid_file() {
     for signal in [libc::SIGTERM, libc::SIGHUP] {
         assert_pid_file_removed_after(signal);
+    }
+}
+
+/// The same end when only the removal before `_exit` can remove the pid
+/// file. The wrapper's terminal is full and nobody reads it. The command
+/// answers the signal with one short line and then dies from that signal.
+/// The read loop has the line before the command is gone (macOS holds a
+/// session leader's exit until its terminal's output is read; on Linux the
+/// read loop takes what is queued before it ends), and it blocks writing
+/// the line, so it never returns to drop the registration. The session
+/// then ends with `_exit` (the watcher's once it has reaped the command,
+/// or the limit's), and only the removal before it can remove the file.
+fn assert_pid_file_removed_before_exit_after(signal: libc::c_int, name: &str) {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::ExitStatusExt;
+
+    let scratch = Scratch::new();
+    let mut session = OnTerminal::start(
+        &scratch,
+        &[],
+        &format!(
+            "trap 'echo bye; trap - {name}; kill -s {name} $$' {name}; echo READY; \
+             sleep 30 & wait $!"
+        ),
+    );
+    session.capture.stop_bounded();
+    let mut filler = OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(&session.tty_path)
+        .expect("filler description of the terminal");
+    fill(&mut filler);
+    let pid_file = scratch.pid_file(session.pid);
+    assert!(pid_file.is_file(), "the session did not register");
+    send(session.pid, signal);
+    let removed = wait_for_condition(Duration::from_millis(5500), || !pid_file.exists());
+    // The run says something only if the terminal stayed full until the
+    // pid file was gone; reading it again ends that.
+    let full = still_full(&mut filler);
+    session.read_again();
+    let status = session.wait(Duration::from_secs(10));
+    assert!(
+        full,
+        "the terminal was not full when SIG{name} ended the session: {status:?}"
+    );
+    assert!(removed, "SIG{name} left the session's pid file behind");
+    assert_eq!(
+        (status.signal(), status.code()),
+        (None, Some(128 + signal)),
+        "SIG{name}"
+    );
+}
+
+#[test]
+fn terminating_signals_remove_the_pid_file_of_a_session_blocked_on_output() {
+    for (signal, name) in [(libc::SIGTERM, "TERM"), (libc::SIGHUP, "HUP")] {
+        assert_pid_file_removed_before_exit_after(signal, name);
     }
 }
 
