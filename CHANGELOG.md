@@ -68,6 +68,32 @@ All notable changes to PrismTTY are documented here.
   directory that takes the place of the new one in the moment after
   PrismTTY created it and before PrismTTY opened it is set to mode 0700 as
   before. SECURITY.md says who can do that.
+- Since 0.2.1, one rule in a config or profile file could make PrismTTY stop
+  writing output and use a whole processor, and with most such rules take
+  more and more memory (several hundred MB a second), until it was killed.
+  This happened with a PCRE2 that reports such a match: 10.42 (the version
+  of Ubuntu 24.04, and of the library macOS ships) and 10.46 were tried and
+  do; 10.50 refuses the match itself, and the versions between were not
+  tried. The Linux release archive loads the system's PCRE2, so it was
+  affected on Ubuntu 24.04. It also happened with a build that carries its
+  own copy of PCRE2 (10.46), which `cargo install` makes where the PCRE2
+  library is not installed. The rule reaches `\K` inside a lookbehind
+  through a group call, for example `(?<=(?1))|(?!)(\Ka)`. Such a PCRE2
+  then reports a match that starts in front of where its search started, and
+  PrismTTY searched again from the end of that match, which is the same
+  place, without end. `profiles validate` accepts such a rule, so a profile
+  or config file from someone else could do this. PrismTTY now stops the
+  rule at the first such match and names it once, as for any match error:
+  `rule '...' stopped after a bounded regex match error: \K in a lookaround
+  put the start of a match in front of its search`. The text is still
+  written, and the other rules still color it. PCRE2 10.50 refuses such a
+  match itself, and PrismTTY already stopped the rule there with the same
+  kind of notice. With a PCRE2 that reports such matches, a rule whose match
+  in front of its search also takes text, for example
+  `(?<=(?1)).|(?!)(\K.)`, never looped and colored its matches. It is now
+  stopped at the first such match with the notice, as PCRE2 10.50 does by
+  itself. The fix in 1.3.0 for a match "with its start after its end"
+  covered that case only.
 
 ### Fixed
 
@@ -91,6 +117,29 @@ All notable changes to PrismTTY are documented here.
   and writes nothing more to the trace; the session goes on. The
   `--trace-io` help names the limit; both READMEs and SECURITY.md also name
   the warning.
+- Since 1.2.0, a stop signal could freeze a wrapped session for good.
+  PrismTTY takes SIGTSTP, SIGTTIN and SIGTTOU by stopping its command and
+  itself. When nothing in its session could continue it, it stayed stopped
+  until someone sent SIGCONT from another terminal. That is the case when a
+  terminal window, tmux, ssh or a container starts PrismTTY directly, or a
+  script that leads the session runs it. It took `kill -TSTP`, or Ctrl-Z
+  when PrismTTY's stdin is not a terminal (`ptty make < /dev/null`), because
+  the terminal then stays in its normal mode. A program run there without
+  PrismTTY is not stopped. PrismTTY now discards these signals when it is in
+  the process group of its session's leader and not in the background of its
+  controlling terminal: it leaves the terminal alone, the command keeps
+  running and the session goes on. You may notice that Ctrl-Z or
+  `kill -TSTP` does nothing there. For a job of a shell with job control
+  nothing changes: a stop, `fg` and `bg` work as before. In the background
+  of its controlling terminal PrismTTY also stops as before, even in the
+  leader's process group; the bash of macOS runs a process substitution
+  inside a pipeline there (`cat <(ptty cmd) | cat`). It stops as before on
+  Linux, too, in a PID namespace that the session's leader is outside of.
+  Two limits remain. If the shell that started PrismTTY as a job dies and
+  PrismTTY lives on, a stop signal still stops PrismTTY and its command
+  until something sends SIGCONT. And on macOS the handler that stays after a
+  session (see 1.6.6) makes no exception: a stop signal that arrives as the
+  session ends can still stop PrismTTY until something sends SIGCONT.
 
 ### Documentation
 
@@ -122,6 +171,11 @@ All notable changes to PrismTTY are documented here.
   pins that a session blocked on output removes its pid file before it ends
   from SIGTERM or SIGHUP, the other pins the address color in a stream test.
   No product behavior changed.
+- New tests hold the stop-signal rule: three for a session leader on its
+  terminal, one without a terminal, one for the background of the terminal.
+  Two job-control tests and two test probes now start PrismTTY in a process
+  group of its own, as a shell starts a job; as a session leader its stop is
+  discarded now.
 
 ## 1.7.4 - 2026-12-18
 

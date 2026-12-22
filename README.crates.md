@@ -429,6 +429,35 @@ process is suspended; a continue sent in that moment can be lost by the system,
 and another continue then resumes it. A continue delivered before or across
 the stop may also require another continue.
 
+That supervised stop is how PrismTTY takes a SIGTSTP, SIGTTIN or SIGTTOU
+during a PTY session: it gives the terminal back, stops its command, and stops
+itself with SIGSTOP. It discards the signal instead when two things hold: it
+is in the process group of its session's leader, and it is not in the
+background of its controlling terminal. That is a PrismTTY that a terminal
+window, tmux, ssh or a container started directly, or one that a script which
+leads the session runs, with or without a terminal. In those cases nothing in
+the session could continue it, and a program run there without PrismTTY is not
+stopped either. PrismTTY leaves the terminal alone, does not stop its command,
+and the session goes on. Through 1.7.4 it stopped there and stayed frozen
+until a SIGCONT came from outside the session.
+
+In the background of its controlling terminal (the terminal is its stdin,
+stdout or stderr, and another process group is the terminal's foreground job)
+PrismTTY stops as before, also in the leader's process group. The terminal can
+send the stop signal again for every new try of a read there, so it cannot be
+discarded. Where nothing there could continue PrismTTY, the terminal sends no
+stop signal, so only one sent by hand, such as `kill -TSTP`, stops it. The
+bash of macOS runs a process substitution inside a pipeline in that place
+(`cat <(ptty cmd) | cat`). PrismTTY also stops as before when it cannot tell
+its process group or its session, which happens on Linux in a PID namespace
+that the session's leader is outside of.
+
+Two limits remain. If the shell that started PrismTTY as a job dies and
+PrismTTY lives on, a stop signal still stops PrismTTY and its command until
+something sends SIGCONT. And on macOS the handler that stays after a session,
+described next, makes no exception: a stop signal that arrives as the session
+ends can still stop PrismTTY until something sends SIGCONT.
+
 On macOS, when SIGTSTP, SIGTTIN or SIGTTOU was inherited with its default
 action, PrismTTY leaves a small caught handler after the session instead of
 changing a handler directly back to the default. That handler stops with

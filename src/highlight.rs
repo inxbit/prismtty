@@ -185,7 +185,8 @@ pub struct RuleMatchError {
     /// characters and escaped like any value from a file that an error
     /// repeats.
     pub description: String,
-    /// PCRE2 runtime error text.
+    /// PCRE2 runtime error text, or PrismTTY's own for a match that starts
+    /// in front of its search.
     pub message: String,
 }
 
@@ -3629,6 +3630,10 @@ fn match_rule(
     // has been refused for one.
     let mut valid_tail = None;
 
+    // Each turn of this loop ends it or starts the next search behind where
+    // its own search started, whatever PCRE2 reports, so the loop ends after
+    // at most `visible.len() + 1` searches. The branches for an error add at
+    // least one byte to `last_end`; `next_match_search` keeps it for a match.
     while last_end <= visible.len() {
         let found = match &mut locations {
             Some(locations) => rule
@@ -3706,7 +3711,15 @@ fn match_rule(
             }
         };
 
-        let (next_search, skip) = next_match_search(start, end, last_match);
+        let Some((next_search, skip)) = next_match_search(last_end, start, end, last_match) else {
+            // No search can go on from a match in front of it. A PCRE2 that
+            // checks for such a match reports a match error in its place,
+            // which switches the rule off; so does this.
+            if match_error.is_none() {
+                match_error = Some(BACKWARD_MATCH_ERROR.to_string());
+            }
+            break;
+        };
         last_end = next_search;
         if skip {
             continue;
@@ -3747,17 +3760,36 @@ const SEARCH_START_ITEMS: [&str; 3] = ["\\G", "NOTEMPTY_ATSTART", "(*COMMIT"];
 /// UTF mode reports.
 const PCRE2_ERROR_UTF8_INVALID: std::ops::RangeInclusive<i32> = -23..=-3;
 
-/// Returns where the search resumes after a match at `start..end`, and whether
-/// to skip that match. Same stepping as pcre2's own iterator: an empty match
-/// advances one byte so the search makes progress, and an empty match directly
-/// after the previous match is skipped. A match that starts after its end
-/// (`\K` inside a lookaround, which PCRE2 before 10.38 allows by default) steps
-/// the same way: resuming at its end would find it again forever.
-fn next_match_search(start: usize, end: usize, last_match: Option<usize>) -> (usize, bool) {
-    if start >= end {
-        (end + 1, Some(end) == last_match)
+/// The match error of a rule whose match starts or ends in front of where
+/// its search started.
+const BACKWARD_MATCH_ERROR: &str =
+    "\\K in a lookaround put the start of a match in front of its search";
+
+/// Returns where the search resumes after a match at `start..end` that a
+/// search from `search` found, and whether to skip that match. Same stepping
+/// as pcre2's own iterator: an empty match advances one byte so the search
+/// makes progress, and an empty match directly after the previous match is
+/// skipped. A match that starts after its end (`\K` inside a lookaround, which
+/// PCRE2 before 10.38 allows by default) steps the same way: resuming at its
+/// end would find it again forever.
+///
+/// Returns `None` for a match that starts or ends in front of `search`. `\K`
+/// in a group that a lookbehind calls (`(?<=(?1))|(?!)(\Ka)`) moves the start
+/// there, and PCRE2 10.42 and 10.46 report that match (10.50 refuses it): it
+/// ends at `search`, so resuming at its end would find it again forever. With
+/// such a match refused, the position returned is always behind `search`.
+fn next_match_search(
+    search: usize,
+    start: usize,
+    end: usize,
+    last_match: Option<usize>,
+) -> Option<(usize, bool)> {
+    if start < search || end < search {
+        None
+    } else if start >= end {
+        Some((end + 1, Some(end) == last_match))
     } else {
-        (end, false)
+        Some((end, false))
     }
 }
 
@@ -8119,12 +8151,46 @@ rules:
     // Resuming the search at 3 would find the same match forever.
     #[test]
     fn match_stepping_moves_past_a_match_that_starts_after_its_end() {
-        assert_eq!(super::next_match_search(5, 3, None), (4, false));
-        assert_eq!(super::next_match_search(5, 3, Some(3)), (4, true));
+        assert_eq!(super::next_match_search(3, 5, 3, None), Some((4, false)));
+        assert_eq!(super::next_match_search(3, 5, 3, Some(3)), Some((4, true)));
 
-        assert_eq!(super::next_match_search(0, 0, None), (1, false));
-        assert_eq!(super::next_match_search(4, 4, Some(4)), (5, true));
-        assert_eq!(super::next_match_search(1, 3, Some(0)), (3, false));
+        assert_eq!(super::next_match_search(0, 0, 0, None), Some((1, false)));
+        assert_eq!(super::next_match_search(4, 4, 4, Some(4)), Some((5, true)));
+        assert_eq!(super::next_match_search(0, 1, 3, Some(0)), Some((3, false)));
+    }
+
+    // `\K` cannot be written inside a lookbehind, but a group call reaches it
+    // there: `(?<=(?1))|(?!)(\Ka)`. For a search that starts at 2, right
+    // behind an `a`, PCRE2 10.42 and 10.46 report a match from 1 to 2 (10.50
+    // refuses it). Resuming at its end would find the same match forever, so
+    // the rule's search ends there. Whatever a search reports, the next one
+    // starts behind where it started.
+    #[test]
+    fn match_stepping_never_resumes_where_the_search_started_or_in_front_of_it() {
+        assert_eq!(super::next_match_search(2, 1, 2, None), None);
+        assert_eq!(super::next_match_search(2, 1, 2, Some(2)), None);
+        // It starts in front of the search and ends behind it: refused as well.
+        assert_eq!(super::next_match_search(2, 1, 3, None), None);
+
+        for search in 0..6 {
+            for start in 0..8 {
+                for end in 0..8 {
+                    for last_match in [None, Some(search), Some(end)] {
+                        let step = super::next_match_search(search, start, end, last_match);
+                        match step {
+                            Some((next, _skip)) => assert!(
+                                next > search,
+                                "search {search}, match {start}..{end}: resumes at {next}"
+                            ),
+                            None => assert!(
+                                start < search || end < search,
+                                "search {search}, match {start}..{end}: refused"
+                            ),
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

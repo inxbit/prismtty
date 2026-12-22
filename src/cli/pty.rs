@@ -4996,6 +4996,13 @@ fn handle_session_signals(
         shutdown,
         || process_direct_continue(raw_mode_state),
         || {
+            if in_session_leaders_process_group() && !in_the_background_of_its_terminal() {
+                // Nothing in the session could continue this group, and no
+                // terminal sends the signal again: the request is discarded,
+                // as the kernel discards it when the signal has its default
+                // action.
+                return Ok(());
+            }
             with_terminal_restored_for_job_control(
                 || suspend_raw_mode_from_signal_state(raw_mode_state),
                 || {
@@ -5052,7 +5059,9 @@ fn run_session_signal_watcher(
 /// main thread then finishes the session). A message queued behind it is not
 /// delivered. `forward_message` passes on SIGUSR1 and SIGUSR2, and
 /// `stop_for_job_control` performs one supervised stop and returns once the
-/// wrapper has been continued.
+/// wrapper has been continued, or returns at once when it discards the
+/// request (see `in_session_leaders_process_group` and
+/// `in_the_background_of_its_terminal`).
 #[cfg(test)]
 fn handle_session_signals_with(
     read_fd: RawFd,
@@ -5224,6 +5233,60 @@ fn is_stale_stop_request(
     signal != libc::SIGTSTP
         && resumed_at.is_some_and(|at| at.elapsed() < STALE_STOP_WINDOW)
         && in_foreground()
+}
+
+/// Whether this process is in the process group of its session's leader: it
+/// leads the session itself (a terminal window, tmux, ssh or a container
+/// started it directly), or the leader runs it without job control. The
+/// leader's parent is outside the session. When every other member of the
+/// group descends from the leader without leaving the group, no member has a
+/// parent in another group of the session: the group is orphaned. The kernel
+/// discards a SIGTSTP, SIGTTIN or SIGTTOU with its default action for an
+/// orphaned group, because nothing in the session could continue it, and a
+/// stop by SIGSTOP, which is never discarded, would freeze the session. A
+/// job-control shell puts each job in a group of its own, so a job that can
+/// be continued is never in this group.
+///
+/// The group is not always orphaned: a process can be in it and have its
+/// parent in another group of the session. bash 3.2 starts the process of a
+/// process substitution in a pipeline that way (`cat <(ptty cmd) | cat`): in
+/// the shell's own group, as a child of the pipeline. A process cannot tell
+/// that from its own ids. `in_the_background_of_its_terminal` covers it
+/// where the kernel keeps sending stop signals; in the foreground such a
+/// process still discards a stop. A group that became orphaned later,
+/// because its shell died, is not recognized either.
+fn in_session_leaders_process_group() -> bool {
+    // SAFETY: getpgrp and getsid have no memory-safety preconditions; both
+    // only query the calling process.
+    let (group, session) = unsafe { (libc::getpgrp(), libc::getsid(0)) };
+    names_the_session_leaders_group(group, session)
+}
+
+/// Whether `group` and `session`, as `getpgrp` and `getsid(0)` gave them,
+/// name the process group of the session's leader. Only known ids are
+/// compared: Linux gives 0 for a group or a session whose leader is outside
+/// the caller's PID namespace (a sandbox that makes a new one without a new
+/// session), so two zeros are two unknowns and not a match, and the caller
+/// may well be a job of a shell that can continue it. A failed call gives -1.
+fn names_the_session_leaders_group(group: libc::pid_t, session: libc::pid_t) -> bool {
+    group > 0 && group == session
+}
+
+/// Whether this process is in the background of its controlling terminal:
+/// stdin, stdout or stderr is that terminal, and another process group is
+/// its foreground job. A process there can be in the leader's group and
+/// have a parent that could continue it (see
+/// `in_session_leaders_process_group`). The kernel then does not take the
+/// group as orphaned: it answers a read of the terminal, a change of its
+/// settings, and a write under `stty tostop`, with SIGTTIN or SIGTTOU, and
+/// does so again each time the interrupted call restarts. A discard would
+/// turn that into a busy loop, so the wrapper stops there, as a plain
+/// program does. In an orphaned group the call fails with EIO instead, and
+/// no stop signal comes from the terminal.
+fn in_the_background_of_its_terminal() -> bool {
+    [libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO]
+        .into_iter()
+        .any(|fd| owns_terminal(fd) == Some(false))
 }
 
 /// Whether this process group is the foreground job of the terminal on `fd`,
@@ -7342,6 +7405,7 @@ mod tests {
     fn run_stopped_sigcont_probe(probe: &str, state: &str, finish_limit: Duration) -> String {
         use std::io::Read;
         use std::os::fd::AsRawFd;
+        use std::os::unix::process::CommandExt;
         use std::os::unix::process::ExitStatusExt;
         use std::process::Stdio;
 
@@ -7394,6 +7458,10 @@ mod tests {
             .env(PROBE, format!("{probe}:{state}"))
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
+            // A group of its own, as a job has: in the group of a session's
+            // leader, where a runner without job control starts the tests,
+            // the probe's supervised stop would be discarded.
+            .process_group(0)
             .spawn()
             .expect("run disposition probe");
         let mut stdout = child.stdout.take().expect("probe stdout");
@@ -9177,6 +9245,12 @@ mod tests {
         if probe_state("full_pipe_production_shutdown_probe").is_none() {
             return;
         }
+        // A group of its own, as a job has: in the group of a session's
+        // leader, where a runner without job control starts the tests, a
+        // queued stop that ran would be discarded and not show.
+        // SAFETY: setpgid has no memory-safety preconditions; the probe
+        // moves only itself.
+        assert_eq!(unsafe { libc::setpgid(0, 0) }, 0, "own process group");
         super::SIGNAL_SOURCE_WAIT_PAUSE_ENTERED.store(false, Ordering::SeqCst);
         super::SIGNAL_SOURCE_WAIT_PAUSE_RELEASED.store(false, Ordering::SeqCst);
         super::SIGNAL_SOURCE_WAIT_PAUSE_ARMED.store(true, Ordering::SeqCst);
@@ -12095,6 +12169,17 @@ mod tests {
                 || true
             ));
         }
+    }
+
+    #[test]
+    fn only_known_and_equal_ids_name_the_session_leaders_group() {
+        assert!(super::names_the_session_leaders_group(4321, 4321));
+        assert!(!super::names_the_session_leaders_group(4321, 1234));
+        // Linux, both leaders outside the caller's PID namespace: neither id
+        // is known, and the caller may well be a job that can be continued.
+        assert!(!super::names_the_session_leaders_group(0, 0));
+        // Two failed calls.
+        assert!(!super::names_the_session_leaders_group(-1, -1));
     }
 
     #[test]

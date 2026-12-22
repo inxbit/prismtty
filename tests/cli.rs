@@ -5797,6 +5797,109 @@ fn stdin_mode_names_a_rule_the_unfinished_last_line_switches_off() {
     );
 }
 
+// `\K` cannot be written inside a lookbehind, but a group call reaches it
+// there. For a search that starts right behind the character the group
+// matches, PCRE2 10.42 and 10.46 report a match that starts in front of the
+// search and ends where it started (10.50 refuses it with a match error).
+// Resuming at the end of such a match found it again without end, and each
+// turn took memory. Either way the rule is switched off and named, and the
+// text comes out.
+//
+// The match of the last rule also takes a character, so it ends behind its
+// search. That rule never looped, and it is switched off the same way.
+//
+// The run is a child with a time limit, because a search that never ends
+// cannot be stopped inside this process, and its files are no pipes: a pipe
+// made here could be inherited by a child of another test and never end.
+#[test]
+fn a_rule_whose_match_starts_in_front_of_its_search_is_switched_off_and_named() {
+    use std::time::Instant;
+
+    for (regex, input) in [
+        (r"(?<=(?1))|(?!)(\Ka)", "xa z\n"),
+        (r"(?<=(?1))|(?!)(\K.)", "xa z\n"),
+        (
+            r"(?<=(?1))|(?!)(\Ka)",
+            "a xa aa\nbanana a\nno such letter\nxa\n",
+        ),
+        (
+            r"(?<=(?1))|(?!)(\K.)",
+            "a xa aa\nbanana a\nno such letter\nxa\n",
+        ),
+        (r"(?<=(?1)).|(?!)(\K.)", "abcdef\n"),
+    ] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let config = temp.path().join("rules.yml");
+        fs::write(
+            &config,
+            format!(
+                "rules:\n  - description: k in a called group\n    regex: '{regex}'\n    color: f#00ffff\n"
+            ),
+        )
+        .expect("config writes");
+        let input_path = temp.path().join("input");
+        fs::write(&input_path, input).expect("input writes");
+        let stdout_path = temp.path().join("stdout");
+        let stderr_path = temp.path().join("stderr");
+
+        let mut child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path())
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+            .arg("-c")
+            .arg(&config)
+            .stdin(fs::File::open(&input_path).expect("open input"))
+            .stdout(fs::File::create(&stdout_path).expect("stdout file"))
+            .stderr(fs::File::create(&stderr_path).expect("stderr file"))
+            .spawn()
+            .expect("prismtty starts");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().expect("child state") {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                child.kill().expect("stop prismtty");
+                child.wait().expect("reap prismtty");
+                panic!(
+                    "{regex:?} on {input:?}: prismtty did not end within 5 s and was stopped; \
+                     it had written {:?}",
+                    String::from_utf8_lossy(&fs::read(&stdout_path).expect("read stdout"))
+                );
+            }
+            thread::sleep(Duration::from_millis(10));
+        };
+
+        let stdout = fs::read(&stdout_path).expect("read stdout");
+        let stderr = fs::read_to_string(&stderr_path).expect("read stderr");
+        assert!(
+            status.success(),
+            "{regex:?} on {input:?}: {status} {stderr}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&without_colors(&stdout)),
+            input,
+            "{regex:?}: {stderr}"
+        );
+        assert_eq!(
+            stderr
+                .matches("rule 'k in a called group' stopped after a bounded regex match error")
+                .count(),
+            1,
+            "{regex:?} on {input:?}: {stderr}"
+        );
+        // The cause is PrismTTY's own where PCRE2 reports the match, and
+        // PCRE2's where it refuses the match.
+        assert!(
+            stderr.contains(r"\K in a lookaround put the start of a match in front of its search")
+                || stderr.contains("PCRE2: error matching"),
+            "{regex:?} on {input:?}: {stderr}"
+        );
+    }
+}
+
 // stdout and stderr share one open file, so its bytes are in the order they
 // were written, not an order put together from two captures. A file and not a
 // pipe: a pipe made here could be inherited by a child of another test and
