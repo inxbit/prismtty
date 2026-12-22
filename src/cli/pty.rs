@@ -978,10 +978,24 @@ fn child_exit_is_waitable(pid: libc::pid_t) -> io::Result<bool> {
 /// Where the child's exit can end the session early (see
 /// [`child_exit_notice`]), it also returns the notice through which the
 /// waiter reports that exit, after it has closed the slave.
+///
+/// `own` is the slave descriptor of a session with no terminal on stdin (see
+/// [`SlaveProbe`]). It holds the slave open in the place of `slave` from here
+/// on and is closed wherever `slave` would be. `slave` itself is closed at
+/// once, which is not the last close of the slave while `own` is open.
 fn close_slave_after_child_exit(
     slave: Box<dyn SlavePty + Send>,
     pid: Option<u32>,
+    own: Option<Arc<SlaveProbe>>,
 ) -> Option<Arc<ChildExitNotice>> {
+    let own = own.map(SlaveProbeCloser);
+    let slave = match own {
+        Some(_) => {
+            drop(slave);
+            None
+        }
+        None => Some(slave),
+    };
     let Some(pid) = pid else {
         drop(slave);
         return None;
@@ -995,6 +1009,7 @@ fn close_slave_after_child_exit(
     });
     let _ = thread::Builder::new().spawn(move || {
         let exit = wait_for_child_exit_without_reaping(pid as libc::pid_t);
+        drop(own);
         drop(slave);
         if let Some(reporter) = reporter.as_mut() {
             reporter.exited = match exit {
@@ -1473,18 +1488,22 @@ fn master_reader(
 /// back output for the child once it has exited. It runs after everything
 /// else the session needs is open, and the pipe is all it adds: without one
 /// (no descriptors left, or no notice) the reader reads to EOF as before.
+///
+/// The pipe's read end is returned as well, for a reader in front that waits
+/// on its own and must stop waiting when the child exits (see
+/// [`EndOfInputReader`]).
 #[cfg(target_os = "linux")]
 fn end_reads_at_child_exit(
     reader: Box<dyn Read + Send>,
     master: RawFd,
     child_exit: Option<Arc<ChildExitNotice>>,
     prepared: &mut PreparedSession<'_>,
-) -> Box<dyn Read + Send> {
+) -> (Box<dyn Read + Send>, Option<Arc<std::fs::File>>) {
     let Some(child_exit) = child_exit else {
-        return reader;
+        return (reader, None);
     };
     let Ok((exit_read, exit_write)) = pipe_fds() else {
-        return reader;
+        return (reader, None);
     };
     // SAFETY: both descriptors were just created by pipe_fds and nothing else
     // owns them.
@@ -1495,14 +1514,18 @@ fn end_reads_at_child_exit(
         )
     };
     child_exit.install(exit_write);
+    let exit_read = Arc::new(std::fs::File::from(exit_read));
     let exit_seen = Arc::new(AtomicBool::new(false));
     prepared.end_holdback_at_child_exit(Arc::clone(&exit_seen));
-    Box::new(ChildExitReader::new(
-        reader,
-        master,
-        std::fs::File::from(exit_read),
-        exit_seen,
-    ))
+    (
+        Box::new(ChildExitReader::new(
+            reader,
+            master,
+            Arc::clone(&exit_read),
+            exit_seen,
+        )),
+        Some(exit_read),
+    )
 }
 
 /// macOS can report EOF once when a living child revokes its terminal, then
@@ -1514,12 +1537,12 @@ fn end_reads_at_child_exit(
     _master: RawFd,
     child_exit: Option<Arc<ChildExitNotice>>,
     _prepared: &mut PreparedSession<'_>,
-) -> Box<dyn Read + Send> {
+) -> (Box<dyn Read + Send>, Option<Arc<std::fs::File>>) {
     let Some(child_exit) = child_exit else {
-        return reader;
+        return (reader, None);
     };
     let Ok((exit_read, exit_write)) = pipe_fds() else {
-        return reader;
+        return (reader, None);
     };
     // SAFETY: both descriptors were just created by pipe_fds and nothing else
     // owns them.
@@ -1530,10 +1553,11 @@ fn end_reads_at_child_exit(
         )
     };
     child_exit.install(exit_write);
-    Box::new(TransientEofReader::new(
-        reader,
-        std::fs::File::from(exit_read),
-    ))
+    let exit_read = Arc::new(std::fs::File::from(exit_read));
+    (
+        Box::new(TransientEofReader::new(reader, Arc::clone(&exit_read))),
+        Some(exit_read),
+    )
 }
 
 /// Other terminals end the session at EOF, so their readers stay unchanged.
@@ -1543,8 +1567,8 @@ fn end_reads_at_child_exit(
     _master: RawFd,
     _child_exit: Option<Arc<ChildExitNotice>>,
     _prepared: &mut PreparedSession<'_>,
-) -> Box<dyn Read + Send> {
-    reader
+) -> (Box<dyn Read + Send>, Option<Arc<std::fs::File>>) {
+    (reader, None)
 }
 
 /// How the wrapped child ended: the exit byte prismtty reports for it, and
@@ -2418,7 +2442,18 @@ fn run_session(
             return Err(error);
         }
     };
-    let child_exit = close_slave_after_child_exit(pair.slave, child.process_id());
+    // Nothing forwards keys into the PTY of a session with no terminal on
+    // stdin, so the command gets the end of input there for the whole
+    // session (see `give_end_of_input_again`), which takes a slave
+    // descriptor that can be asked whether input waits. Where that is not
+    // done, the session keeps the slave portable-pty opened.
+    let end_of_input = if !interactive && cfg!(any(target_os = "linux", target_os = "macos")) {
+        SlaveProbe::open(&*pair.master)
+    } else {
+        None
+    };
+    let child_exit =
+        close_slave_after_child_exit(pair.slave, child.process_id(), end_of_input.clone());
     set_forward_child_pid(child.process_id().map(|pid| pid as i32).unwrap_or(0));
     if terminal_session.watcher_failed() {
         return Err(cleanup_child_after_watcher_failure(
@@ -2491,7 +2526,8 @@ fn run_session(
     let (reader, reader_fd) = cleanup_child_on_err(master_reader(&*pair.master), &mut child)?;
     let mut resize_watcher =
         cleanup_child_on_err(PtyResizeWatcher::start(pair.master), &mut child)?;
-    let mut reader = end_reads_at_child_exit(reader, reader_fd, child_exit, &mut prepared);
+    let (reader, exit_read) = end_reads_at_child_exit(reader, reader_fd, child_exit, &mut prepared);
+    let mut reader = give_end_of_input_again(reader, reader_fd, exit_read, end_of_input);
     // Live reload is optional. Register only after the session and wrapped
     // command have every file they need, so a tight limit disables reload
     // instead of preventing the command from starting.
@@ -3258,6 +3294,10 @@ fn pass_child_output_through(master: &dyn portable_pty::MasterPty) -> io::Result
 /// password prompt) sees EOF instead of blocking forever. Only VEOF is sent,
 /// before the child exists: a newline would read as an extra empty line, and
 /// echo is off for the write because macOS echoes VEOF as `^D`.
+///
+/// That one end of input is gone once it is read, or once the terminal's
+/// input is flushed, which prompt code does before it reads.
+/// [`EndOfInputReader`] gives it again from then on.
 fn queue_end_of_input(master: &dyn portable_pty::MasterPty) -> io::Result<()> {
     let mut pty = stdin_forward_writer(master)?;
     let fd = pty.as_raw_fd();
@@ -3272,6 +3312,269 @@ fn queue_end_of_input(master: &dyn portable_pty::MasterPty) -> io::Result<()> {
     let written = pty.write_all(&[eof]);
     set_terminal_attrs_retrying_eintr(fd, &attrs)?;
     written
+}
+
+/// The parent's descriptor of the slave side of the command's PTY in a
+/// session with no terminal on stdin. portable-pty gives no access to the
+/// descriptor of the slave it opened, so such a session opens the slave once
+/// more, by name, and keeps this descriptor in its place: the waiter of
+/// [`close_slave_after_child_exit`] closes it, for the reasons given there,
+/// and until then the read loop asks it whether input is waiting for the
+/// command (see [`give_end_of_input_if_missing`]). On Linux the master
+/// cannot be asked.
+struct SlaveProbe {
+    /// None once the waiter has closed: the child has exited or cannot be
+    /// waited for.
+    slave: Mutex<Option<std::fs::File>>,
+}
+
+impl SlaveProbe {
+    /// Opens the slave of `master` by name, as [`spawn_with_pty_slave`] does.
+    /// None leaves the session with the slave portable-pty opened.
+    fn open(master: &dyn portable_pty::MasterPty) -> Option<Arc<Self>> {
+        // O_NOCTTY: see `spawn_with_pty_slave`.
+        let slave = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOCTTY)
+            .open(master.tty_name()?)
+            .ok()?;
+        Some(Arc::new(Self {
+            slave: Mutex::new(Some(slave)),
+        }))
+    }
+
+    fn slave(&self) -> std::sync::MutexGuard<'_, Option<std::fs::File>> {
+        self.slave
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Closes the descriptor, on the calling thread, and for good.
+    fn close(&self) {
+        let slave = self.slave().take();
+        drop(slave);
+    }
+
+    /// Gives the command the end of input if it is missing. False once the
+    /// waiter has closed: there is no command to give it to any more.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn give_end_of_input_if_missing(&self, master: RawFd) -> bool {
+        match &*self.slave() {
+            Some(slave) => {
+                give_end_of_input_if_missing(master, slave.as_raw_fd());
+                true
+            }
+            None => false,
+        }
+    }
+}
+
+/// The waiter's side of a [`SlaveProbe`]. It closes when it is dropped, so a
+/// waiter that never ran closes as well.
+struct SlaveProbeCloser(Arc<SlaveProbe>);
+
+impl Drop for SlaveProbeCloser {
+    fn drop(&mut self) {
+        self.0.close();
+    }
+}
+
+/// Gives the command the end of input when none is waiting for it, without
+/// blocking. Nothing here is an error to report: whatever fails leaves the
+/// command where it was before.
+///
+/// Missing means that the PTY hands whole lines to a reader (ICANON), where
+/// VEOF ends the input, and that a poll of `slave` shows nothing to read. An
+/// end of input given before and not read yet shows as input there, so each
+/// read gets one and no second one queues up behind it. In raw mode VEOF is
+/// a key, and a program that waits for a key there (a pager, an editor)
+/// cannot be given an end of input: it waits until the session is ended.
+///
+/// The command may change the mode between the test and the write. No mode
+/// is written back here, so its change stands. What remains: a program that
+/// enters raw mode without flushing reads the end of input that waits as a
+/// key. The one queued at the start could do that once in a session. Now one
+/// waits again by then, so it happens once for each such read: a program
+/// that switches to raw mode for each key reads a stray control character
+/// each time.
+///
+/// On macOS a command that went to raw mode and back has the kernel retype
+/// what waited (PENDIN) at the next poll or read of the slave, with echo.
+/// The poll of `slave` here would be that poll and would put `^D` into the
+/// output. So the retype is done first, in an EXTPROC window of its own and
+/// only while one is pending (see [`retype_without_echo`]): a command that
+/// never changes its mode never meets that window. In raw mode nothing is
+/// given and the slave is not polled at all. Two echoes remain. The command
+/// can go to raw mode and back between the reading of the mode and the
+/// poll. And a command that reads after its own switch back, before the
+/// next test here, does the retype itself, as it did with the end of input
+/// queued at the start.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn give_end_of_input_if_missing(master: RawFd, slave: RawFd) {
+    // macOS: after the command went to raw mode and back, the kernel retypes
+    // what waited in the raw queue at the next poll or read of the slave
+    // (PENDIN), with echo. The poll below would be that poll.
+    #[cfg(target_os = "macos")]
+    if !retype_without_echo(master, slave) {
+        return;
+    }
+    // Input that waits, a hangup or a failed poll: nothing to give.
+    if !matches!(poll_input([slave], 0), Ok([0])) {
+        return;
+    }
+    let Ok(attrs) = terminal_attrs(master) else {
+        return;
+    };
+    let eof = [attrs.c_cc[libc::VEOF]];
+    if attrs.c_lflag & libc::ICANON == 0 || eof[0] == libc::_POSIX_VDISABLE {
+        return;
+    }
+    // The write must not block. No test holds this guard: nothing else
+    // writes to the master of a session with no terminal on stdin, so a test
+    // has no way to make it unwritable.
+    let mut writable = libc::pollfd {
+        fd: master,
+        events: libc::POLLOUT,
+        revents: 0,
+    };
+    // SAFETY: `writable` is a valid, exclusively borrowed pollfd and the count matches.
+    if unsafe { libc::poll(&mut writable, 1, 0) } != 1 || writable.revents & libc::POLLOUT == 0 {
+        return;
+    }
+    // macOS echoes VEOF as `^D` and two backspaces while ECHO is set. The
+    // mode is the command's by now: switching ECHO off and back on here
+    // could undo a mode the command sets in between. TIOCEXT changes one
+    // flag only, EXTPROC, which the slave side cannot change: while it is
+    // set the line discipline echoes nothing and VEOF still ends the input.
+    // ECHO as read above is not consulted: prompt code switches it back on
+    // after its read, and that can fall between the reading and this write.
+    #[cfg(target_os = "macos")]
+    let sets_extproc = attrs.c_lflag & libc::EXTPROC == 0;
+    #[cfg(target_os = "macos")]
+    if sets_extproc && !set_external_processing(master, true) {
+        return;
+    }
+    // SAFETY: `eof` is valid for a read of the one byte that is written.
+    let _ = unsafe { libc::write(master, eof.as_ptr().cast(), eof.len()) };
+    #[cfg(target_os = "macos")]
+    if sets_extproc {
+        set_external_processing(master, false);
+    }
+}
+
+/// Lets the kernel retype pending input (PENDIN) inside an EXTPROC window,
+/// where the retype is not echoed. False when there is nothing to give and
+/// the slave must not be polled: in raw mode, or when the mode cannot be
+/// read.
+#[cfg(target_os = "macos")]
+fn retype_without_echo(master: RawFd, slave: RawFd) -> bool {
+    let Ok(attrs) = terminal_attrs(master) else {
+        return false;
+    };
+    // Raw mode: nothing is given there, and a poll of the slave just after
+    // the command's switch back would be the retype, with echo.
+    if attrs.c_lflag & libc::ICANON == 0 {
+        return false;
+    }
+    let pending = attrs.c_lflag & libc::PENDIN != 0 && attrs.c_lflag & libc::EXTPROC == 0;
+    if pending && set_external_processing(master, true) {
+        let _ = poll_input([slave], 0);
+        set_external_processing(master, false);
+    }
+    true
+}
+
+/// Sets or clears EXTPROC on the PTY of `master`, and says whether it did.
+#[cfg(target_os = "macos")]
+fn set_external_processing(master: RawFd, on: bool) -> bool {
+    let on = libc::c_int::from(on);
+    // SAFETY: TIOCEXT reads one c_int through the pointer, which is valid
+    // for the call.
+    unsafe { libc::ioctl(master, libc::TIOCEXT, &on) == 0 }
+}
+
+/// How long [`EndOfInputReader`] waits on a quiet PTY before it tests for a
+/// missing end of input a second time.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const END_OF_INPUT_FIRST_WAIT_MS: libc::c_int = 100;
+/// Its longest wait. Each wait is twice the one before while the PTY stays
+/// quiet, so a command that says nothing for long costs one test a second.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const END_OF_INPUT_LONGEST_WAIT_MS: libc::c_int = 1000;
+
+/// Reads the PTY master of a session with no terminal on stdin and, before
+/// each read, gives the command the end of input again where it is missing
+/// (see [`give_end_of_input_if_missing`]). It tests once the output so far
+/// has been handled and no more is waiting, since a prompt writes its text
+/// around its flush, and again after each wait while the PTY stays quiet,
+/// for a reader that flushed after its last output.
+///
+/// `master` is the descriptor `inner` reads. `exit` is the pipe that reports
+/// the child's exit, where there is one, so that no wait delays the end of
+/// the session. Once the waiter has closed the slave, the reads are those of
+/// `inner` alone.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+struct EndOfInputReader<R> {
+    inner: R,
+    master: RawFd,
+    exit: Option<Arc<std::fs::File>>,
+    slave: Arc<SlaveProbe>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+impl<R: Read> Read for EndOfInputReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        // poll takes no notice of a negative descriptor.
+        let exit = self.exit.as_ref().map_or(-1, |exit| exit.as_raw_fd());
+        let mut wait_ms = 0;
+        loop {
+            // Output, the child's exit or a failed poll: the read is `inner`'s.
+            let quiet = matches!(poll_input([self.master, exit], wait_ms), Ok([0, 0]));
+            if !quiet || !self.slave.give_end_of_input_if_missing(self.master) {
+                return self.inner.read(buf);
+            }
+            wait_ms = match wait_ms {
+                0 => END_OF_INPUT_FIRST_WAIT_MS,
+                wait_ms => (wait_ms * 2).min(END_OF_INPUT_LONGEST_WAIT_MS),
+            };
+        }
+    }
+}
+
+/// Puts [`EndOfInputReader`] in front of the master reader of a session with
+/// no terminal on stdin (`slave` is its descriptor of the PTY's slave).
+/// Without one, the command has the one end of input queued before it
+/// started, as before.
+///
+/// Linux and macOS only. Linux does not echo VEOF, and macOS can be kept
+/// from it (see [`give_end_of_input_if_missing`]); elsewhere the echo would
+/// reach the output.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn give_end_of_input_again(
+    reader: Box<dyn Read + Send>,
+    master: RawFd,
+    exit: Option<Arc<std::fs::File>>,
+    slave: Option<Arc<SlaveProbe>>,
+) -> Box<dyn Read + Send> {
+    match slave {
+        Some(slave) => Box::new(EndOfInputReader {
+            inner: reader,
+            master,
+            exit,
+            slave,
+        }),
+        None => reader,
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn give_end_of_input_again(
+    reader: Box<dyn Read + Send>,
+    _master: RawFd,
+    _exit: Option<Arc<std::fs::File>>,
+    _slave: Option<Arc<SlaveProbe>>,
+) -> Box<dyn Read + Send> {
+    reader
 }
 
 fn normalize_child_pty_termios(termios: &mut Termios) {
@@ -12550,7 +12853,7 @@ mod tests {
         // Let the child write and exit while the parent still holds the slave,
         // as a short command can before the parent reaches the close.
         std::thread::sleep(Duration::from_millis(300));
-        super::close_slave_after_child_exit(pair.slave, child.process_id());
+        super::close_slave_after_child_exit(pair.slave, child.process_id(), None);
 
         let mut reader = pair.master.try_clone_reader().expect("master reader");
         let mut output = Vec::new();
@@ -13147,7 +13450,7 @@ mod tests {
         builder.cwd("/");
         let mut child =
             super::spawn_with_pty_slave(&builder, &*pair.master, false, &[]).expect("spawn true");
-        let notice = super::close_slave_after_child_exit(pair.slave, child.process_id());
+        let notice = super::close_slave_after_child_exit(pair.slave, child.process_id(), None);
         #[cfg(target_os = "linux")]
         let expected =
             super::kernel_release().is_some_and(|release| super::pty_drain_is_reliable(&release));
@@ -13162,6 +13465,440 @@ mod tests {
             assert_eq!(exit_pipe_bytes(exit_read), vec![1]);
         }
         assert_eq!(super::reap_child(&mut child).expect("reap true").code, 0);
+    }
+
+    /// A PTY for the end-of-input tests: its master, and its slave as a file
+    /// that does not block, so a read with nothing waiting says so.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_of_input_pty() -> (std::os::fd::OwnedFd, std::fs::File) {
+        use std::os::fd::AsRawFd;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        super::set_fd_nonblocking(pty.slave.as_raw_fd()).expect("nonblocking slave");
+        (pty.master, std::fs::File::from(pty.slave))
+    }
+
+    /// The descriptor a session with no terminal on stdin keeps of `slave`.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn slave_probe(slave: &impl std::os::fd::AsFd) -> Arc<super::SlaveProbe> {
+        let name = nix::unistd::ttyname(slave).expect("slave name");
+        Arc::new(super::SlaveProbe {
+            slave: Mutex::new(Some(std::fs::File::open(name).expect("open the slave"))),
+        })
+    }
+
+    /// What a reader of the slave gets now: the bytes of a read, or None
+    /// when nothing waits for it. Input the kernel is still handing over is
+    /// given a moment to arrive.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn slave_read(slave: &std::fs::File) -> Option<Vec<u8>> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        if super::poll_input([slave.as_raw_fd()], 200).expect("poll the slave") == [0] {
+            return None;
+        }
+        let mut buffer = [0_u8; 16];
+        let mut slave = slave;
+        let read = slave.read(&mut buffer).expect("read the slave");
+        Some(buffer[..read].to_vec())
+    }
+
+    // The end of input is given when none waits, once: a second one would
+    // answer a read nobody made yet. It is given again when it was read and
+    // when a flush removed it, as prompt code does before it reads. On macOS
+    // a new PTY echoes, and the echo of an end of input must not reach the
+    // output; the mode stays as the command set it.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_of_input_is_given_once_when_none_waits_and_leaves_no_echo() {
+        use std::os::fd::AsRawFd;
+
+        let (master, slave) = end_of_input_pty();
+        let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
+        let mode = super::terminal_attrs(master_fd).expect("mode");
+        assert_ne!(mode.c_lflag & libc::ECHO, 0, "a new PTY echoes");
+
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        assert_eq!(slave_read(&slave), Some(Vec::new()), "no end of input");
+        assert_eq!(slave_read(&slave), None, "a second end of input");
+
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        nix::sys::termios::tcflush(&slave, nix::sys::termios::FlushArg::TCIFLUSH).expect("flush");
+        assert_eq!(slave_read(&slave), None, "the flush kept the end of input");
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        assert_eq!(
+            slave_read(&slave),
+            Some(Vec::new()),
+            "no end of input after a flush"
+        );
+
+        assert_eq!(
+            super::poll_input([master_fd], 200).expect("poll the master"),
+            [0],
+            "an end of input was echoed to the output"
+        );
+        let after = super::terminal_attrs(master_fd).expect("mode");
+        assert_eq!(
+            (after.c_iflag, after.c_oflag, after.c_lflag, after.c_cc),
+            (mode.c_iflag, mode.c_oflag, mode.c_lflag, mode.c_cc),
+            "giving the end of input changed the mode"
+        );
+    }
+
+    // In raw mode VEOF is a key, and with VEOF switched off there is no end
+    // of input to give: nothing is written.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_of_input_is_not_given_in_raw_mode_or_without_a_veof() {
+        use std::os::fd::AsRawFd;
+
+        use nix::sys::termios::{SetArg, SpecialCharacterIndices, tcgetattr, tcsetattr};
+
+        let (master, slave) = end_of_input_pty();
+        let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
+        let cooked = tcgetattr(&slave).expect("mode");
+
+        let mut raw = cooked.clone();
+        raw.local_flags.remove(LocalFlags::ICANON);
+        tcsetattr(&slave, SetArg::TCSANOW, &raw).expect("raw mode");
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        assert_eq!(slave_read(&slave), None, "a key nobody typed in raw mode");
+
+        let mut no_veof = cooked;
+        no_veof.control_chars[SpecialCharacterIndices::VEOF as usize] = libc::_POSIX_VDISABLE;
+        tcsetattr(&slave, SetArg::TCSANOW, &no_veof).expect("no VEOF");
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        assert_eq!(slave_read(&slave), None, "input without a VEOF");
+        // A byte written all the same ends no line, so it would only show in
+        // front of the next line end.
+        nix::unistd::write(&master, b"\n").expect("write a line end");
+        assert_eq!(
+            slave_read(&slave),
+            Some(b"\n".to_vec()),
+            "a byte was written with VEOF switched off"
+        );
+    }
+
+    // The command can switch the echo on between the test for a missing end
+    // of input and the write: prompt code switches it off, reads, and
+    // switches it back on. The write must not echo whatever the mode said
+    // that was read before it, or macOS puts `^D` and two backspaces into
+    // the output. Here a thread switches ECHO on and off without a pause
+    // while ends of input are given, each one right after a switch. Every
+    // one is read and none reaches the output.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_of_input_leaves_no_echo_while_the_command_switches_the_echo() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
+
+        const ROUNDS: usize = 1000;
+        let (master, slave) = end_of_input_pty();
+        let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
+        // Ends the other thread also when an assertion fails here.
+        struct Done(Arc<AtomicBool>);
+        impl Drop for Done {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Relaxed);
+            }
+        }
+        let switches = Arc::new(AtomicUsize::new(0));
+        let done = Arc::new(AtomicBool::new(false));
+        let stop = Done(Arc::clone(&done));
+        let command = {
+            let slave = slave.try_clone().expect("a second slave descriptor");
+            let (switches, done) = (Arc::clone(&switches), Arc::clone(&done));
+            std::thread::spawn(move || {
+                let mut mode = tcgetattr(&slave).expect("mode");
+                while !done.load(Ordering::Relaxed) {
+                    mode.local_flags.toggle(LocalFlags::ECHO);
+                    tcsetattr(&slave, SetArg::TCSANOW, &mode).expect("switch the echo");
+                    switches.fetch_add(1, Ordering::Relaxed);
+                }
+            })
+        };
+        // What reached the output so far; an echo left there fills its queue.
+        let echoed = std::cell::RefCell::new(Vec::new());
+        let mut output = std::fs::File::from(master);
+        let mut read_output = |wait_ms| {
+            let mut buffer = [0_u8; 4096];
+            while super::poll_input([master_fd], wait_ms).expect("poll the master") != [0] {
+                match output.read(&mut buffer).expect("read the master") {
+                    0 => break,
+                    read => echoed.borrow_mut().extend_from_slice(&buffer[..read]),
+                }
+            }
+        };
+        for round in 0..ROUNDS {
+            let seen = switches.load(Ordering::Relaxed);
+            while switches.load(Ordering::Relaxed) == seen {
+                assert!(!command.is_finished(), "the echo is no longer switched");
+                std::thread::yield_now();
+            }
+            super::give_end_of_input_if_missing(master_fd, slave_fd);
+            assert_eq!(
+                slave_read(&slave),
+                Some(Vec::new()),
+                "no end of input in round {round}"
+            );
+            read_output(0);
+        }
+        drop(stop);
+        command.join().expect("the thread that switches the echo");
+        read_output(200);
+
+        let echoed = echoed.into_inner();
+        let marks = echoed.windows(2).filter(|mark| mark == b"^D").count();
+        assert!(
+            echoed.is_empty(),
+            "{marks} of {ROUNDS} ends of input were echoed to the output ({} bytes)",
+            echoed.len()
+        );
+    }
+
+    // macOS: after the command went to raw mode and back, the kernel retypes
+    // the end of input that waited at the next poll or read of the slave,
+    // with echo. The test for a missing end of input polls the slave. That
+    // poll must not put the `^D` of the one that waited into the output, and
+    // the one that waited must still be read as one end of input.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn end_of_input_leaves_no_echo_after_raw_mode_and_back_without_a_read() {
+        use std::os::fd::AsRawFd;
+
+        use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
+
+        let (master, slave) = end_of_input_pty();
+        let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        let cooked = tcgetattr(&slave).expect("mode");
+        let mut raw = cooked.clone();
+        raw.local_flags.remove(LocalFlags::ICANON);
+        tcsetattr(&slave, SetArg::TCSANOW, &raw).expect("raw mode");
+        tcsetattr(&slave, SetArg::TCSANOW, &cooked).expect("line mode");
+
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        assert_eq!(
+            super::poll_input([master_fd], 200).expect("poll the master"),
+            [0],
+            "the end of input that waited was echoed to the output"
+        );
+        assert_eq!(slave_read(&slave), Some(Vec::new()), "no end of input");
+        assert_eq!(slave_read(&slave), None, "a second end of input");
+    }
+
+    // The EXTPROC window for a retype is taken only while one is pending: a
+    // command that never changes its mode must not see the flag come and go.
+    // A master in packet mode gets a packet for each change of EXTPROC. So
+    // nothing waits on it after a test with no retype pending, and a packet
+    // does after a test with one.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn end_of_input_test_switches_extproc_only_while_a_retype_is_pending() {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
+
+        let (master, slave) = end_of_input_pty();
+        let (master_fd, slave_fd) = (master.as_raw_fd(), slave.as_raw_fd());
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        let packets: libc::c_int = 1;
+        // SAFETY: TIOCPKT reads one c_int through the pointer, which is valid
+        // for the call.
+        let packet_mode = unsafe { libc::ioctl(master_fd, libc::TIOCPKT, &packets) };
+        assert_eq!(packet_mode, 0, "packet mode on the master");
+
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        assert_eq!(
+            super::poll_input([master_fd], 200).expect("poll the master"),
+            [0],
+            "EXTPROC was switched with no retype pending"
+        );
+
+        let cooked = tcgetattr(&slave).expect("mode");
+        let mut raw = cooked.clone();
+        raw.local_flags.remove(LocalFlags::ICANON);
+        tcsetattr(&slave, SetArg::TCSANOW, &raw).expect("raw mode");
+        tcsetattr(&slave, SetArg::TCSANOW, &cooked).expect("line mode");
+        super::give_end_of_input_if_missing(master_fd, slave_fd);
+        assert_ne!(
+            super::poll_input([master_fd], 200).expect("poll the master"),
+            [0],
+            "EXTPROC was not switched for the pending retype"
+        );
+        let mut packet = [0_u8; 1];
+        let read = std::fs::File::from(master)
+            .read(&mut packet)
+            .expect("read the master");
+        assert_eq!(
+            (read, packet[0] & libc::TIOCPKT_IOCTL as u8),
+            (1, libc::TIOCPKT_IOCTL as u8),
+            "the packet does not report a change of the mode"
+        );
+    }
+
+    // The reader in front of the master gives the end of input to a reader
+    // of the terminal that flushed first, while the PTY is quiet, and then
+    // returns the output that follows. The flush here comes after the end of
+    // input given at once, so only a test after a wait can answer the read.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_of_input_reader_answers_a_reader_that_flushed_on_a_quiet_pty() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let probe = slave_probe(&pty.slave);
+        let command = std::thread::spawn(move || {
+            let mut slave = std::fs::File::from(pty.slave);
+            // The bounds only end the test when no end of input comes.
+            let _ = super::poll_input([slave.as_raw_fd()], 10_000);
+            nix::sys::termios::tcflush(&slave, nix::sys::termios::FlushArg::TCIFLUSH)
+                .expect("flush");
+            let mut buffer = [0_u8; 16];
+            let answer = match super::poll_input([slave.as_raw_fd()], 10_000) {
+                Ok([0]) => None,
+                _ => slave.read(&mut buffer).ok(),
+            };
+            let report: &[u8] = match answer {
+                Some(0) => b"end of input",
+                _ => b"no end of input",
+            };
+            slave.write_all(report).expect("report");
+            slave
+        });
+
+        let master = std::fs::File::from(pty.master);
+        let mut reader = super::EndOfInputReader {
+            master: master.as_raw_fd(),
+            inner: master,
+            exit: None,
+            slave: probe,
+        };
+        let mut buffer = [0_u8; 64];
+        let read = reader.read(&mut buffer).expect("read the master");
+        assert_eq!(
+            String::from_utf8_lossy(&buffer[..read]),
+            "end of input",
+            "the reader of the terminal was not answered"
+        );
+        drop(command.join().expect("the reader of the terminal"));
+    }
+
+    /// The read of an [`super::EndOfInputReader`] on a quiet PTY whose inner
+    /// reader reports the end, or None when it is still waiting after ten
+    /// seconds.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn quiet_end_of_input_read(
+        exit: Option<Arc<std::fs::File>>,
+        closed: bool,
+    ) -> Option<std::io::Result<usize>> {
+        use std::io::Read;
+        use std::os::fd::AsRawFd;
+
+        let (master, slave) = end_of_input_pty();
+        let probe = slave_probe(&slave);
+        if closed {
+            drop(super::SlaveProbeCloser(Arc::clone(&probe)));
+        }
+        let (done, read) = mpsc::channel();
+        std::thread::spawn(move || {
+            let _slave = slave;
+            let mut reader = super::EndOfInputReader {
+                inner: CountingEof(Arc::default()),
+                master: master.as_raw_fd(),
+                exit,
+                slave: probe,
+            };
+            let _ = done.send(reader.read(&mut [0_u8; 16]));
+        });
+        read.recv_timeout(Duration::from_secs(10)).ok()
+    }
+
+    // The waits between two tests for a missing end of input end with the
+    // child: at the report of its exit, and without one, once the waiter has
+    // closed the slave. The read is then the inner reader's, which ends the
+    // session.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn end_of_input_reader_leaves_the_read_to_its_inner_reader_at_the_child_exit() {
+        let reported = quiet_end_of_input_read(Some(Arc::new(reported_exit())), false);
+        assert!(
+            matches!(reported, Some(Ok(0))),
+            "the report of the child's exit did not end the wait: {reported:?}"
+        );
+        let closed = quiet_end_of_input_read(None, true);
+        assert!(
+            matches!(closed, Some(Ok(0))),
+            "the closed slave did not end the wait: {closed:?}"
+        );
+    }
+
+    // The slave descriptor of a session with no terminal on stdin takes the
+    // place of the one portable-pty opened: the output of a child that has
+    // already exited is still read, and the waiter closes the descriptor
+    // when the child has exited. Kept longer, it would keep the master from
+    // reporting the end on Linux.
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn waiter_closes_the_sessions_own_slave_descriptor_at_the_child_exit() {
+        use std::io::Read;
+
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("openpty");
+        let master_fd = pair.master.as_raw_fd().expect("master fd");
+        let mut builder = portable_pty::CommandBuilder::new("printf");
+        builder.arg("short-lived output");
+        builder.cwd("/");
+        let mut child =
+            super::spawn_with_pty_slave(&builder, &*pair.master, false, &[]).expect("spawn printf");
+        // Let the child write and exit while the parent still holds the slave.
+        std::thread::sleep(Duration::from_millis(300));
+        let probe = super::SlaveProbe::open(&*pair.master).expect("open the slave");
+        super::close_slave_after_child_exit(
+            pair.slave,
+            child.process_id(),
+            Some(Arc::clone(&probe)),
+        );
+
+        let mut reader = pair.master.try_clone_reader().expect("master reader");
+        let mut output = Vec::new();
+        let mut buffer = [0u8; 256];
+        while output.len() < b"short-lived output".len() {
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(read) => output.extend_from_slice(&buffer[..read]),
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                // EIO: every slave descriptor is closed (Linux).
+                Err(_) => break,
+            }
+        }
+        assert_eq!(output, b"short-lived output");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while probe.give_end_of_input_if_missing(master_fd) {
+            assert!(
+                Instant::now() < deadline,
+                "the waiter left the session's slave descriptor open after the child's exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(super::reap_child(&mut child).expect("reap printf").code, 0);
+
+        // A waiter that cannot wait closes at once.
+        let pair = portable_pty::native_pty_system()
+            .openpty(portable_pty::PtySize::default())
+            .expect("openpty");
+        let master_fd = pair.master.as_raw_fd().expect("master fd");
+        let probe = super::SlaveProbe::open(&*pair.master).expect("open the slave");
+        super::close_slave_after_child_exit(pair.slave, None, Some(Arc::clone(&probe)));
+        assert!(!probe.give_end_of_input_if_missing(master_fd));
     }
 
     #[test]

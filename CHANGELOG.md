@@ -192,6 +192,27 @@ All notable changes to PrismTTY are documented here.
   a C1 control. Digits, punctuation and spaces right after `ESC [` (bytes
   from 20 to 3F) and the one byte from 40 to 7E that ends the sequence are
   still not shown.
+- A wrapped command could wait forever at a prompt when stdin was not a
+  terminal, as in a cron job, a CI job or `ptty cmd </dev/null`. No keys
+  are forwarded then. Since 1.3.0 the command got the end of input on its
+  terminal once, before it started; before 1.3.0 it got none. A prompt that
+  flushes the terminal's input before it reads, as password prompts do,
+  threw that one away and then waited for a key that could not come. So did
+  the second prompt of a command that asks twice. On Linux and macOS the
+  command now gets the end of input each time it reads its terminal, also
+  after a flush, so the prompt ends and the command can go on or fail. What
+  you may notice, where the command used to hang: a prompt that accepts an
+  empty answer goes on with it, so a default is taken, and a new passphrase
+  or password is set empty. A prompt that asks again on an empty answer
+  gets an empty answer each time; one that never gives up asks without end
+  and fills the output, until the session is ended. A program that reads
+  single keys in raw mode cannot be given the end of input. One that stays
+  in raw mode, such as a pager, still waits until the session is ended. One
+  that switches to raw mode for each key, such as `read -n 1` in bash, can
+  read a stray control character (Ctrl-D on macOS) at each such read
+  instead of waiting. On macOS, leaving raw mode can put a `^D` into the
+  output: when the program reads its terminal soon after, as before, and
+  rarely when it does not. A session with a terminal on stdin is unchanged.
 
 ### Documentation
 
