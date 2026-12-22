@@ -1414,6 +1414,106 @@ fn quiet_program_output_address_tail_is_visible_after_holdback() {
     );
 }
 
+/// Runs `ptty` with the generic profile on a terminal, in an environment of
+/// its own, around a shell that writes `first` and then `drip` every 100 ms
+/// until the gate file is there, 100 times at most, then `last` and how many
+/// times it wrote `drip`. The gate file is made once `shown` holds for what
+/// the terminal shows. Returns that count and everything the terminal showed.
+/// Nothing is typed, so no echo trigger draws the held output.
+fn shown_while_program_output_keeps_coming(
+    first: &str,
+    drip: &str,
+    last: &str,
+    shown: impl Fn(&str) -> bool,
+) -> (usize, String) {
+    let home = tempfile::tempdir().expect("scratch home");
+    let config = home.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("config writes");
+    let continue_path = home.path().join("continue");
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 200,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty");
+
+    let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env_clear();
+    builder.env("PATH", "/usr/bin:/bin");
+    builder.env("TERM", "xterm-256color");
+    builder.env("LC_ALL", "en_US.UTF-8");
+    builder.env("HOME", home.path());
+    builder.env("XDG_CONFIG_HOME", home.path().join("xdg"));
+    builder.env("PRISMTTY_RUNTIME_DIR", home.path().join("runtime"));
+    builder.env("PRISMTTY_TEST_CONTINUE", &continue_path);
+    builder.arg("--config");
+    builder.arg(&config);
+    builder.args(["-p", "generic", "sh", "-c"]);
+    builder.arg(format!(
+        "printf '{first}'; n=0; \
+         while [ ! -f \"$PRISMTTY_TEST_CONTINUE\" ] && [ $n -lt 100 ]; do \
+         printf '{drip}'; n=$((n+1)); sleep 0.1; done; \
+         printf '{last}\\r\\nwrote %s times\\r\\n' \"$n\""
+    ));
+    let child = pair.slave.spawn_command(builder).expect("spawn ptty");
+    drop(pair.slave);
+
+    let mut session = PtySession::new(child, &*pair.master);
+    session
+        .capture()
+        .wait_until(COMPLETION_LIMIT, |out| shown(&visible_output(out)));
+    std::fs::write(&continue_path, b"continue").expect("release the gate");
+    let visible = visible_output(&session.output_at_exit("a program that keeps writing"));
+    let wrote = visible
+        .rsplit_once("wrote ")
+        .and_then(|(_, count)| count.split(' ').next()?.parse().ok())
+        .unwrap_or_else(|| panic!("the program did not say how often it wrote: {visible:?}"));
+    (wrote, visible)
+}
+
+/// A program that keeps writing never goes quiet for the holdback, and what
+/// it writes can make the held word longer: a word and then a dot every
+/// 100 ms was drawn only once 512 bytes had come. The word is drawn while
+/// the dots still come: the program stops writing them only once the
+/// terminal shows the word, and it stops before its hundredth dot.
+#[test]
+fn program_output_that_keeps_coming_draws_its_held_word_while_it_still_comes() {
+    let (wrote, visible) = shown_while_program_output_keeps_coming("Copying", ".", "", |screen| {
+        screen.starts_with("Copying.")
+    });
+
+    assert!(
+        wrote < 100,
+        "the word stayed hidden while {wrote} dots came 100 ms apart; saw: {visible:?}"
+    );
+    assert!(
+        visible.starts_with(&format!("Copying{}\r", ".".repeat(wrote))),
+        "wrote {wrote} dots; saw: {visible:?}"
+    );
+}
+
+/// The same for a word in front of a string that does not end yet, a window
+/// title here: its bytes are no part of the word, so the word stayed hidden
+/// for as long as the string went on.
+#[test]
+fn program_output_draws_a_word_while_an_unfinished_string_after_it_goes_on() {
+    let (wrote, visible) =
+        shown_while_program_output_keeps_coming("Username\\033]0;", "a", "\\007", |screen| {
+            screen.starts_with("Username")
+        });
+
+    assert!(
+        wrote < 100,
+        "the word stayed hidden while {wrote} bytes of the string came 100 ms apart; saw: {visible:?}"
+    );
+    assert!(
+        visible.starts_with("Username\r"),
+        "the title is no text; saw: {visible:?}"
+    );
+}
+
 /// Whether the terminal reads UTF-8 decides what a raw `9B` is: in a UTF-8
 /// locale an isolated invalid byte in ordinary text, in an 8-bit one a CSI.
 /// In UTF-8 the bytes after it are text like any other, so the highlight

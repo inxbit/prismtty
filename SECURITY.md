@@ -389,8 +389,10 @@ examples that preserve only the token shape needed to reproduce the issue.
   character out of. A character cut off at the end of one write is held, 3
   bytes at most: it is written whole once the next bytes complete it, and as
   U+FFFD once a byte that cannot complete it follows or the output ends. When
-  PrismTTY stops before the end of the output, on an error or a signal that
-  ends it, those held bytes can be lost. Outside a UTF-8 locale, for example
+  reading the output fails, PrismTTY first writes what it holds, as at the
+  end of the output, and then reports the error. When it stops before the end
+  of the output because a signal ends it or because it cannot write, those
+  held bytes can be lost. Outside a UTF-8 locale, for example
   with `LC_ALL=C`, both flags write bytes from A0 to FF in ordinary text as
   they came, so Latin-1 text keeps its characters; bytes from 80 to 9F are C1
   controls there, as described above, so neither flag keeps binary data whole
