@@ -2203,3 +2203,99 @@ fn local_echo_writes_no_pasted_c1_control_to_the_terminal() {
         );
     }
 }
+
+/// With `--local-echo`, the device receives every byte pasted after
+/// `ESC [`, so the echo must show the Enters and the text among them: a
+/// CSI holds only bytes from 20 to 3F in front of its final byte, and any
+/// other byte ends the skip and is echoed as typed, also when a read ends
+/// inside the CSI. The wrapped program does not echo, so all that comes
+/// after READY is the local echo.
+#[test]
+fn local_echo_shows_enter_and_text_pasted_after_a_csi_start() {
+    // The locale, what is pasted in one write and then in a second, and the
+    // echo.
+    let cases = [
+        (
+            "en_US.UTF-8",
+            b"date\r\x1b[\r\r\r12345 67890 !!\rmdate\r".as_slice(),
+            b"".as_slice(),
+            b"date\r\n\r\n\r\n\r\n12345 67890 !!\r\nmdate\r\n".as_slice(),
+        ),
+        (
+            "C",
+            b"date\r\x1b[\r\r\r12345 67890 !!\rmdate\r",
+            b"",
+            b"date\r\n\r\n\r\n\r\n12345 67890 !!\r\nmdate\r\n",
+        ),
+        ("en_US.UTF-8", b"a\x1b[1", b"\rshow\r", b"a\r\nshow\r\n"),
+        ("en_US.UTF-8", b"a\xc2\x9b1", b"\rshow\r", b"a\r\nshow\r\n"),
+        ("en_US.UTF-8", b"a\x1b[1;5Cb\x1b[Ac\r", b"", b"abc\r\n"),
+    ];
+    let echo_of = |out: &[u8]| {
+        out.windows(7)
+            .position(|window| window == b"READY\r\n")
+            .map(|at| out[at + 7..].to_vec())
+    };
+    for (locale, first, second, expected) in cases {
+        let home = tempfile::tempdir().expect("scratch home");
+        let runtime = home.path().join("runtime");
+        std::fs::create_dir(&runtime).expect("runtime dir");
+        std::fs::set_permissions(
+            &runtime,
+            std::os::unix::fs::PermissionsExt::from_mode(0o700),
+        )
+        .expect("runtime dir mode");
+        let config = home.path().join("empty.yml");
+        std::fs::write(&config, "rules: []\n").expect("config");
+        let pair = native_pty_system()
+            .openpty(PtySize {
+                rows: 24,
+                cols: 80,
+                pixel_width: 0,
+                pixel_height: 0,
+            })
+            .expect("openpty");
+        let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_prismtty"));
+        builder.env_clear();
+        builder.env("PATH", "/usr/bin:/bin");
+        builder.env("TERM", "xterm-256color");
+        builder.env("HOME", home.path());
+        builder.env("XDG_CONFIG_HOME", home.path());
+        builder.env("PRISMTTY_RUNTIME_DIR", &runtime);
+        builder.env("LC_ALL", locale);
+        builder.arg("--local-echo");
+        builder.arg("-c");
+        builder.arg(&config);
+        builder.args([
+            "--",
+            "sh",
+            "-c",
+            "stty -echo; printf 'READY\\n'; exec cat >/dev/null",
+        ]);
+        let child = pair.slave.spawn_command(builder).expect("spawn prismtty");
+        drop(pair.slave);
+        let mut writer = pair.master.take_writer().expect("take writer");
+        let session = PtySession::new(child, &*pair.master);
+        let ready = session
+            .capture()
+            .wait_until(Duration::from_secs(5), |out| echo_of(out).is_some());
+        assert!(
+            echo_of(&ready).is_some(),
+            "{locale}: the wrapped program did not start: {:?}",
+            String::from_utf8_lossy(&ready)
+        );
+        for paste in [first, second] {
+            writer.write_all(paste).expect("paste");
+            writer.flush().expect("flush paste");
+            thread::sleep(Duration::from_millis(50));
+        }
+        let out = session.capture().wait_until(Duration::from_secs(5), |out| {
+            echo_of(out).is_some_and(|echo| echo.len() >= expected.len())
+        });
+        let echo = echo_of(&out).unwrap_or_default();
+        assert!(
+            echo == expected,
+            "{locale} {first:02x?} {second:02x?}\n  got {echo:02x?}\n want {expected:02x?}"
+        );
+    }
+}

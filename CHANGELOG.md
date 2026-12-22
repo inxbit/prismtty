@@ -171,6 +171,27 @@ All notable changes to PrismTTY are documented here.
   or more after a search; when no such prompt comes before the 64 KiB are
   full, it keeps the `generic` profile for that run. A banner that no
   prompt follows is recognized up to 4 KiB of output later than before.
+- Since 0.2.1, `--local-echo` showed nothing of what was typed or pasted
+  after `ESC [` until the next byte from 40 to 7E, a letter for example.
+  Enter, digits, punctuation and spaces in between went to the device and
+  were not shown. Since 1.7.4 the same held after `C2 9B` in a UTF-8
+  locale. A paste of `date`, Enter, `ESC [`, three Enters,
+  `12345 67890 !!`, Enter, `mdate`, Enter showed `date` twice and nothing
+  else, while the device read every line. The echo now stops skipping at
+  the first byte that cannot be part of such a key sequence: a control
+  such as Enter, DEL, or a byte from 80 up. That byte is echoed as it is
+  outside a sequence, so Enter is always shown, and so is the text after
+  it. The echo of a key sequence that holds only bytes from 20 to 7E after
+  its ESC (or after `C2 9B` in a UTF-8 locale) is unchanged; arrow and
+  function keys are such sequences. What you may notice: after a stray
+  `ESC [`, Enter and the text after it now appear. Less than on 1.7.4 can
+  appear where the old skip swallowed the start of another sequence: it is
+  now a sequence of its own and is skipped in turn, so
+  `ESC [ ; ESC [ ; > 8` showed `;>8` and now shows nothing. In a UTF-8
+  locale the same holds for a `C2` and a byte from 80 to 9F, which now make
+  a C1 control. Digits, punctuation and spaces right after `ESC [` (bytes
+  from 20 to 3F) and the one byte from 40 to 7E that ends the sequence are
+  still not shown.
 
 ### Documentation
 
@@ -186,6 +207,15 @@ All notable changes to PrismTTY are documented here.
   directory named after a process id stays, and a session that gets that
   id runs without live reload, with the usual warning, until you remove
   the directory.
+- SECURITY.md, README.md and README.crates.md now say two more things about
+  `--local-echo`. Its echo is written to standard output, so with output
+  redirected to a file or a pipe the typed keys, secrets included, are
+  saved there. And the echo is an approximation and no record of what the
+  device received: BS and DEL are always shown as erase and Enter (CR or
+  LF) as a line break, other control keys are not shown, after `ESC [` the
+  bytes from 20 to 3F and one final byte from 40 to 7E are not shown, and
+  when a byte from 40 to 7E follows `ESC O`, neither the `O` nor that byte
+  is shown.
 
 ### Release and QA
 

@@ -3581,8 +3581,8 @@ fn local_echo_step(input: &[u8], idx: usize, reads_utf8: bool, after_c2: bool) -
 
 /// A C1 control `C2 80` to `C2 9F` whose second byte ends before `body`,
 /// handled as its 7-bit form is: CSI (`9B`) is skipped through its final
-/// byte, SS3 (`8F`) with one final byte, and any other control only as far
-/// as its second byte.
+/// byte or up to a byte that cannot be part of it, SS3 (`8F`) with one final
+/// byte, and any other control only as far as its second byte.
 fn local_echo_c1_step(input: &[u8], code: u8, body: usize) -> LocalEchoStep {
     match code {
         0x9b => local_echo_csi_end(input, body)
@@ -3596,14 +3596,23 @@ fn local_echo_c1_step(input: &[u8], code: u8, body: usize) -> LocalEchoStep {
     }
 }
 
-/// The index after the final byte of a CSI whose parameters start at
-/// `body`, once that byte has been read.
+/// Where the skip of a CSI whose parameters start at `body` ends, once the
+/// byte that ends it has been read. Only its parameter and intermediate
+/// bytes, 20 to 3F, are skipped, and its final byte, 40 to 7E, with them.
+/// Any other byte (a C0 control, DEL, a byte from 80 up) cannot be part of a
+/// CSI: the skip ends in front of it and it is handled as typed, so Enter
+/// and the text after it, which the device receives, are echoed.
 fn local_echo_csi_end(input: &[u8], body: usize) -> Option<usize> {
     let mut end = body;
-    while end < input.len() && !(0x40..=0x7e).contains(&input[end]) {
+    while end < input.len() && (0x20..=0x3f).contains(&input[end]) {
         end += 1;
     }
-    (end < input.len()).then_some(end + 1)
+    let ends_it = *input.get(end)?;
+    Some(if (0x40..=0x7e).contains(&ends_it) {
+        end + 1
+    } else {
+        end
+    })
 }
 
 fn local_echo_escape_step(input: &[u8], idx: usize) -> LocalEchoStep {
@@ -8317,6 +8326,183 @@ mod tests {
         raw.resize(super::MAX_LOCAL_ECHO_PENDING_BYTES, b'1');
         assert_eq!(echo.push(&raw), &raw[1..]);
         assert!(echo.pending.is_empty());
+    }
+
+    // A CSI holds only bytes from 20 to 3F in front of its final byte. Any
+    // other byte ends the skip and is handled as typed, so Enter and the
+    // text after it, which the device receives, are echoed. A real key is
+    // still skipped whole.
+    #[test]
+    fn local_echo_ends_a_csi_skip_at_a_byte_that_is_not_part_of_one() {
+        assert_eq!(
+            super::local_echo_bytes(b"date\r\x1b[\r\r\r12345 67890 !!\rmdate\r"),
+            b"date\r\n\r\n\r\n\r\n12345 67890 !!\r\nmdate\r\n"
+        );
+
+        for (typed, echoed) in [
+            (&b"a\x1b[Ab"[..], &b"ab"[..]),
+            (b"a\x1b[1;5Cb", b"ab"),
+            (b"a\x1b[200~b", b"ab"),
+            (b"a\x1b[1 qb", b"ab"),
+            (b"a\x1b[1\rb", b"a\r\nb"),
+            (b"a\x1b[1\nb", b"a\r\nb"),
+            (b"a\x1b[1\x07b", b"ab"),
+            (b"a\x1b[1\tb", b"ab"),
+            (b"a\x1b[1\x08b", b"a\x08 \x08b"),
+            (b"a\x1b[1\x7fb", b"a\x08 \x08b"),
+            (b"a\x1b[1\x1b[Ab", b"ab"),
+            (b"a\x1b[1\x1bOAb", b"ab"),
+            (b"a\x1b[;\x1b[;>8\rb", b"a\r\nb"),
+            // The ends of the ranges: `?` (3F) is part of a CSI, `@` (40)
+            // ends one, and 1F ends the skip and is not echoed.
+            (b"a\x1b[?62;4cb", b"ab"),
+            (b"a\x1b[2@b", b"ab"),
+            (b"a\x1b[1\x1fb", b"ab"),
+            // Outside a UTF-8 locale a `9B`, an `85` or an `8F` is skipped
+            // alone and a letter from A0 up is echoed.
+            (b"a\x1b[\x9b31mb", b"a31mb"),
+            (b"a\x1b[1\x85b", b"ab"),
+            (b"a\x1b[1\x8fb", b"ab"),
+            (b"a\x1b[1\xe9b", b"a\xe9b"),
+        ] {
+            assert_eq!(super::local_echo_bytes(typed), echoed, "{typed:02x?}");
+        }
+
+        for (typed, echoed) in [
+            (&b"a\x1b[\xc2\x9b31mb"[..], &b"ab"[..]),
+            (b"a\xc2\x9b1;5Cb", b"ab"),
+            (b"a\xc2\x9b1\rb", b"a\r\nb"),
+            (b"a\xc2\x9b1\nb", b"a\r\nb"),
+            (b"a\xc2\x9b1\tb", b"ab"),
+            (b"a\xc2\x9b1\x08b", b"a\x08 \x08b"),
+            (b"a\xc2\x9b1\x7fb", b"a\x08 \x08b"),
+            (b"a\xc2\x9b1\x1b[Ab", b"ab"),
+            (b"a\xc2\x9b1\xc2\x9b31mb", b"ab"),
+            (b"a\x1b[1\xc3\xa9b", b"a\xc3\xa9b"),
+            // A held `C2` still makes a control with a `9B` that ends a CSI,
+            // and a `9B` with no `C2` held is text there.
+            (b"a\xc2\x1b[1\x9b31mb", b"ab"),
+            (b"a\x1b[1\x9bb", b"a\x9bb"),
+            // The same for another C1 control: `C2 85` is skipped alone,
+            // and an `85` with no `C2` held is text.
+            (b"a\x1b[1\xc2\x85b", b"ab"),
+            (b"a\x1b[1\x85b", b"a\x85b"),
+            (b"a\xc2\x9b1\xc2\x85b", b"ab"),
+            (b"a\xc2\x9b1\x85b", b"a\x85b"),
+        ] {
+            assert_eq!(utf8_local_echo().push(typed), echoed, "{typed:02x?}");
+        }
+    }
+
+    // A CSI cut by the end of a read keeps its state: the first byte of the
+    // next read is judged by the same rule.
+    #[test]
+    fn local_echo_judges_the_byte_after_a_cut_csi_by_the_same_rule() {
+        let mut echo = super::LocalEchoState::default();
+        assert!(echo.push(b"\x1b[1").is_empty());
+        assert_eq!(echo.push(b"\rshow\r"), b"\r\nshow\r\n");
+        assert!(echo.pending.is_empty());
+
+        let mut echo = super::LocalEchoState::default();
+        assert!(echo.push(b"\x1b[1").is_empty());
+        assert_eq!(echo.push(b";5Cx"), b"x");
+
+        let mut echo = super::LocalEchoState::default();
+        assert!(echo.push(b"\x1b[").is_empty());
+        assert_eq!(echo.push(b"\x9b31mb"), b"31mb");
+
+        let mut echo = utf8_local_echo();
+        assert!(echo.push(b"\xc2\x9b1").is_empty());
+        assert_eq!(echo.push(b"\rshow\r"), b"\r\nshow\r\n");
+        assert!(echo.pending.is_empty());
+        assert_eq!(echo.held_c2, 0);
+
+        let mut echo = utf8_local_echo();
+        assert!(echo.push(b"\xc2\x9b1").is_empty());
+        assert_eq!(echo.push(b";5Cx"), b"x");
+
+        let mut echo = utf8_local_echo();
+        assert!(echo.push(b"\x1b[\xc2").is_empty());
+        assert_eq!(echo.push(b"\x9b31mb"), b"b");
+
+        // Three reads.
+        let mut echo = super::LocalEchoState::default();
+        assert!(echo.push(b"\x1b[").is_empty());
+        assert!(echo.push(b"1;").is_empty());
+        assert_eq!(echo.push(b"\rshow\r"), b"\r\nshow\r\n");
+
+        let mut echo = utf8_local_echo();
+        assert!(echo.push(b"\xc2").is_empty());
+        assert!(echo.push(b"\x9b1").is_empty());
+        assert_eq!(echo.push(b"\rshow\r"), b"\r\nshow\r\n");
+        assert_eq!(echo.held_c2, 0);
+
+        // A CSI as long as is kept between reads is judged the same way.
+        // One byte more and it is dropped: the Enter after it is still
+        // echoed, and so are the bytes from 20 to 3F in front of it.
+        let mut kept = b"\x1b[".to_vec();
+        kept.resize(super::MAX_LOCAL_ECHO_PENDING_BYTES, b'1');
+
+        let mut echo = super::LocalEchoState::default();
+        assert!(echo.push(&kept).is_empty());
+        assert_eq!(echo.push(b"\rshow\r"), b"\r\nshow\r\n");
+
+        let mut echo = super::LocalEchoState::default();
+        assert!(echo.push(&kept).is_empty());
+        assert!(echo.push(b"1").is_empty());
+        assert_eq!(echo.push(b"1\rshow\r"), b"1\r\nshow\r\n");
+    }
+
+    // Every five bytes out of those that start, continue or end a skip, in
+    // both locales and cut into two reads at every place: each CR and LF is
+    // echoed as a line break and each BS and DEL as an erase, a cut changes
+    // nothing, and the echo holds no ESC, no C0 control other than BS, CR
+    // and LF, and no C1 control as the locale reads it.
+    #[test]
+    fn local_echo_shows_every_enter_and_writes_no_control() {
+        const KEYS: [u8; 14] = [
+            b'a', b'1', b'[', b'O', 0x1b, b'\r', b'\n', 0x07, 0x08, 0x7f, 0xc2, 0x9b, 0x8f, 0x85,
+        ];
+        let state = |reads_utf8| super::LocalEchoState {
+            reads_utf8,
+            ..super::LocalEchoState::default()
+        };
+        for number in 0..KEYS.len().pow(5) {
+            let mut typed = [0_u8; 5];
+            let mut rest = number;
+            for byte in &mut typed {
+                *byte = KEYS[rest % KEYS.len()];
+                rest /= KEYS.len();
+            }
+            for reads_utf8 in [false, true] {
+                let echoed = state(reads_utf8).push(&typed);
+                for cut in 1..typed.len() {
+                    let mut echo = state(reads_utf8);
+                    let mut in_two = echo.push(&typed[..cut]);
+                    in_two.extend(echo.push(&typed[cut..]));
+                    assert_eq!(in_two, echoed, "{typed:02x?} cut at {cut}");
+                }
+                let count = |bytes: &[u8], wanted: &[u8]| {
+                    bytes.iter().filter(|byte| wanted.contains(byte)).count()
+                };
+                assert_eq!(
+                    count(&echoed, b"\n"),
+                    count(&typed, b"\r\n"),
+                    "{typed:02x?} utf8 {reads_utf8}: {echoed:02x?}"
+                );
+                assert_eq!(
+                    count(&echoed, b"\x08"),
+                    2 * count(&typed, b"\x08\x7f"),
+                    "{typed:02x?} utf8 {reads_utf8}: {echoed:02x?}"
+                );
+                let control = echoed.iter().enumerate().any(|(at, byte)| match byte {
+                    0x08 | b'\r' | b'\n' => false,
+                    0x80..=0x9f if reads_utf8 => at > 0 && echoed[at - 1] == 0xc2,
+                    byte => byte.is_ascii_control() || (0x80..=0x9f).contains(byte),
+                });
+                assert!(!control, "{typed:02x?} utf8 {reads_utf8}: {echoed:02x?}");
+            }
+        }
     }
 
     #[test]
