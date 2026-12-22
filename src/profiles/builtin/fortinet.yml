@@ -28,6 +28,12 @@ rules:
   - description: Fortinet terms
     regex: '(?i)\b(vdom|policyid|srcintf|dstintf|utm|ipsec|phase1|phase2|diagnose|vd-root)\b'
     color: f#ff00ff
+  # A number takes its digits all at once (`++`, `*+`): the word must end
+  # after it, so giving a digit back never matches. Given back one at a
+  # time, a number of more than 50,000 digits used up the match limit when
+  # the rule got the whole line at once. The name after `ssl.` stays `+`: it
+  # may hold `.` and `-`, and the rule finds the end of the word by giving
+  # those back.
   - description: Fortinet interface
-    regex: '(?i)\b(port\d+|wan\d+|mgmt\d*|agg\d+|npu\d+|fortilink|ssl\.[a-z0-9_.-]+)\b'
+    regex: '(?i)\b(port\d++|wan\d++|mgmt\d*+|agg\d++|npu\d++|fortilink|ssl\.[a-z0-9_.-]+)\b'
     color: f#0099ff

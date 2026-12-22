@@ -19,8 +19,14 @@ rules:
   - description: ArubaCX prompt
     regex: '(?m)^[A-Za-z0-9_.-]+(\([A-Za-z0-9_./-]+\))?[>#]'
     color: f#ffffff
+  # Each number takes its digits all at once (`++`): what follows a number
+  # cannot start with a digit, so giving one back never matches. Given back
+  # one at a time, a last number of 33,400 digits or more used up the match
+  # limit when the rule got the whole line at once. A number before `/` did
+  # not: PCRE2 takes it whole by itself. Its `++` is there so that the rule
+  # does not depend on that.
   - description: ArubaCX interface
-    regex: '(?i)\b((\d+/\d+/\d+)|(lag\d+)|(vlan\d+)|(loopback\d+)|(mgmt))(\.\d+)?\b'
+    regex: '(?i)\b((\d++/\d++/\d++)|(lag\d++)|(vlan\d++)|(loopback\d++)|(mgmt))(\.\d++)?\b'
     color: f#0099ff
   - description: ArubaCX event severity
     regex: '\bLOG_(EMERG|ALERT|CRIT|ERR|ERROR|WARNING|NOTICE|INFO|DEBUG)\b'

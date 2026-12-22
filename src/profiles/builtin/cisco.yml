@@ -38,8 +38,14 @@ rules:
   - description: Cisco prompt
     regex: '(?m)^[A-Za-z0-9_.-]+(\([^\r\n)]+\))?[>#](?=[ \t\r\n]|$|[A-Za-z])'
     color: f#ffffff
+  # Each number takes its digits all at once (`++`): what follows a number
+  # cannot start with a digit, so giving one back never matches. Given back
+  # one at a time, a last number or a unit of 25,000 digits or more used up
+  # the match limit when the rule got the whole line at once. A number
+  # before `/` did not: PCRE2 takes it whole by itself. Its `++` is there so
+  # that the rule does not depend on that.
   - description: Cisco interface
-    regex: '(?i)\b(((Hu(ndredGig(abit)?)?|Fo(rtyGig(abit)?)?|Te(nGig(abit)?)?|Twe(ntyFiveGig(abit)?)?|Tw(oGigabit)?|Fi(veGigabit)?|Gi(gabit)?)(E(thernet)?)?)|Fa(st)?(Ethernet)?|Eth(ernet)?|Se(rial)?|Lo(opback)?|Tu(nnel)?|VL(AN)?|Po(rt-channel)?|Vi(rtual-(Template|Access))?|Mu(ltilink)?|Di(aler)?|Bundle-Ether|(B|N)VI)((\d+/){0,3}\d+)(\.\d+)?(?![.\d/])\b'
+    regex: '(?i)\b(((Hu(ndredGig(abit)?)?|Fo(rtyGig(abit)?)?|Te(nGig(abit)?)?|Twe(ntyFiveGig(abit)?)?|Tw(oGigabit)?|Fi(veGigabit)?|Gi(gabit)?)(E(thernet)?)?)|Fa(st)?(Ethernet)?|Eth(ernet)?|Se(rial)?|Lo(opback)?|Tu(nnel)?|VL(AN)?|Po(rt-channel)?|Vi(rtual-(Template|Access))?|Mu(ltilink)?|Di(aler)?|Bundle-Ether|(B|N)VI)((\d++/){0,3}\d++)(\.\d++)?(?![.\d/])\b'
     color: f#0099ff
     exclusive: true
   - description: OSPF state

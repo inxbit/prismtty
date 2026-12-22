@@ -21,11 +21,17 @@ rules:
   - description: Versa prompt
     regex: '(?m)^[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+(?:[ \t][^>#\r\n]*)?[>#](?=[ \t\r\n]|$)'
     color: f#00bfff
+  # In this rule and the next, each number takes its digits all at once
+  # (`++`): what follows a number cannot start with a digit, so giving one
+  # back never matches. Given back one at a time, a last number of 33,400
+  # digits or more used up the match limit when the rule got the whole line
+  # at once. A number before `/` did not: PCRE2 takes it whole by itself.
+  # Its `++` is there so that the rule does not depend on that.
   - description: Versa object
-    regex: '(?i)\b(vni-\d+|tvi-\d+/\d+|sdwan)\b'
+    regex: '(?i)\b(vni-\d++|tvi-\d++/\d++|sdwan)\b'
     color: f#ff00ff
   - description: Versa interface
-    regex: '(?i)\b((vni-\d+/\d+)|(tvi-\d+/\d+)|(ptvi-\d+))(\.\d+)?\b'
+    regex: '(?i)\b((vni-\d++/\d++)|(tvi-\d++/\d++)|(ptvi-\d++))(\.\d++)?\b'
     color: f#0099ff
   - description: Versa BGP state
     regex: '\b(Idle|Connect|Active|OpenSent|OpenConfirm|Established)\b'

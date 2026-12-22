@@ -213,6 +213,42 @@ All notable changes to PrismTTY are documented here.
   instead of waiting. On macOS, leaving raw mode can put a `^D` into the
   output: when the program reads its terminal soon after, as before, and
   rarely when it does not. A session with a terminal on stdin is unchanged.
+- Ten built-in rules no longer stop on one line with a very long number or a
+  very long IPv6 zone: the IPv6 address rule of the generic profile, the
+  interface rules of the cisco, juniper, fortinet, arista, palo-alto,
+  arubacx and versa profiles, the palo-alto profile's PAN-OS terms rule and
+  the versa profile's Versa object rule. Since 1.2.0, an interface name with
+  a very long number, or an IPv6 address with a very long zone, used up the
+  rule's match limit when the whole line reached the rule at once: `Gi`,
+  50,000 digits and a dot, for example, or a zone of 25,000 letters with a
+  colon after it. It took a line of 16,650 bytes or more for the IPv6
+  address rule and of 20,003 to 50,007 bytes or more for the others,
+  depending on the rule and on whether PCRE2 runs with its JIT compiler. A
+  session was not affected: the most it hands a rule of one number or zone
+  at once is 16,380 bytes, and the shortest zone that stopped a rule has
+  16,635 letters. `prismtty profiles test` hands over up to 64 KiB, and a
+  program that uses the library can hand over more than a session does.
+  There the rule was switched off, its later matches lost their color, and
+  `profiles test` printed `rule 'Cisco interface' stopped after a bounded
+  regex match error` and failed. These rules now take a number, or a part of
+  a zone, in one step. A number before a `/` is written the same way, though
+  no line stopped a rule through one: PCRE2 took it in one step by itself
+  (measured with PCRE2 10.42 and 10.50). What the rules match is unchanged:
+  the 1.7.4 rules and the new ones gave the same output, byte for byte, for
+  every file in the repository, for 3,000,000 random lines made of the
+  rules' own words, and for 14,927 lines of 8,697 to 65,536 bytes wherever
+  1.7.4 did not stop a rule, with PCRE2 10.50 with and without its JIT
+  compiler and with PCRE2 10.42 without it. The fortinet interface rule can
+  still be stopped in `profiles test`, as in 1.7.4, when PCRE2 runs with its
+  JIT compiler: by one line of 50,006 bytes or more in which the name after
+  `ssl.` has 50,001 or more characters and ends in 50,000 or more dots or
+  hyphens; that name is left as it was, because the rule finds its end by
+  giving dots and hyphens back. The 14,927 lines try every run without an
+  upper limit in every built-in rule, and none of them stops another rule.
+  The pattern text grows by 2 bytes for the generic profile and so for every
+  profile, and in all by 5 bytes for cisco, 7 for fortinet, 8 for juniper
+  and for arista, 9 for arubacx, 10 for palo-alto and 11 for versa, which
+  counts toward the 262,144-byte limit shared with your own rules.
 
 ### Documentation
 
