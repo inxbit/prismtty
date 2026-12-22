@@ -154,6 +154,9 @@ thread_local! {
     /// rescans.
     pub(super) static DETECTION_PASSES: std::cell::Cell<usize> =
         const { std::cell::Cell::new(0) };
+    /// The length of the sample each of those passes was handed, in order.
+    pub(super) static DETECTION_SAMPLE_LENGTHS: std::cell::RefCell<Vec<usize>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
 pub(super) fn select_profile_names_with_store(
@@ -168,6 +171,8 @@ pub(super) fn select_profile_names_with_store(
     } else {
         #[cfg(test)]
         DETECTION_PASSES.with(|passes| passes.set(passes.get() + 1));
+        #[cfg(test)]
+        DETECTION_SAMPLE_LENGTHS.with(|lengths| lengths.borrow_mut().push(sample.len()));
         let visible_sample = strip_ansi(sample);
         let sample_text = String::from_utf8_lossy(&visible_sample);
         store.detect_profiles(&sample_text)

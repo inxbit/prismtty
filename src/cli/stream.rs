@@ -36,6 +36,18 @@ const AUTO_DETECT_SAMPLE_LIMIT: usize = 64 * 1024;
 /// New output after which startup detection reruns even without a line end or
 /// prompt, the interval the dynamic runtime uses.
 const AUTO_DETECT_BYTE_INTERVAL: usize = 4096;
+/// Sample bytes startup detection may be handed, summed over its passes,
+/// before a line end stops asking for a pass and a prompt asks for one only
+/// every [`AUTO_DETECT_PROMPT_INTERVAL`] bytes. Each pass scans the whole
+/// sample, so a pass per read costs the square of the output. 64 KiB in
+/// 80-byte lines, one line per read, is 27 MB and stays below the budget; one
+/// line end per read spends it within 8 KiB, where it scanned 2 GiB.
+const AUTO_DETECT_SCAN_BUDGET: usize = 32 * 1024 * 1024;
+/// New output after which a prompt-like ending still asks startup detection
+/// for a pass once [`AUTO_DETECT_SCAN_BUDGET`] is spent. Passes that far apart
+/// are handed little more than (64 KiB)^2 / (2 * 512) = 4 MiB of sample in
+/// total: 128 passes at most, on 512, 1024 and so on up to 65,536 bytes.
+const AUTO_DETECT_PROMPT_INTERVAL: usize = 512;
 
 #[derive(Default)]
 struct ChunkFilterState {
@@ -632,6 +644,8 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     );
     let mut detection_sample = first_chunk.bytes().to_vec();
     let mut bytes_since_auto_detect = 0usize;
+    // The sample bytes handed to detection so far, summed over its passes.
+    let mut auto_detect_bytes_scanned = detection_sample.len();
     input_bytes += read;
     let profile_names =
         select_profile_names_with_store(options, session.profile_store(), &detection_sample)?;
@@ -757,12 +771,14 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         if auto_detect_pending && detection_sample.len() < AUTO_DETECT_SAMPLE_LIMIT {
             detection_sample.extend_from_slice(chunk.bytes());
             bytes_since_auto_detect += chunk.bytes().len();
-            if should_rerun_auto_detect(
+            if auto_detect_pass_due(
                 chunk.visible_bytes(),
                 bytes_since_auto_detect,
                 detection_sample.len(),
+                auto_detect_bytes_scanned,
             ) {
                 bytes_since_auto_detect = 0;
+                auto_detect_bytes_scanned += detection_sample.len();
                 let next_profile_names = select_profile_names_with_store(
                     options,
                     session.profile_store(),
@@ -1598,10 +1614,43 @@ fn should_rerun_auto_detect(
     bytes_since_detection >= AUTO_DETECT_BYTE_INTERVAL
         || sample_len >= AUTO_DETECT_SAMPLE_LIMIT
         || visible.iter().any(|byte| matches!(byte, b'\r' | b'\n'))
-        || matches!(
-            visible.trim_ascii_end().last(),
-            Some(b'#' | b'>' | b'$' | b'%')
-        )
+        || ends_like_prompt(visible)
+}
+
+/// Whether the visible bytes of a chunk end like a prompt: in `#`, `>`, `$`
+/// or `%`, with at most ASCII white space after it.
+fn ends_like_prompt(visible: &[u8]) -> bool {
+    matches!(
+        visible.trim_ascii_end().last(),
+        Some(b'#' | b'>' | b'$' | b'%')
+    )
+}
+
+/// Whether startup detection passes over its sample after a chunk, when its
+/// passes so far were handed `bytes_scanned` sample bytes in total. Below
+/// [`AUTO_DETECT_SCAN_BUDGET`] that is [`should_rerun_auto_detect`]. Once the
+/// budget is spent, a line end no longer asks for a pass, so output paced at
+/// one line end per read stops costing a scan of the whole sample per read.
+/// [`AUTO_DETECT_BYTE_INTERVAL`] bytes of new output or a full sample still
+/// do, and so does a prompt-like ending when
+/// [`AUTO_DETECT_PROMPT_INTERVAL`] bytes came since the last pass: some
+/// hosts are known by their prompt alone, a Unix shell only while its prompt
+/// ends the line, so a pass after the command typed there no longer finds it.
+/// A prompt that comes sooner after a pass waits for the next prompt-like
+/// read that far from it, the next [`AUTO_DETECT_BYTE_INTERVAL`] bytes or the
+/// end of the input.
+fn auto_detect_pass_due(
+    visible: &[u8],
+    bytes_since_detection: usize,
+    sample_len: usize,
+    bytes_scanned: usize,
+) -> bool {
+    if bytes_scanned < AUTO_DETECT_SCAN_BUDGET {
+        return should_rerun_auto_detect(visible, bytes_since_detection, sample_len);
+    }
+    // No visible bytes: what asks for a pass whatever the chunk holds.
+    should_rerun_auto_detect(&[], bytes_since_detection, sample_len)
+        || (bytes_since_detection >= AUTO_DETECT_PROMPT_INTERVAL && ends_like_prompt(visible))
 }
 
 fn apply_automatic_profile_switch<W: Write>(
@@ -11491,6 +11540,453 @@ mod tests {
 
         assert_eq!(detection_passes(b"show version\nuptime"), 3);
         assert_eq!(detection_passes(b"show version\nuptime\n"), 3);
+    }
+
+    /// The most sample bytes startup detection may be handed in one run:
+    /// - its budget, less one byte, by the passes before the budget is spent,
+    ///   and the pass that crosses it;
+    /// - after that, the passes on a sample that is not full yet: each comes
+    ///   512 bytes of sample or more after the pass before it, so there are
+    ///   128 at most, the last on less than 64 KiB, the one before it on 512
+    ///   bytes less, and so on;
+    /// - one pass on the full sample or at the end of the input.
+    ///
+    /// A pass is handed at most the sample one byte short of full and the
+    /// chunk that came then. A chunk can be larger than a read: a control
+    /// string carried over reads, 16 KiB at most, comes out with the read
+    /// that ends it.
+    fn startup_detection_scan_bound() -> usize {
+        use super::{
+            AUTO_DETECT_PROMPT_INTERVAL, AUTO_DETECT_SAMPLE_LIMIT, AUTO_DETECT_SCAN_BUDGET,
+            MAX_INCOMPLETE_ESCAPE_BYTES,
+        };
+
+        let largest_pass = AUTO_DETECT_SAMPLE_LIMIT + MAX_INCOMPLETE_ESCAPE_BYTES + 8192;
+        let spaced_passes: usize = (1..=AUTO_DETECT_SAMPLE_LIMIT / AUTO_DETECT_PROMPT_INTERVAL)
+            .map(|pass| pass * AUTO_DETECT_PROMPT_INTERVAL)
+            .sum();
+        AUTO_DETECT_SCAN_BUDGET + largest_pass + spaced_passes + largest_pass
+    }
+
+    // Each pass is handed the whole sample, so output paced at one line end
+    // per read cost a pass per read: 64 KiB sent a byte at a time was 65,536
+    // passes over 2 GiB in total. The passes have a budget of sample bytes.
+    // Below it they run as before. Once it is spent, a line end no longer asks
+    // for a pass: only 4 KiB of new output or a full sample does, and a
+    // prompt-like ending when 512 bytes came since the last pass.
+    #[test]
+    fn startup_auto_detect_scan_budget_bounds_line_end_paced_reads() {
+        use super::{
+            AUTO_DETECT_BYTE_INTERVAL, AUTO_DETECT_PROMPT_INTERVAL, AUTO_DETECT_SAMPLE_LIMIT,
+            AUTO_DETECT_SCAN_BUDGET, auto_detect_pass_due,
+        };
+        assert_eq!(startup_detection_scan_bound(), 37_961_728);
+
+        // The read loop's bookkeeping without the passes themselves: the
+        // sample length at each pass when every read brings `read`, until the
+        // sample is full.
+        let pass_lengths = |read: &[u8]| {
+            let mut lengths = Vec::new();
+            let (mut sample_len, mut since_pass, mut scanned) = (0, 0, 0);
+            while sample_len < AUTO_DETECT_SAMPLE_LIMIT {
+                sample_len += read.len();
+                since_pass += read.len();
+                // The first read always gets a pass.
+                if lengths.is_empty() || auto_detect_pass_due(read, since_pass, sample_len, scanned)
+                {
+                    since_pass = 0;
+                    scanned += sample_len;
+                    lengths.push(sample_len);
+                }
+            }
+            lengths
+        };
+
+        // The costliest reads: one line end each.
+        let lengths = pass_lengths(b"\n");
+        let scanned: usize = lengths.iter().sum();
+        assert!(
+            scanned <= startup_detection_scan_bound(),
+            "{} passes were handed {scanned} bytes",
+            lengths.len()
+        );
+        // A pass per read up to the budget, then one every 4 KiB, the last of
+        // them on the full sample.
+        let per_read = lengths
+            .iter()
+            .zip(1..)
+            .take_while(|&(&length, read)| length == read)
+            .count();
+        assert_eq!(per_read, 8192);
+        assert!(per_read * (per_read - 1) / 2 < AUTO_DETECT_SCAN_BUDGET);
+        assert!(per_read * (per_read + 1) / 2 >= AUTO_DETECT_SCAN_BUDGET);
+        let spaced: Vec<usize> = (1..=14)
+            .map(|pass| per_read + pass * AUTO_DETECT_BYTE_INTERVAL)
+            .collect();
+        assert_eq!(lengths[per_read..], spaced);
+        assert_eq!(lengths.last(), Some(&AUTO_DETECT_SAMPLE_LIMIT));
+        assert_eq!(scanned, 34_103_296);
+
+        // The other reads that ask for a pass each time are bounded the same.
+        for read in [&b"\r"[..], b"#", b"> ", b"x\n", b"\t \n", b"Router1#"] {
+            let lengths = pass_lengths(read);
+            let scanned: usize = lengths.iter().sum();
+            assert!(
+                scanned <= startup_detection_scan_bound(),
+                "{:?}: {} passes were handed {scanned} bytes",
+                String::from_utf8_lossy(read),
+                lengths.len()
+            );
+            assert!(lengths.last() >= Some(&AUTO_DETECT_SAMPLE_LIMIT));
+        }
+
+        // One prompt character per read: a pass per read up to the budget,
+        // then one every 512 bytes, the last of them on the full sample.
+        let lengths = pass_lengths(b"#");
+        let spaced: Vec<usize> = (1..=112)
+            .map(|pass| per_read + pass * AUTO_DETECT_PROMPT_INTERVAL)
+            .collect();
+        assert_eq!(lengths[per_read..], spaced);
+        assert_eq!(lengths.last(), Some(&AUTO_DETECT_SAMPLE_LIMIT));
+        assert_eq!(lengths.iter().sum::<usize>(), 37_715_968);
+
+        // With the budget spent, 4 KiB of new output or a full sample asks
+        // for a pass, and a prompt-like ending when 512 bytes came since the
+        // last pass. A line end alone does not.
+        let spent = AUTO_DETECT_SCAN_BUDGET;
+        assert!(auto_detect_pass_due(b"Router1#\r\n", 10, 100, spent - 1));
+        assert!(!auto_detect_pass_due(b"Router1#\r\n", 10, 100, spent));
+        assert!(!auto_detect_pass_due(
+            b"\n",
+            AUTO_DETECT_BYTE_INTERVAL - 1,
+            100,
+            spent
+        ));
+        assert!(auto_detect_pass_due(
+            b"x",
+            AUTO_DETECT_BYTE_INTERVAL,
+            100,
+            spent
+        ));
+        assert!(auto_detect_pass_due(
+            b"x",
+            1,
+            AUTO_DETECT_SAMPLE_LIMIT,
+            spent
+        ));
+        for prompt in [
+            &b"alice@box:~$ "[..],
+            b"switch#",
+            b"admin@mx1> ",
+            b"%",
+            b"Router1#\r\n",
+        ] {
+            assert!(
+                !auto_detect_pass_due(prompt, AUTO_DETECT_PROMPT_INTERVAL - 1, 100, spent),
+                "{:?}",
+                String::from_utf8_lossy(prompt)
+            );
+            assert!(
+                auto_detect_pass_due(prompt, AUTO_DETECT_PROMPT_INTERVAL, 100, spent),
+                "{:?}",
+                String::from_utf8_lossy(prompt)
+            );
+        }
+        assert!(!auto_detect_pass_due(
+            b"ok\n",
+            AUTO_DETECT_PROMPT_INTERVAL,
+            100,
+            spent
+        ));
+    }
+
+    /// Hands the stream one of `reads` per read.
+    struct OneReadEach<I>(I);
+
+    impl<'a, I: Iterator<Item = &'a [u8]>> Read for OneReadEach<I> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Some(read) = self.0.next() else {
+                return Ok(0);
+            };
+            buffer[..read.len()].copy_from_slice(read);
+            Ok(read.len())
+        }
+    }
+
+    /// Runs `reads`, one per read, through `highlight_stream` as stdin mode
+    /// does, with the profiles of `store`: startup detection on, no dynamic
+    /// runtime. Returns the sample length each detection pass was handed, and
+    /// each profile switch with the number of the read it came in.
+    fn startup_detection_passes<'a>(
+        store: crate::profiles::ProfileStore,
+        reads: impl Iterator<Item = &'a [u8]>,
+    ) -> (Vec<usize>, Vec<(usize, String)>) {
+        use crate::cli::profile_selection::DETECTION_SAMPLE_LENGTHS;
+
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let input = super::InputSource {
+            interactive: false,
+            pty_fd: None,
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            holdback: None,
+        };
+        let session =
+            super::HighlightSession::new(&options, store, false, vec!["generic".to_string()])
+                .expect("session builds");
+        let prepared = super::PreparedSession { session };
+        let trace_file = tempfile::NamedTempFile::new().expect("trace");
+        let trace = super::IoTrace::open(Some(trace_file.path())).expect("trace opens");
+        DETECTION_SAMPLE_LENGTHS.with(|lengths| lengths.borrow_mut().clear());
+
+        super::highlight_stream(
+            OneReadEach(reads),
+            &mut Vec::new(),
+            prepared,
+            input,
+            None,
+            trace,
+            None,
+        )
+        .expect("highlight_stream succeeds");
+
+        let lengths = DETECTION_SAMPLE_LENGTHS.with(|lengths| lengths.borrow().clone());
+        let mut read = 0;
+        let mut switches = Vec::new();
+        let trace_text = std::fs::read_to_string(trace_file.path()).expect("read trace");
+        for line in trace_text.lines() {
+            let mut fields = line.split_whitespace();
+            let _time = fields.next();
+            match fields.next() {
+                Some("OUT") => read += 1,
+                Some("PROFILE") => {
+                    let names: Vec<u8> = fields
+                        .map(|hex| u8::from_str_radix(hex, 16).expect("hex byte"))
+                        .collect();
+                    switches.push((read, String::from_utf8(names).expect("profile names")));
+                }
+                _ => {}
+            }
+        }
+        (lengths, switches)
+    }
+
+    /// A store with one device profile, selected by the banner `LateOS
+    /// Software`. When a pass runs does not depend on the store, and one pass
+    /// over a full sample of letters costs 40 ms with the built-in profiles
+    /// in a test build, where the tests that use this store make hundreds.
+    fn lateos_store() -> crate::profiles::ProfileStore {
+        let mut store = crate::profiles::ProfileStore::default();
+        store.insert_profile("generic".to_string(), Vec::new(), Vec::new(), Vec::new());
+        store.insert_profile(
+            "lateos".to_string(),
+            Vec::new(),
+            vec!["lateos software".to_string()],
+            Vec::new(),
+        );
+        store
+    }
+
+    // The budget must not touch an ordinary session: 64 KiB in 80-byte lines,
+    // one line per read, gets a pass for every line until the sample is full,
+    // 27 MB in total.
+    #[test]
+    fn line_paced_output_of_80_byte_lines_keeps_a_pass_for_every_line() {
+        let line =
+            b"the quick brown fox jumps over the lazy dog and then runs on to the line end ok\n";
+        assert_eq!(line.len(), 80);
+
+        let (lengths, switches) =
+            startup_detection_passes(lateos_store(), std::iter::repeat_n(&line[..], 1000));
+
+        let every_line: Vec<usize> = (1..=820).map(|read| read * 80).collect();
+        assert_eq!(lengths, every_line);
+        assert_eq!(lengths.iter().sum::<usize>(), 26_928_800);
+        assert!(switches.is_empty(), "{switches:?}");
+    }
+
+    /// The banner that selects the device profile of [`lateos_store`], on a
+    /// line of its own.
+    const LATE_BANNER: &[u8] = b"\r\nLateOS Software\r\n";
+
+    /// Reads that spend the scan budget on a sample of 58 KiB: 56 KiB in
+    /// seven reads of `fill`, then a thousand line ends, one per read. The
+    /// pass for the 579th of them spends it.
+    fn reads_spending_the_scan_budget(fill: &[u8; 8192]) -> Vec<&[u8]> {
+        let mut reads = vec![&fill[..]; 7];
+        reads.extend(std::iter::repeat_n(&b"\n"[..], 1000));
+        reads
+    }
+
+    // A device that announces itself late, after the budget is spent, is still
+    // recognized: by the pass that 4 KiB of new output gets.
+    #[test]
+    fn banner_after_the_scan_budget_is_spent_selects_its_profile_within_4_kib() {
+        use super::AUTO_DETECT_BYTE_INTERVAL;
+
+        let mut reads = reads_spending_the_scan_budget(&[b'a'; 8192]);
+        reads.push(LATE_BANNER);
+        let banner_read = reads.len();
+        reads.extend(std::iter::repeat_n(&b"ok\n"[..], 2000));
+        let sample_len_at =
+            |read: usize| -> usize { reads[..read].iter().map(|bytes| bytes.len()).sum() };
+
+        let (lengths, switches) = startup_detection_passes(lateos_store(), reads.iter().copied());
+
+        let scanned: usize = lengths.iter().sum();
+        assert!(
+            scanned <= startup_detection_scan_bound(),
+            "{} passes were handed {scanned} bytes",
+            lengths.len()
+        );
+        let [(switch_read, profiles)] = &switches[..] else {
+            panic!("{switches:?}");
+        };
+        assert_eq!(profiles, "generic, lateos");
+        assert!(
+            sample_len_at(*switch_read) <= sample_len_at(banner_read) + AUTO_DETECT_BYTE_INTERVAL,
+            "banner in read {banner_read}, selected in read {switch_read}"
+        );
+    }
+
+    // The same when less than 4 KiB of the sample is left after the banner:
+    // the pass on the full sample selects the profile, not the end of input.
+    #[test]
+    fn banner_after_the_scan_budget_is_spent_selects_its_profile_on_the_full_sample() {
+        use super::AUTO_DETECT_SAMPLE_LIMIT;
+
+        let mut reads = reads_spending_the_scan_budget(&[b'a'; 8192]);
+        // 4 KiB of new output: the last spaced pass before the banner.
+        reads.push(&[b'a'; 4096]);
+        reads.push(LATE_BANNER);
+        reads.extend([&[b'a'; 1000][..]; 4]);
+        let full_read = reads.len();
+        reads.extend(std::iter::repeat_n(&b"ok\n"[..], 50));
+        let sample_len_at =
+            |read: usize| -> usize { reads[..read].iter().map(|bytes| bytes.len()).sum() };
+        assert!(sample_len_at(full_read - 1) < AUTO_DETECT_SAMPLE_LIMIT);
+        assert!(sample_len_at(full_read) >= AUTO_DETECT_SAMPLE_LIMIT);
+
+        let (lengths, switches) = startup_detection_passes(lateos_store(), reads.iter().copied());
+
+        let scanned: usize = lengths.iter().sum();
+        assert!(
+            scanned <= startup_detection_scan_bound(),
+            "{} passes were handed {scanned} bytes",
+            lengths.len()
+        );
+        let [(switch_read, profiles)] = &switches[..] else {
+            panic!("{switches:?}");
+        };
+        assert_eq!(profiles, "generic, lateos");
+        assert!(
+            *switch_read <= full_read,
+            "sample full in read {full_read}, selected in read {switch_read}"
+        );
+    }
+
+    // The first read's pass is handed its bytes like any other, so they count
+    // toward the budget: after a first read of 8 KiB, one line end per read
+    // spends it with the pass on 11,585 bytes. Left out, they would buy one
+    // pass more.
+    #[test]
+    fn first_read_counts_toward_the_scan_budget() {
+        use super::AUTO_DETECT_SCAN_BUDGET;
+
+        let mut reads = vec![&[b'a'; 8192][..]];
+        reads.extend(std::iter::repeat_n(&b"\n"[..], 3400));
+
+        let (lengths, _switches) = startup_detection_passes(lateos_store(), reads.iter().copied());
+
+        // The first read, a pass per line end until the budget is spent, and
+        // the end of the input.
+        let mut expected: Vec<usize> = (8192..=11_585).collect();
+        expected.push(8192 + 3400);
+        assert_eq!(lengths, expected);
+        let line_end_passes: usize = (8193..=11_585).sum();
+        assert!(line_end_passes < AUTO_DETECT_SCAN_BUDGET);
+        assert!(8192 + line_end_passes >= AUTO_DETECT_SCAN_BUDGET);
+    }
+
+    /// A session with the built-in profiles whose first sign of its host is
+    /// the prompt in the first read of `login`, shown after the scan budget
+    /// is spent and a screen of short lines. Returns the number of the read
+    /// that holds the prompt and each profile switch with the number of its
+    /// read.
+    fn prompt_after_the_scan_budget_is_spent(
+        login: &[&'static [u8]],
+    ) -> (usize, Vec<(usize, String)>) {
+        use super::{
+            AUTO_DETECT_BYTE_INTERVAL, AUTO_DETECT_PROMPT_INTERVAL, AUTO_DETECT_SCAN_BUDGET,
+        };
+
+        // Color changes: detection takes them out before it searches, so a
+        // pass with the built-in profiles costs 3 ms in a test build, where
+        // one over as many letters costs 35 ms.
+        let fill: [u8; 8192] = std::array::from_fn(|at| b"\x1b[0m"[at % 4]);
+        let mut reads = reads_spending_the_scan_budget(&fill);
+        reads.extend(std::iter::repeat_n(&b"eth0 rx 1024 tx 512\n"[..], 40));
+        let prompt_read = reads.len() + 1;
+        reads.extend(login);
+        reads.extend(std::iter::repeat_n(&b"some line of text here\r\n"[..], 400));
+        let sample_len_at =
+            |read: usize| -> usize { reads[..read].iter().map(|bytes| bytes.len()).sum() };
+
+        let (lengths, switches) = startup_detection_passes(
+            crate::profiles::ProfileStore::builtin(),
+            reads.iter().copied(),
+        );
+
+        // The passes before the prompt spent the budget, and the prompt came
+        // 512 bytes or more after the last of them, and less than the 4 KiB
+        // that get a pass anyway.
+        let before_prompt: Vec<usize> = lengths
+            .iter()
+            .copied()
+            .take_while(|&length| length < sample_len_at(prompt_read))
+            .collect();
+        assert!(before_prompt.iter().sum::<usize>() >= AUTO_DETECT_SCAN_BUDGET);
+        let since_pass = sample_len_at(prompt_read) - before_prompt.last().expect("a pass");
+        assert!(
+            (AUTO_DETECT_PROMPT_INTERVAL..AUTO_DETECT_BYTE_INTERVAL).contains(&since_pass),
+            "{since_pass}"
+        );
+        (prompt_read, switches)
+    }
+
+    // A Unix host that shows no distribution name is known by its shell
+    // prompt alone, and only while the prompt ends its line: once a command
+    // is typed after it, no later pass finds it. So a prompt-like ending
+    // still asks for a pass when the budget is spent, and the host is
+    // recognized at its prompt as before.
+    #[test]
+    fn unix_prompt_after_the_scan_budget_is_spent_selects_its_profile_at_the_prompt() {
+        let (prompt_read, switches) = prompt_after_the_scan_budget_is_spent(&[
+            b"\r\nalice@box:~$ ",
+            b"ls\r\n",
+            b"notes.txt  todo.txt\r\n",
+            b"alice@box:~$ ",
+            b"cat notes.txt\r\n",
+        ]);
+
+        assert_eq!(switches, [(prompt_read, "generic, linux-unix".to_string())]);
+    }
+
+    // The same for a device known by its prompt.
+    #[test]
+    fn cisco_prompt_after_the_scan_budget_is_spent_selects_its_profile_at_the_prompt() {
+        let (prompt_read, switches) = prompt_after_the_scan_budget_is_spent(&[
+            b"\r\nswitch#",
+            b"show clock\r\n",
+            b"12:00:00.000 UTC Mon Dec 21 2026\r\nswitch#",
+        ]);
+
+        assert_eq!(switches, [(prompt_read, "generic, cisco".to_string())]);
     }
 }
 

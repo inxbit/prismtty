@@ -140,6 +140,37 @@ All notable changes to PrismTTY are documented here.
   until something sends SIGCONT. And on macOS the handler that stays after a
   session (see 1.6.6) makes no exception: a stop signal that arrives as the
   session ends can still stop PrismTTY until something sends SIGCONT.
+- Output that arrives in many small pieces with a line end in each could
+  keep a processor core busy while PrismTTY was still looking for the device
+  type. Until a profile other than `generic` is selected, PrismTTY keeps up
+  to 64 KiB of the output and searches all of it again for a banner or a
+  prompt. Since 1.3.0 it did so at every read that held a line end or ended
+  in `#`, `>`, `$` or `%`, and every 4 KiB; before 1.3.0, at every read. So
+  the work grew with the square of the output: 64 KiB sent as one line end
+  per write, 3 ms apart, cost 122 to 163 s of processor time in two
+  measurements, where the same input with `--profile generic` cost 2 to
+  3 s. A device, or any program whose output PrismTTY reads, chooses how
+  its output is cut up. This applied to piped input (`cmd | prismtty`), to
+  a wrapped command with `--no-dynamic-profile`, and to a wrapped command
+  whose input is not a terminal. The default interactive session was not
+  affected, and memory did not grow. These searches now have a budget of
+  32 MiB of searched output in one run. Until it is used up nothing
+  changes, and ordinary output does not use it up: 64 KiB in 80-byte lines,
+  one line per read, needs 27 MB. After that PrismTTY searches only after
+  each 4 KiB of new output, at output that ends like a prompt (in `#`, `>`,
+  `$` or `%`) when 512 bytes or more came since the last search, when the
+  64 KiB are full, and at the end of the input. A line end no longer starts
+  a search then. The same input now costs 6 s. What a user may notice: in
+  output of short lines that arrive one at a time (lines of 20 bytes use
+  the budget up after about 36 KiB), a device that shows itself only after
+  that is recognized at its prompt as before, except when the prompt comes
+  less than 512 bytes after a search. Then a device whose prompt line still
+  shows it after a command is typed (a Cisco, Junos or FortiOS prompt does)
+  is recognized within 4 KiB of output. A Unix host that is known by its
+  shell prompt alone is recognized at the next prompt that comes 512 bytes
+  or more after a search; when no such prompt comes before the 64 KiB are
+  full, it keeps the `generic` profile for that run. A banner that no
+  prompt follows is recognized up to 4 KiB of output later than before.
 
 ### Documentation
 
