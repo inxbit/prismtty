@@ -4,6 +4,12 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Documentation
+
+- README.md now carries the warning that README.crates.md and the `--help`
+  text already had: do not use `--local-echo` at hidden prompts, because it
+  echoes the secrets typed there.
+
 ### Release and QA
 
 - Five job-control tests failed now and then on a loaded Mac, in 1 to 6 of
