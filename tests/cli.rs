@@ -1072,6 +1072,171 @@ fn wrapped_command_reads_piped_stdin() {
     );
 }
 
+/// A stand-in for a program that asks on its terminal, as a password or a
+/// yes/no prompt does. It opens /dev/tty and, `count` times, writes its
+/// question, reads, and says what the read returned. The `flush` variant
+/// switches the echo off with TCSAFLUSH before each read, the order of calls
+/// of readpassphrase(3) and of getpass routines; no such routine is called.
+/// It flushes once an end of input waits, so the flush always removes one
+/// and the read needs one given later.
+/// The `plain` variant then says how many ends of input were left waiting.
+/// The `raw` variant waits two seconds for a key in raw mode instead. The
+/// alarm ends the stand-in if the test stopped without ending it.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+const TERMINAL_PROMPT: &str = r#"import os
+import select
+import signal
+import sys
+import termios
+import time
+
+signal.alarm(60)
+variant, count = sys.argv[1], int(sys.argv[2])
+tty = os.open('/dev/tty', os.O_RDWR)
+saved = termios.tcgetattr(tty)
+
+if variant == 'raw':
+    raw = termios.tcgetattr(tty)
+    raw[3] &= ~(termios.ICANON | termios.ECHO)
+    raw[6][termios.VMIN] = 1
+    raw[6][termios.VTIME] = 0
+    termios.tcsetattr(tty, termios.TCSAFLUSH, raw)
+    os.write(tty, b'waiting for a key\n')
+    data = os.read(tty, 100) if select.select([tty], [], [], 2.0)[0] else b''
+    termios.tcsetattr(tty, termios.TCSAFLUSH, saved)
+    os.write(tty, b'raw read got %r\n' % data)
+    sys.exit(0)
+
+for n in range(count):
+    os.write(tty, b'Password %d: ' % n)
+    if variant == 'flush':
+        select.select([tty], [], [], 5.0)
+        quiet = termios.tcgetattr(tty)
+        quiet[3] &= ~termios.ECHO
+        termios.tcsetattr(tty, termios.TCSAFLUSH, quiet)
+    data = os.read(tty, 100)
+    if variant == 'flush':
+        termios.tcsetattr(tty, termios.TCSAFLUSH, saved)
+    os.write(tty, b'\nread %d returned %d bytes\n' % (n, len(data)))
+
+if variant == 'plain':
+    # Wait for the next end of input, leave time for a surplus one, then
+    # count what is waiting: a read with nothing waiting would block.
+    select.select([tty], [], [], 5.0)
+    time.sleep(1.5)
+    os.set_blocking(tty, False)
+    waiting = 0
+    while waiting < 10:
+        try:
+            if os.read(tty, 100):
+                break
+        except BlockingIOError:
+            break
+        waiting += 1
+    os.write(tty, b'left waiting: %d\n' % waiting)
+"#;
+
+/// Runs [`TERMINAL_PROMPT`] under `ptty` with /dev/null on stdin and its
+/// output in a pipe. A run that does not end is killed after the time limit,
+/// and its output so far is returned with the status of the kill.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminal_prompt_without_a_terminal_on_stdin(
+    variant: &str,
+    count: usize,
+) -> std::process::Output {
+    let work = tempfile::tempdir().expect("work directory");
+    for directory in ["home", "xdg", "runtime"] {
+        fs::create_dir(work.path().join(directory)).expect("private directory");
+    }
+    let config = work.path().join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("empty config");
+    let script = work.path().join("prompt.py");
+    fs::write(&script, TERMINAL_PROMPT).expect("stand-in");
+    Command::new("sh")
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", work.path().join("home"))
+        .env("XDG_CONFIG_HOME", work.path().join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", work.path().join("runtime"))
+        .args(["-c", "exec \"$@\" </dev/null", "sh"])
+        .arg(assert_cmd::cargo::cargo_bin("ptty"))
+        .arg("--config")
+        .arg(&config)
+        .args(["python3", "-I"])
+        .arg(&script)
+        .arg(variant)
+        .arg(count.to_string())
+        .timeout(Duration::from_secs(15))
+        .output()
+        .expect("ptty runs")
+}
+
+// With no terminal on stdin nothing can answer a question the command asks
+// on its terminal, so every read there gets the end of input. Prompt code
+// flushes the terminal's input before it reads, which used to remove the one
+// end of input queued at the start: the command then waited forever.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminal_prompt_that_flushes_first_gets_end_of_input_when_stdin_is_not_a_terminal() {
+    let output = terminal_prompt_without_a_terminal_on_stdin("flush", 3);
+    let stdout = strip_csi(&output.stdout);
+    assert!(
+        output.status.success(),
+        "a prompt that flushes the terminal before it reads did not end: {output:?}"
+    );
+    for n in 0..3 {
+        assert!(
+            stdout.contains(&format!("read {n} returned 0 bytes")),
+            "prompt {n} did not get the end of input: {stdout:?}"
+        );
+    }
+    assert!(
+        !stdout.contains("^D") && !stdout.contains(['\u{4}', '\u{8}']),
+        "an end of input showed up in the output: {stdout:?}"
+    );
+}
+
+// A reader that does not flush gets one end of input for each read, and no
+// second one is queued behind the one that waits for the next read. None of
+// them shows up in the output: macOS echoes an end of input as `^D`.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminal_reads_get_one_end_of_input_each_when_stdin_is_not_a_terminal() {
+    let output = terminal_prompt_without_a_terminal_on_stdin("plain", 3);
+    let stdout = strip_csi(&output.stdout);
+    assert!(
+        output.status.success(),
+        "a later read of the terminal did not end: {output:?}"
+    );
+    for n in 0..3 {
+        assert!(
+            stdout.contains(&format!("read {n} returned 0 bytes")),
+            "read {n} did not get the end of input: {stdout:?}"
+        );
+    }
+    assert!(
+        stdout.contains("left waiting: 1"),
+        "not exactly one end of input waits for the next read: {stdout:?}"
+    );
+    assert!(
+        !stdout.contains("^D") && !stdout.contains(['\u{4}', '\u{8}']),
+        "an end of input showed up in the output: {stdout:?}"
+    );
+}
+
+// In raw mode an end of input is a key, so a program that waits for a key
+// there (a pager, an editor) gets nothing from prismtty.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminal_in_raw_mode_gets_no_key_when_stdin_is_not_a_terminal() {
+    let output = terminal_prompt_without_a_terminal_on_stdin("raw", 1);
+    let stdout = strip_csi(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("raw read got b''"),
+        "a raw-mode reader of the terminal got a key nobody typed: {output:?}"
+    );
+}
+
 // A script whose interpreter is itself a script with a missing interpreter
 // passes the `#!` check and only fails in execve. The spawn must still report
 // it, with the shell's 127, instead of the child aborting.

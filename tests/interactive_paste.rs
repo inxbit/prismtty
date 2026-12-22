@@ -2299,3 +2299,140 @@ fn local_echo_shows_enter_and_text_pasted_after_a_csi_start() {
         );
     }
 }
+
+/// Starts `program` with `args` on a new terminal, in an environment of its
+/// own under `scratch`: home, config folder and runtime folder.
+fn start_on_a_terminal_of_its_own(
+    scratch: &Path,
+    program: &str,
+    args: &[&str],
+) -> (PtySession, Box<dyn Write + Send>) {
+    let runtime = scratch.join("runtime");
+    std::fs::create_dir(&runtime).expect("runtime dir");
+    std::fs::set_permissions(
+        &runtime,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("runtime dir mode");
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty");
+    let mut builder = CommandBuilder::new(program);
+    builder.env_clear();
+    builder.env("PATH", "/usr/bin:/bin");
+    builder.env("TERM", "xterm-256color");
+    builder.env("HOME", scratch);
+    builder.env("XDG_CONFIG_HOME", scratch);
+    builder.env("PRISMTTY_RUNTIME_DIR", &runtime);
+    builder.args(args);
+    let child = pair.slave.spawn_command(builder).expect("spawn");
+    drop(pair.slave);
+    let writer = pair.master.take_writer().expect("take writer");
+    (PtySession::new(child, &*pair.master), writer)
+}
+
+// `ptty cmd </dev/null` run from a terminal: nothing forwards keys to the
+// command, so a prompt it puts on its terminal gets the end of input, also
+// when it flushed the terminal's input before it read, as prompt code does
+// (the stand-in makes the calls of readpassphrase(3) in their order; no
+// password routine is called). The session used to wait there forever.
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn terminal_prompt_gets_end_of_input_on_a_terminal_when_stdin_is_redirected() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let config = scratch.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("config");
+    let prompt = scratch.path().join("prompt.py");
+    std::fs::write(
+        &prompt,
+        "import os, signal, termios\n\
+         signal.alarm(60)\n\
+         tty = os.open('/dev/tty', os.O_RDWR)\n\
+         os.write(tty, b'Password: ')\n\
+         quiet = termios.tcgetattr(tty)\n\
+         quiet[3] &= ~termios.ECHO\n\
+         termios.tcsetattr(tty, termios.TCSAFLUSH, quiet)\n\
+         data = os.read(tty, 100)\n\
+         os.write(tty, b'\\nread returned %d bytes\\n' % len(data))\n",
+    )
+    .expect("stand-in");
+    let (mut session, _writer) = start_on_a_terminal_of_its_own(
+        scratch.path(),
+        "sh",
+        &[
+            "-c",
+            "exec \"$@\" </dev/null",
+            "sh",
+            env!("CARGO_BIN_EXE_ptty"),
+            "--config",
+            config.to_str().expect("UTF-8 path"),
+            "python3",
+            "-I",
+            prompt.to_str().expect("UTF-8 path"),
+        ],
+    );
+    let output = session.output_at_exit("a prompt that flushes the terminal before it reads");
+    let visible = visible_output(&output);
+    assert!(
+        visible.contains("read returned 0 bytes"),
+        "the prompt did not get the end of input: {visible:?}"
+    );
+    assert!(
+        !visible.contains("^D") && !visible.contains(['\u{4}', '\u{8}']),
+        "an end of input showed up on the terminal: {visible:?}"
+    );
+}
+
+// With a terminal on stdin the keys typed there are the command's input: a
+// read of its terminal waits for them and gets no end of input meanwhile.
+#[test]
+fn terminal_read_waits_for_typed_input_in_an_interactive_session() {
+    let scratch = tempfile::tempdir().expect("scratch");
+    let config = scratch.path().join("empty.yml");
+    std::fs::write(&config, "rules: []\n").expect("config");
+    let (session, mut writer) = start_on_a_terminal_of_its_own(
+        scratch.path(),
+        env!("CARGO_BIN_EXE_ptty"),
+        &[
+            "--config",
+            config.to_str().expect("UTF-8 path"),
+            "sh",
+            "-c",
+            "printf 'Continue? '; IFS= read -r answer </dev/tty; \
+             printf 'answer=[%s] status=%s\\n' \"$answer\" \"$?\"",
+        ],
+    );
+    let asked = session.capture().wait_until(Duration::from_secs(5), |out| {
+        visible_output(out).contains("Continue? ")
+    });
+    assert!(
+        visible_output(&asked).contains("Continue? "),
+        "the command did not ask: {:?}",
+        visible_output(&asked)
+    );
+    let waiting = session
+        .capture()
+        .wait_until(Duration::from_millis(1500), |out| {
+            visible_output(out).contains("answer=")
+        });
+    assert!(
+        !visible_output(&waiting).contains("answer="),
+        "the read ended before anything was typed: {:?}",
+        visible_output(&waiting)
+    );
+    writer.write_all(b"yes\r").expect("type the answer");
+    writer.flush().expect("flush the answer");
+    let answered = session.capture().wait_until(Duration::from_secs(5), |out| {
+        visible_output(out).contains("answer=[yes] status=0")
+    });
+    assert!(
+        visible_output(&answered).contains("answer=[yes] status=0"),
+        "the typed answer did not reach the command: {:?}",
+        visible_output(&answered)
+    );
+}

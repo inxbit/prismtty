@@ -372,7 +372,20 @@ A wrapped command runs in the current directory. Descriptors above 2 that the
 caller passes (`ptty cmd 3<file`, `ptty diff <(a) <(b)`) reach the command as
 they would without the wrapper. When stdin is not a terminal (a script, a CI
 job, or `ptty make < /dev/null`), the command reads that stdin directly while
-its output still goes through the PTY and is highlighted. If the
+its output still goes through the PTY and is highlighted. No keys are
+forwarded then, so a command that reads its terminal instead of stdin, such as
+a prompt that opens `/dev/tty`, gets the end of input there, each time it
+reads and also after it flushed the terminal's input. A prompt that accepts an
+empty answer goes on with it: a default is taken, and a new passphrase or
+password is set empty. A prompt that asks again on an empty answer gets an
+empty answer each time: one that never gives up asks without end and fills the
+output, until the session is ended. A program that reads single keys in raw
+mode cannot be given the end of input. One that stays in raw mode, such as a
+pager, waits until the session is ended. One that switches to raw mode for
+each key, such as `read -n 1` in bash, can read a stray control character
+(Ctrl-D on macOS) at each such read instead of waiting. On macOS, leaving raw
+mode can put a `^D` into the output: when the program reads its terminal soon
+after, and rarely when it does not. If the
 command cannot be found or run, PrismTTY exits with 127 or 126, as a shell does;
 otherwise it exits with the command's own status. When the output goes to a
 regular file (`ptty make > build.log`), or to a pipe while stdin is not a
@@ -394,6 +407,8 @@ While the command's exit has not been reported, it waits up to 20 milliseconds
 between such reads.
 After a revoke, a typed Ctrl-C may not signal the command; ending signals sent
 to PrismTTY still use the signal-forwarding behavior described below.
+When stdin is not a terminal, a command that is still running after it revoked
+its terminal no longer gets the end of input there.
 
 A command killed by a signal is reported as 128 plus the signal number, as a
 shell does, with one exception: when SIGINT (Ctrl-C) kills the command,
