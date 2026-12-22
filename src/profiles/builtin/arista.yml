@@ -17,8 +17,12 @@ profile:
     startup_prompt: arista_host_marker
     runtime_prompt: arista_host_marker
 rules:
+  # Each number takes its digits all at once (`++`): what follows a number
+  # cannot start with a digit, so giving one back never matches. Given back
+  # one at a time, a number of 20,000 digits or more used up the match limit
+  # when the rule got the whole line at once.
   - description: Arista interface
-    regex: '(?i)\b(Ethernet|Et|Management|Ma|Port-Channel|Po|Vlan|Loopback|Lo)\d+(/\d+){0,2}(\.\d+)?\b'
+    regex: '(?i)\b(Ethernet|Et|Management|Ma|Port-Channel|Po|Vlan|Loopback|Lo)\d++(/\d++){0,2}(\.\d++)?\b'
     color: f#0099ff
   - description: MLAG
     regex: '(?i)\b(mlag|peer-link|peer-address|reload-delay)\b'

@@ -19,9 +19,15 @@ rules:
   - description: PAN-OS prompt
     regex: '(?m)^[A-Za-z0-9_.-]+@[^>#\r\n]+[>#]'
     color: f#00bfff
+  # In this rule and the next, a number takes its digits all at once (`++`,
+  # `*+`): what follows it cannot start with a digit, so giving one back
+  # never matches. Given back one at a time, a number of 33,400 digits or
+  # more used up the match limit when the rule got the whole line at once.
+  # The number before `/` did not: PCRE2 takes it whole by itself. Its `++`
+  # is there so that the rule does not depend on that.
   - description: PAN-OS interface
-    regex: '(?i)\b(ethernet\d+/\d+(\.\d+)?|ae\d+(\.\d+)?|tunnel\.\d+|loopback\.\d+)\b'
+    regex: '(?i)\b(ethernet\d++/\d++(\.\d++)?|ae\d++(\.\d++)?|tunnel\.\d++|loopback\.\d++)\b'
     color: f#0099ff
   - description: PAN-OS terms
-    regex: '(?i)\b(vsys\d*|security-policy|nat-policy|globalprotect|wildfire|threat|url-filtering|ha\d?|panorama)\b'
+    regex: '(?i)\b(vsys\d*+|security-policy|nat-policy|globalprotect|wildfire|threat|url-filtering|ha\d?|panorama)\b'
     color: f#ff00ff

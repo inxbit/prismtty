@@ -1205,6 +1205,277 @@ fn generic_profile_ipv6_rule_stays_on_after_a_line_with_a_long_zone() {
     }
 }
 
+// Ten built-in rules gave a long run of digits, or of the characters of an
+// IPv6 zone, back one character at a time. A session hands a rule at most
+// 16,380 bytes of one number or zone at once (the most a review could make
+// it hand over), too little for that to matter by 255 characters, but a
+// caller that hands over more at once lost the rule to one
+// line: of 16,650 bytes or more for the IPv6 address rule without JIT, and
+// of 20,003 to 50,007 bytes or more for the others, some of them only with
+// JIT.
+// Each line is a start, one character 60,000 times, and an end that cannot
+// follow the run.
+#[test]
+fn builtin_rules_stay_on_after_a_line_with_one_long_run() {
+    // Built from parts: the privacy scan refuses a scoped address literal.
+    let zone = format!("{}%", "fe80::1");
+    let second_part = format!("{zone}a-");
+    type LongLine<'a> = (&'a str, &'a str, &'a str);
+    let cases: [(&str, &[LongLine]); 8] = [
+        ("generic", &[(&zone, "a", ":"), (&second_part, "a", ":")]),
+        (
+            "cisco",
+            &[("Gi", "1", "."), ("Gi", "1", "x"), ("Gi1.", "1", "x")],
+        ),
+        (
+            "juniper",
+            &[
+                ("ge-", "1", "x"),
+                ("ge-1/", "1", "x"),
+                ("ge-1/1/", "1", "."),
+                ("irb.", "1", "."),
+                ("ae", "1", "."),
+                ("ae1.", "1", "x"),
+            ],
+        ),
+        (
+            "fortinet",
+            &[
+                ("port", "1", "x"),
+                ("wan", "1", "x"),
+                ("mgmt", "1", "x"),
+                ("agg", "1", "x"),
+                ("npu", "1", "x"),
+            ],
+        ),
+        (
+            "arista",
+            &[("Et", "1", "x"), ("Et1/", "1", "x"), ("Et1.", "1", "x")],
+        ),
+        (
+            "palo-alto",
+            &[
+                ("ethernet", "1", "x"),
+                ("ethernet1/", "1", "x"),
+                ("ethernet1/1.", "1", "x"),
+                ("ae", "1", "x"),
+                ("ae1.", "1", "x"),
+                ("tunnel.", "1", "x"),
+                ("loopback.", "1", "x"),
+                ("vsys", "1", "x"),
+            ],
+        ),
+        (
+            "arubacx",
+            &[
+                ("", "1", "x"),
+                ("1/", "1", "x"),
+                ("1/1/", "1", "x"),
+                ("lag", "1", "x"),
+                ("vlan", "1", "x"),
+                ("loopback", "1", "x"),
+                ("lag1.", "1", "x"),
+            ],
+        ),
+        (
+            "versa",
+            &[
+                ("vni-", "1", "x"),
+                ("vni-", "1", "/x"),
+                ("tvi-", "1", "x"),
+                ("tvi-1/", "1", "x"),
+                ("vni-1/", "1", "x"),
+                ("ptvi-", "1", "x"),
+                ("ptvi-1.", "1", "x"),
+            ],
+        ),
+    ];
+    let store = ProfileStore::builtin();
+    let mut failures = Vec::new();
+    for (profile, lines) in cases {
+        let stock = PrismConfig::from_profiles(&store, &[profile]).expect("profile loads");
+        let mut no_jit = stock.clone();
+        for rule in &mut no_jit.rules {
+            rule.regex = format!("(*NO_JIT){}", rule.regex);
+        }
+        for (mode, config) in [("without JIT", no_jit), ("with JIT", stock)] {
+            let highlighter = Highlighter::from_config(config).expect("rules compile");
+            for (start, repeated, end) in lines {
+                let line = format!("{start}{}{end}\n", repeated.repeat(60_000));
+                if let Err(error) = highlighter.try_highlight_bytes(line.as_bytes()) {
+                    failures.push(format!(
+                        "{profile} {mode}, {start:?} + 60,000 x {repeated:?} + {end:?}: rule {:?}: {}",
+                        error.description, error.message
+                    ));
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// The built-in rules that got possessive runs must color what they colored
+// in 1.7.4. Each line stands next to what the 1.7.4 release colored on it,
+// the colored spans between `[` and `]`. Most lines need the rule to give a
+// whole part back (a `/N` part, a unit, a part of a zone, a dot or hyphen at
+// the end of a name) or to refuse the name, which is what a possessive
+// quantifier in the wrong place breaks. The lines with a name that lacks one
+// of its numbers hold that the number is required (`++`, not `*+`). `~`
+// stands for `%`: the privacy scan refuses a scoped address literal.
+#[test]
+fn builtin_rules_color_the_same_spans_as_1_7_4() {
+    const CYAN: &str = "\x1b[38;2;0;255;255m";
+    const BLUE: &str = "\x1b[38;2;0;153;255m";
+    const MAGENTA: &str = "\x1b[38;2;255;0;255m";
+    type Lines<'a> = &'a [(&'a str, &'a str)];
+    let cases: [(&str, &str, Lines); 10] = [
+        (
+            "generic",
+            CYAN,
+            &[
+                ("::~2-1/", "[::~2]-1/"),
+                ("fe80::1~eth0.", "[fe80::1~eth0]."),
+                ("fe80::1~a.b-c_d/64", "[fe80::1~a.b-c_d/64]"),
+                ("fe80::1~a.b:", "[fe80::1]~a.b:"),
+                ("fe80::1~a_b/", "[fe80::1~a]_b/"),
+                ("::1~", "[::1]~"),
+            ],
+        ),
+        (
+            "cisco",
+            BLUE,
+            &[
+                ("Gi0/1.5", "[Gi0/1.5]"),
+                ("Gi12/34.56,", "[Gi12/34.56],"),
+                ("Te1/1/1/1", "[Te1/1/1/1]"),
+                ("Gi1.5.", "Gi1.5."),
+                ("Gi1/2/3/4/5", "Gi1/2/3/4/5"),
+                ("Gi1/2x", "Gi1/2x"),
+                ("Gi/1", "Gi/1"),
+            ],
+        ),
+        (
+            "juniper",
+            BLUE,
+            &[
+                ("ge-0/0/1.0", "[ge-0/0/1.0]"),
+                ("xe-1/2/3:", "[xe-1/2/3]:"),
+                ("ae1.5/", "ae1.5/"),
+                ("irb.100x", "irb.100x"),
+                ("lo0.0 irb.100 reth1.5", "[lo0.0] [irb.100] [reth1.5]"),
+                ("ge-1//1", "ge-1//1"),
+                ("irb.x", "irb.x"),
+            ],
+        ),
+        (
+            "fortinet",
+            BLUE,
+            &[
+                ("ssl.root.", "[ssl.root]."),
+                ("ssl.a-.b- x", "[ssl.a-.b]- x"),
+                ("ssl.-", "ssl.-"),
+                ("mgmt1x", "mgmt1x"),
+                ("mgmt12.", "[mgmt12]."),
+                (
+                    "port1 wan2 mgmt agg10 npu0",
+                    "[port1] [wan2] [mgmt] [agg10] [npu0]",
+                ),
+                ("port", "port"),
+            ],
+        ),
+        (
+            "arista",
+            BLUE,
+            &[
+                ("Et1/2/3x", "[Et1/2]/3x"),
+                ("Et1/2/3.4x", "[Et1/2/3].4x"),
+                ("Et1.5x", "[Et1].5x"),
+                ("Et1x", "Et1x"),
+                ("Ma1/1.", "[Ma1/1]."),
+                ("Et1/2/3/4", "[Et1/2/3]/4"),
+                ("Et1.2.3", "[Et1.2].3"),
+                ("Et1/x", "[Et1]/x"),
+            ],
+        ),
+        (
+            "palo-alto",
+            BLUE,
+            &[
+                ("ethernet1/1.5x", "[ethernet1/1].5x"),
+                ("ae1.5x", "[ae1].5x"),
+                ("tunnel.1x", "tunnel.1x"),
+                ("loopback.10", "[loopback.10]"),
+                ("ethernet1/2/3", "[ethernet1/2]/3"),
+                ("ae1.2.3", "[ae1.2].3"),
+                ("tunnel.x", "tunnel.x"),
+                ("ethernet/1", "ethernet/1"),
+            ],
+        ),
+        (
+            "palo-alto",
+            MAGENTA,
+            &[
+                ("vsys1x", "vsys1x"),
+                ("vsys1 vsys ha1 ha12", "[vsys1] [vsys] [ha1] ha12"),
+            ],
+        ),
+        (
+            "arubacx",
+            BLUE,
+            &[
+                ("lag1.5x", "[lag1].5x"),
+                ("1/1/1.2x", "[1/1/1].2x"),
+                ("mgmt.5x", "[mgmt].5x"),
+                ("vlan100.", "[vlan100]."),
+                ("1/1/1x", "1/1/1x"),
+                ("1/2/3/4", "[1/2/3]/4"),
+                ("lag", "lag"),
+                ("1/1/x", "1/1/x"),
+                ("x/1/1", "x/1/1"),
+            ],
+        ),
+        (
+            "versa",
+            BLUE,
+            &[
+                ("ptvi-1.5x", "[ptvi-1].5x"),
+                ("vni-0/1.5x", "[vni-0/1].5x"),
+                ("tvi-0/1.5x", "[tvi-0/1].5x"),
+                ("tvi-1/2x", "tvi-1/2x"),
+                ("vni-1/2/3", "[vni-1/2]/3"),
+                ("ptvi-1.2.3", "[ptvi-1.2].3"),
+                ("ptvi-x", "ptvi-x"),
+                ("vni-/1", "vni-/1"),
+            ],
+        ),
+        (
+            "versa",
+            MAGENTA,
+            &[
+                ("vni-12 sdwan", "[vni-12] [sdwan]"),
+                ("vni-1x", "vni-1x"),
+                ("vni-x", "vni-x"),
+                ("tvi-1/x", "tvi-1/x"),
+            ],
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (profile, color, lines) in cases {
+        for (line, expected) in lines {
+            let (line, expected) = (line.replace('~', "%"), expected.replace('~', "%"));
+            let colored = highlight_with_builtin(profile, &format!("{line}\n"))
+                .replace(color, "[")
+                .replace("\x1b[0m", "]");
+            if colored != format!("{expected}\n") {
+                failures.push(format!(
+                    "{profile}: {line:?} gave {colored:?}, 1.7.4 gave {expected:?}"
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 // The zone's bound is 16 parts after its first. A zone of exactly 16 is
 // colored whole. With one part more, the first 16 keep the color when the
 // parts are led by `_`, and only the address does when they are led by `.`.

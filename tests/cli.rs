@@ -5762,6 +5762,203 @@ fn profiles_test_colors_a_phrase_that_spans_the_64k_chunk_boundary() {
     );
 }
 
+// `profiles test` hands a rule up to 64 KiB at once. A built-in rule that
+// gave a long run of digits, or of the characters of an IPv6 zone, back one
+// character at a time used up its match limit on one line of 16,650 bytes
+// or more (20,003 to 50,007 or more for the rules other than the IPv6
+// address one).
+// The rule was switched off for the rest of the fixture, the lines after it
+// lost their color, and the command failed. Each long line here is a start,
+// one character 60,000 times, and an end that cannot follow the run. The
+// plain lines after it put the last line into the next 64 KiB, where a rule
+// that was switched off stays off.
+fn profiles_test_colors_the_line_after_a_long_line(
+    profile: &str,
+    long_lines: &[(&str, &str, &str)],
+    colored: &str,
+    color: &str,
+) {
+    let scratch = tempfile::tempdir().expect("scratch folder");
+    let fixture = scratch.path().join("fixture.txt");
+    let expected = format!("\n\u{1b}[38;2;{color}m{colored}\u{1b}[0m is here\n");
+    let mut failures = Vec::new();
+    for (start, repeated, end) in long_lines {
+        fs::write(
+            &fixture,
+            format!(
+                "{start}{}{end}\n{}{colored} is here\n",
+                repeated.repeat(60_000),
+                "plain text\n".repeat(600)
+            ),
+        )
+        .expect("fixture writes");
+
+        let output = Command::cargo_bin("prismtty")
+            .expect("binary exists")
+            .env_clear()
+            .env("HOME", scratch.path().join("home"))
+            .env("XDG_CONFIG_HOME", scratch.path().join("config"))
+            .env("PRISMTTY_RUNTIME_DIR", scratch.path().join("runtime"))
+            .args(["--rgb", "profiles", "test", profile])
+            .arg(&fixture)
+            .output()
+            .expect("command runs");
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if !output.status.success() || !output.stderr.is_empty() || !stdout.ends_with(&expected) {
+            failures.push(format!(
+                "{start:?} + 60,000 x {repeated:?} + {end:?}: {:?}, stderr {:?}, last line {:?}",
+                output.status,
+                String::from_utf8_lossy(&output.stderr),
+                stdout.trim_end().rsplit('\n').next().unwrap_or_default()
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{profile}:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn profiles_test_keeps_the_ipv6_address_rule_on_after_a_long_zone() {
+    // Built from parts: the privacy scan refuses a scoped address literal.
+    let zone = format!("{}%", "fe80::1");
+    let second_part = format!("{zone}a-");
+    profiles_test_colors_the_line_after_a_long_line(
+        "generic",
+        &[(&zone, "a", ":"), (&second_part, "a", ":")],
+        &format!("{}%eth0", "2001:db8::1"),
+        "0;255;255",
+    );
+}
+
+#[test]
+fn profiles_test_keeps_the_cisco_interface_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "cisco",
+        &[("Gi", "1", "."), ("Gi", "1", "x"), ("Gi1.", "1", "x")],
+        "Gi0/1.5",
+        "0;153;255",
+    );
+}
+
+#[test]
+fn profiles_test_keeps_the_juniper_interface_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "juniper",
+        &[
+            ("ge-", "1", "x"),
+            ("ge-1/", "1", "x"),
+            ("ge-1/1/", "1", "."),
+            ("irb.", "1", "."),
+            ("ae", "1", "."),
+            ("ae1.", "1", "x"),
+        ],
+        "ae0.100",
+        "0;153;255",
+    );
+}
+
+#[test]
+fn profiles_test_keeps_the_fortinet_interface_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "fortinet",
+        &[
+            ("port", "1", "x"),
+            ("wan", "1", "x"),
+            ("mgmt", "1", "x"),
+            ("agg", "1", "x"),
+            ("npu", "1", "x"),
+        ],
+        "port1",
+        "0;153;255",
+    );
+}
+
+// `Et` and a number is an interface for the Arista rule alone: the Cisco
+// rule, which the profile inherits and which has the same color, wants `Eth`.
+#[test]
+fn profiles_test_keeps_the_arista_interface_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "arista",
+        &[("Et", "1", "x"), ("Et1/", "1", "x"), ("Et1.", "1", "x")],
+        "Et1/2",
+        "0;153;255",
+    );
+}
+
+#[test]
+fn profiles_test_keeps_the_pan_os_interface_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "palo-alto",
+        &[
+            ("ethernet", "1", "x"),
+            ("ethernet1/", "1", "x"),
+            ("ethernet1/1.", "1", "x"),
+            ("ae", "1", "x"),
+            ("ae1.", "1", "x"),
+            ("tunnel.", "1", "x"),
+            ("loopback.", "1", "x"),
+        ],
+        "ethernet1/2",
+        "0;153;255",
+    );
+}
+
+#[test]
+fn profiles_test_keeps_the_pan_os_terms_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "palo-alto",
+        &[("vsys", "1", "x")],
+        "vsys1",
+        "255;0;255",
+    );
+}
+
+#[test]
+fn profiles_test_keeps_the_arubacx_interface_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "arubacx",
+        &[
+            ("", "1", "x"),
+            ("1/", "1", "x"),
+            ("1/1/", "1", "x"),
+            ("lag", "1", "x"),
+            ("vlan", "1", "x"),
+            ("loopback", "1", "x"),
+            ("lag1.", "1", "x"),
+        ],
+        "lag1",
+        "0;153;255",
+    );
+}
+
+// `vni-` and a number without a `/` is an object for the Versa object rule
+// alone: the Versa interface rule wants `vni-N/N`.
+#[test]
+fn profiles_test_keeps_the_versa_object_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "versa",
+        &[("vni-", "1", "x"), ("tvi-", "1", "x"), ("tvi-1/", "1", "x")],
+        "vni-1",
+        "255;0;255",
+    );
+}
+
+#[test]
+fn profiles_test_keeps_the_versa_interface_rule_on_after_a_long_number() {
+    profiles_test_colors_the_line_after_a_long_line(
+        "versa",
+        &[
+            ("vni-", "1", "/x"),
+            ("vni-1/", "1", "x"),
+            ("tvi-1/", "1", "x"),
+            ("ptvi-", "1", "x"),
+            ("ptvi-1.", "1", "x"),
+        ],
+        "ptvi-1",
+        "0;153;255",
+    );
+}
+
 // GNU screen and tmux read `ESC k title ESC \` as the window title, which is
 // what --sanitize is there to keep a remote device from setting.
 #[test]
