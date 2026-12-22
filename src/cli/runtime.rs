@@ -703,12 +703,21 @@ enum DirOrigin {
 
 fn runtime_dir() -> (PathBuf, DirOrigin) {
     if let Some(path) = std::env::var_os("PRISMTTY_RUNTIME_DIR") {
-        return (PathBuf::from(path), DirOrigin::Override);
+        return (runtime_dir_override(&path), DirOrigin::Override);
     }
     (
         std::env::temp_dir().join(format!("prismtty-{}", current_uid())),
         DirOrigin::Default,
     )
+}
+
+/// The directory `PRISMTTY_RUNTIME_DIR` names, written without final or
+/// repeated slashes and without `.` components. They do not change which
+/// directory is meant, but after a final slash or `/.` the system follows a
+/// symbolic link at the last name, where `O_NOFOLLOW` and `lstat` then see
+/// no link. A `..` stays: it names another directory.
+fn runtime_dir_override(value: &std::ffi::OsStr) -> PathBuf {
+    Path::new(value).components().collect()
 }
 
 fn current_uid() -> u32 {
@@ -769,11 +778,20 @@ fn open_runtime_dir(dir: &Path, origin: DirOrigin) -> io::Result<Directory> {
                 if let Some(parent) = dir.parent() {
                     fs::create_dir_all(parent).map_err(|error| create_dir_error(parent, error))?;
                 }
-                create_private_runtime_dir(dir)?;
+                // Only a directory this mkdir makes is PrismTTY's to set to
+                // mode 0700. A name that exists by now, because it was put
+                // there after the look above or because that look failed on
+                // a missing name in front of a `..`, is an existing
+                // directory: it keeps its mode and is checked as one.
+                let created = match fs::DirBuilder::new().mode(0o700).create(dir) {
+                    Ok(()) => true,
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
+                    Err(error) => return Err(create_dir_error(dir, error)),
+                };
                 (
                     open_directory_path_for_searching(dir)
                         .map_err(|error| runtime_open_error(dir, error))?,
-                    true,
+                    created,
                 )
             }
             Err(error) => return Err(runtime_open_error(dir, error)),
@@ -2025,6 +2043,78 @@ mod tests {
         assert!(!target.join(super::PID_DIR_NAME).exists());
     }
 
+    // A final slash or `/.` names the same directory, but in front of one
+    // the system follows a symbolic link, and the open that refuses a link
+    // sees none. The value is used without them.
+    #[cfg(unix)]
+    #[test]
+    fn runtime_dir_override_is_used_without_final_slashes_and_dots() {
+        for (value, used) in [
+            ("/t/rt", "/t/rt"),
+            ("/t/rt/", "/t/rt"),
+            ("/t/rt//", "/t/rt"),
+            ("/t/rt/.", "/t/rt"),
+            ("/t/rt/./", "/t/rt"),
+            ("/t/rt/.//.", "/t/rt"),
+            // In the middle they name the same path too, and go as well.
+            ("/t//./rt", "/t/rt"),
+            // The root stays the root.
+            ("/", "/"),
+            ("///", "/"),
+            ("/.", "/"),
+            // A final `..` is another directory, the one the user wrote.
+            ("/t/rt/..", "/t/rt/.."),
+            ("/t/rt/../", "/t/rt/.."),
+            // An empty and a relative value stay what they are, and are
+            // refused as such.
+            ("", ""),
+            ("rt/", "rt"),
+            (".", "."),
+            ("./", "."),
+        ] {
+            assert_eq!(
+                super::runtime_dir_override(value.as_ref()).as_os_str(),
+                std::ffi::OsStr::new(used),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn user_supplied_runtime_dir_symlink_with_a_final_slash_or_dot_is_refused() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let target = temp.path().join("target");
+        let missing = temp.path().join("missing");
+        std::fs::create_dir(&target).expect("target directory creates");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("mode set");
+
+        for (name, to) in [("runtime", &target), ("dangling", &missing)] {
+            let link = temp.path().join(name);
+            symlink(to, &link).expect("runtime symlink creates");
+            let expected = format!("runtime path is not a directory: {}", link.display());
+            for suffix in ["", "/", "//", "/.", "/./", "/.//."] {
+                let mut value = link.clone().into_os_string();
+                value.push(suffix);
+                let runtime = super::runtime_dir_override(&value);
+
+                let reload =
+                    super::request_reload_in_dir(&runtime, super::DirOrigin::Override, |_| true)
+                        .map_err(|error| error.to_string());
+                assert_eq!(reload, Err(expected.clone()), "--reload with {value:?}");
+                let session = super::register_pid_file(&runtime, super::DirOrigin::Override, 42)
+                    .map(|_| ())
+                    .map_err(|error| error.to_string());
+                assert_eq!(session, Err(expected.clone()), "a session with {value:?}");
+            }
+        }
+
+        assert!(!target.join("reload").exists());
+        assert!(!target.join(super::PID_DIR_NAME).exists());
+        assert!(std::fs::symlink_metadata(&missing).is_err());
+    }
+
     #[cfg(unix)]
     #[test]
     fn missing_user_supplied_runtime_dir_is_created_private() {
@@ -2062,6 +2152,90 @@ mod tests {
             let acl = crate::cli::acl::listing_for_test(path);
             assert!(!acl.contains(" allow "), "allow ACL remains: {acl}");
         }
+    }
+
+    // The first look at `missing/../behind` finds nothing, because `missing`
+    // is not there, although `behind` exists. Such a directory was taken for
+    // one made here: set to mode 0700 and then used, even one that others
+    // could write to. Only a directory this call made is tightened; any
+    // other is checked like the same directory named directly.
+    #[cfg(unix)]
+    #[test]
+    fn existing_user_supplied_runtime_dir_behind_a_missing_name_keeps_its_mode() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let full_mode = |path: &std::path::Path| {
+            let metadata = std::fs::metadata(path).expect("metadata reads");
+            format!("{:o}", metadata.permissions().mode() & 0o7777)
+        };
+        let direct = temp.path().join("direct");
+        let behind = temp.path().join("behind");
+        let shared = temp.path().join("shared");
+        for (dir, mode) in [(&direct, 0o755), (&behind, 0o755), (&shared, 0o1777)] {
+            std::fs::create_dir(dir).expect("directory creates");
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(mode)).expect("mode set");
+        }
+
+        super::register_pid_file(&direct, super::DirOrigin::Override, 123)
+            .expect("a directory only its owner can write to is accepted");
+        super::register_pid_file(
+            &temp.path().join("missing").join("..").join("behind"),
+            super::DirOrigin::Override,
+            123,
+        )
+        .expect("the same kind of directory behind a missing name is accepted");
+        let shared_reload = super::request_reload_in_dir(
+            &temp.path().join("gone").join("..").join("shared"),
+            super::DirOrigin::Override,
+            |_| true,
+        )
+        .map_err(|error| error.kind());
+
+        assert_eq!(
+            (
+                full_mode(&direct),
+                full_mode(&behind),
+                full_mode(&behind.join(super::PID_DIR_NAME)),
+                shared_reload,
+                full_mode(&shared),
+                shared.join("reload").exists(),
+                shared.join(super::PID_DIR_NAME).exists(),
+            ),
+            (
+                "755".to_string(),
+                "755".to_string(),
+                "700".to_string(),
+                Err(std::io::ErrorKind::PermissionDenied),
+                "1777".to_string(),
+                false,
+                false,
+            )
+        );
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_acl_existing_override_runtime_dir_behind_a_missing_name_keeps_its_allow_entry() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        crate::cli::acl::remove_acl_for_test(temp.path());
+        let runtime = temp.path().join("runtime");
+        std::fs::create_dir(&runtime).expect("runtime directory creates");
+        std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o755))
+            .expect("runtime directory mode sets");
+        crate::cli::acl::add_entry_for_test(&runtime, "everyone allow list,search");
+
+        super::register_pid_file(
+            &temp.path().join("missing").join("..").join("runtime"),
+            super::DirOrigin::Override,
+            123,
+        )
+        .expect("an entry that only lets others look is accepted");
+
+        let acl = crate::cli::acl::listing_for_test(&runtime);
+        assert!(
+            acl.contains(" allow list,search"),
+            "expected ACL changed: {acl}"
+        );
+        assert_eq!(mode(&runtime), 0o755);
     }
 
     // An empty override is no directory at all. Both the session and the

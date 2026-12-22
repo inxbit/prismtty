@@ -4,11 +4,108 @@ All notable changes to PrismTTY are documented here.
 
 ## Unreleased
 
+### Security
+
+- A config or profile file that defines a YAML anchor name twice is now
+  refused, and so is one in which more than 64 lines start with `%TAG`.
+  The limits that 1.3.0 set for YAML aliases did not hold once a name was
+  defined twice and an anchor with a new name came after it: an alias of
+  the first name then loaded the value of the new anchor, where PrismTTY
+  had counted the value of the first. A file of 82 KB used 274 MB of memory,
+  and more with more aliases in it, at each start, in `profiles validate`
+  and in every running session at `--reload`. A rule could also load
+  another value than the one its file shows. The error names the anchor,
+  the line and the column: give the second anchor a name of its own. A
+  file whose anchors each have their own name loads as before, and
+  ChromaTerm refuses a name defined twice as well (seen with ChromaTerm
+  0.10.7 and PyYAML 6.0.2), so a config that it reads is not affected.
+  Each `%TAG` directive was compared with all those before it, and each
+  tag was looked up through all of them, so a file under the 1 MiB read
+  limit with 30,000 directives and 60,000 tags took 15 seconds of CPU for
+  each load, and a running session stood still for that time at
+  `--reload`. A 1 MiB file with 64 directives and as many tags as fit
+  loads in 0.3 seconds. A config or profile needs no `%TAG` directive. The
+  text `%TAG` inside a line, such as in a regex or a description, is not
+  counted; a line of a value that starts with `%TAG` is.
+- Since 0.2.3, a `PRISMTTY_RUNTIME_DIR` that ends in a slash or in `/.`,
+  such as `/tmp/prismtty-me/`, followed a symbolic link at that name,
+  although a link there is refused. Another local user who can create names
+  in the parent directory, such as `/tmp` on macOS, could put a link there
+  before your first session. In 1.7.4 a directory of yours that the link
+  named then got a `pids.d` and a `reload` file. Regular files in a `pids.d`
+  it already had were removed, unless their name was the number of a running
+  process, and `prismtty --reload` replaced a `reload` file it already had.
+  On macOS a link to a directory that did not exist, given with a final
+  slash, made PrismTTY create that directory. 0.2.3 wrote `pids` and
+  `reload` into the directory behind the link and set that directory to
+  mode 0700. The value is now used without final slashes and `/.`, so such
+  a link is refused like one without them: live reload is off for that
+  session with the usual warning, `prismtty --reload` fails, and nothing
+  behind the link is created or changed. A directory that is not a link
+  works as before, with or without the slash, and a session and `prismtty
+  --reload` reach each other with either spelling. You may notice that
+  messages name the directory without the final slash. The default
+  directory was not affected. Seen on macOS, and on Linux with a link the
+  same user made. Another user's link was not tried on Linux. Its
+  `fs.protected_symlinks` setting, which was on where this was tried,
+  limits the following of another user's link in a sticky directory that
+  everyone can write to, such as `/tmp`. Do not count on it here: other
+  shared directories are not covered, and it was not checked for a value
+  that ends in `/.`.
+- 1.3.0 began to leave the mode of an existing `PRISMTTY_RUNTIME_DIR`
+  alone and to refuse one that your group or other users can write to. Two
+  cases were not treated that way: since 1.3.0 a value that goes through a
+  name that does not exist and then `..`, such as
+  `/home/me/missing/../shared`, and in 1.7.4 a directory that was put at
+  the name in the moment after PrismTTY looked for it and before PrismTTY
+  created it.
+  PrismTTY took such a directory for one it had just made. It set it to
+  mode 0700, on macOS removed its allow entries, and used it, even one that
+  others could write to. Now a directory named by the variable is set to
+  mode 0700 only when PrismTTY itself created it. One that is already at
+  the name keeps its mode and its entries and is checked like any existing
+  directory, so one that others can write to is refused. Still open: a
+  directory that takes the place of the new one in the moment after
+  PrismTTY created it and before PrismTTY opened it is set to mode 0700 as
+  before. SECURITY.md says who can do that.
+
+### Fixed
+
+- Since 0.2.1, `--trace-io` could end the session it recorded. When the
+  trace file grew to the file size limit of the caller (`ulimit -f`), the
+  system refused the write and sent SIGXFSZ. A wrapped session then ended
+  with status 153 and no message, and the wrapped command with it, at a
+  moment that the device or program whose output was traced could choose.
+  The same limit without `--trace-io` did not end the session. The trace
+  now ends at the smaller of 64 MiB and that limit, with the line
+  `---- trace truncated at N bytes ----` last where it fits, and the session
+  goes on. A limit that the output itself reaches, as in `ptty cmd > file`,
+  ends the session as before. One case remains and SECURITY.md states it:
+  the trace file grows from another writer in the moment between PrismTTY's
+  count and its write, for example a second session that could not lock the
+  file.
+  Also, a write to the trace file that failed, for example on a full disk,
+  was ignored and the next line was written all the same, so a trace could
+  hold a cut line with a later line joined to it. PrismTTY now prints one
+  warning, `prismtty: tracing stopped; cannot write to trace file FILE: ...`,
+  and writes nothing more to the trace; the session goes on. The
+  `--trace-io` help names the limit; both READMEs and SECURITY.md also name
+  the warning.
+
 ### Documentation
 
 - README.md now carries the warning that README.crates.md and the `--help`
   text already had: do not use `--local-echo` at hidden prompts, because it
   echoes the secrets typed there.
+- SECURITY.md now names a limit of the runtime directory on macOS. When an
+  existing `PRISMTTY_RUNTIME_DIR` has an access control list entry that
+  reaches only its subdirectories, a new `pids.d` carries that entry until
+  PrismTTY removes it a few system calls later. In that moment an account
+  the entry covers could create a name in `pids.d`. A file named after a
+  running process makes `prismtty --reload` count one session too many. A
+  directory named after a process id stays, and a session that gets that
+  id runs without live reload, with the usual warning, until you remove
+  the directory.
 
 ### Release and QA
 

@@ -92,7 +92,7 @@ struct RawArgs {
     #[arg(
         long = "trace-io",
         value_name = "FILE",
-        help = "Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords, until the file reaches 64 MiB)"
+        help = "Append hex-encoded PTY input/output diagnostics (records all keystrokes, including passwords, until the file reaches 64 MiB or a smaller ulimit -f file size limit)"
     )]
     trace_io: Option<PathBuf>,
     #[arg(short = 'p', long = "profile", value_name = "NAME", action = ArgAction::Append, help = "Force a profile; repeat to enable several")]

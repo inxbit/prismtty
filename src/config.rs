@@ -259,6 +259,14 @@ const YAML_NODE_OVERHEAD: usize = 16;
 /// expand a file within [`MAX_CONFIG_FILE_BYTES`] to many gigabytes.
 const MAX_YAML_TAG_BYTES: usize = 4 * MAX_CONFIG_FILE_BYTES as usize;
 
+/// Most lines of a config or profile file that may start with `%TAG`, which
+/// is where libyaml reads a tag directive. It compares each directive with
+/// every earlier one of its document and looks each tag's handle up from the
+/// first directive on, so a file within [`MAX_CONFIG_FILE_BYTES`] with tens of
+/// thousands of directives took many seconds of CPU to load. A config or
+/// profile needs none.
+const MAX_YAML_TAG_LINES: usize = 64;
+
 /// Reads one bounded regular file without allowing a FIFO open to block.
 pub(crate) fn read_bounded_regular_file(
     path: &Path,
@@ -316,8 +324,10 @@ fn parse_rules_doc(input: &str) -> Result<RulesDoc, serde_norway::Error> {
 }
 
 /// Rejects a document whose collections nest deeper than [`MAX_YAML_NESTING`],
-/// whose aliases add more than [`MAX_EXPANDED_YAML_BYTES`] to it, or whose
-/// tags add up to more than [`MAX_YAML_TAG_BYTES`].
+/// whose aliases add more than [`MAX_EXPANDED_YAML_BYTES`] to it, whose tags
+/// add up to more than [`MAX_YAML_TAG_BYTES`], that defines an anchor name
+/// more than once, or that has more than [`MAX_YAML_TAG_LINES`] lines
+/// starting with `%TAG`.
 ///
 /// serde_norway applies its recursion limit only after libyaml has produced
 /// every event, and libyaml's scanner does work proportional to the flow depth
@@ -345,6 +355,22 @@ fn check_yaml_limits(input: &str) -> Result<(), serde_norway::Error> {
     };
 
     let rejected = |message: String| <serde_norway::Error as serde::de::Error>::custom(message);
+    // Counted on the text, because libyaml has paid for the directives by the
+    // time it returns the first event after them. It reads a directive only
+    // where a line starts: at the start of the text and after each of the
+    // line breaks it knows (CR, LF, NEL, LS and PS). A `%TAG` anywhere else
+    // is not counted, and one that starts a line inside a scalar is.
+    let tag_lines = input
+        .match_indices("%TAG")
+        .filter(|&(at, _)| {
+            at == 0 || input[..at].ends_with(['\n', '\r', '\u{85}', '\u{2028}', '\u{2029}'])
+        })
+        .count();
+    if tag_lines > MAX_YAML_TAG_LINES {
+        return Err(rejected(format!(
+            "YAML has more than {MAX_YAML_TAG_LINES} lines that start with %TAG"
+        )));
+    }
     let mut storage = MaybeUninit::<yaml_parser_t>::uninit();
     let parser = storage.as_mut_ptr();
     // SAFETY: `parser` points to writable, aligned storage for a
@@ -368,8 +394,8 @@ fn check_yaml_limits(input: &str) -> Result<(), serde_norway::Error> {
     let mut tag_bytes = 0usize;
     // Each anchor name maps to a slot holding the expanded size of the node it
     // names, or `None` while that collection is still open: an alias inside
-    // it would repeat it without end. Like serde_norway, the latest definition
-    // of a name wins and names do not carry over into the next document.
+    // it would repeat it without end. A name is defined once, see below, and
+    // as in serde_norway names do not carry over into the next document.
     let mut anchors: HashMap<Vec<u8>, usize> = HashMap::new();
     let mut anchor_sizes: Vec<Option<usize>> = Vec::new();
     // `expanded` where each open collection started, and its anchor slot.
@@ -394,6 +420,22 @@ fn check_yaml_limits(input: &str) -> Result<(), serde_norway::Error> {
             rejection = Some(format!(
                 "YAML tags expand the document by more than {MAX_YAML_TAG_BYTES} bytes \
                  at line {} column {}",
+                mark.line + 1,
+                mark.column + 1
+            ));
+        }
+        // serde_norway numbers an anchored node by how many names it has seen
+        // so far. After a second definition of a name, the next new name gets
+        // the number of the node before it, and an alias of the repeated name
+        // loads the new name's node: not the node the file shows, and not the
+        // one this walk charges the alias with. So a name is defined once.
+        if let Some(name) =
+            anchor.filter(|name| event.type_ != YAML_ALIAS_EVENT && anchors.contains_key(*name))
+        {
+            let mark = event.start_mark;
+            rejection = Some(format!(
+                "YAML anchor '{}' is defined more than once at line {} column {}",
+                escape_untrusted(&cut_untrusted(&String::from_utf8_lossy(name))),
                 mark.line + 1,
                 mark.column + 1
             ));
@@ -1226,21 +1268,216 @@ rules:
         let config = PrismConfig::from_chromaterm_yaml(&yaml).expect("modest aliasing parses");
         assert_eq!(config.rules.len(), 1_001);
 
-        // An alias names the latest anchor of its name, as serde_norway
-        // resolves it, so these aliases copy one byte, not a megabyte.
-        let mut yaml = format!(
-            "rules:\n  - {{regex: &r \"{}\", color: bold}}\n  - {{regex: &r b, color: bold}}\n",
-            "a".repeat(1_000_000)
-        );
-        yaml.push_str(&"  - {regex: *r, color: bold}\n".repeat(10));
-        let config = PrismConfig::from_chromaterm_yaml(&yaml).expect("redefined anchor parses");
-        assert_eq!(config.rules[11].regex, "b");
-
         let message =
             PrismConfig::from_chromaterm_yaml("rules:\n  - {regex: *missing, color: bold}\n")
                 .expect_err("an unknown anchor must be rejected")
                 .to_string();
         assert!(message.contains("unknown anchor"), "{message}");
+    }
+
+    /// The error for a second definition of the anchor `name`.
+    fn defined_twice(name: &str, line: usize, column: usize) -> String {
+        format!(
+            "failed to parse YAML: YAML anchor '{name}' is defined more than once \
+             at line {line} column {column}"
+        )
+    }
+
+    /// The error a config gives, which must not load.
+    fn config_rejection(yaml: String) -> String {
+        parse_within_time_limit(move || PrismConfig::from_chromaterm_yaml(&yaml).map(|_| ()))
+            .expect_err("a second definition of an anchor name must be rejected")
+            .to_string()
+    }
+
+    const ANCHOR_DEFINED_TWICE: &str =
+        "rules:\n  - {regex: &a x, color: bold}\n  - {regex: &a y, color: bold}\n";
+
+    /// serde_norway numbers an anchored node by how many names it has seen.
+    /// After a name is defined a second time the next new name gets the
+    /// number of the node before it, and an alias of the repeated name loads
+    /// the new name's node: not the one the file shows, and not the one
+    /// whose size the alias is charged with. Here the aliases name `a`, last
+    /// defined as one byte, and serde_norway would load the 100 KB of `b`
+    /// for each of them: 5 MB, over the budget.
+    #[test]
+    fn a_new_anchor_after_one_defined_twice_does_not_pass_the_alias_budget() {
+        let big = "A".repeat(100_000);
+        let mut config =
+            format!("{ANCHOR_DEFINED_TWICE}  - {{regex: &b \"{big}\", color: bold}}\n");
+        config.push_str(&"  - {regex: *a, color: bold}\n".repeat(50));
+        assert_eq!(config_rejection(config), defined_twice("a", 3, 13));
+
+        let profile = format!(
+            "profile:\n  name: p\n  detection: [&a x, &a y, &b \"{big}\"{}]\nrules: []\n",
+            ", *a".repeat(50)
+        );
+        let message = parse_within_time_limit(move || parse_profile_yaml(&profile).map(|_| ()))
+            .expect_err("a second definition of an anchor name must be rejected")
+            .to_string();
+        assert_eq!(message, defined_twice("a", 3, 21));
+    }
+
+    /// The alias of `a` sits inside the collection `b`, which serde_norway
+    /// would load for it again and again. The walk refuses the document, so
+    /// serde_norway does not read it.
+    #[test]
+    fn an_alias_inside_the_collection_it_would_load_is_rejected_by_the_walk() {
+        let inside = "rules:\n  - regex: x\n    color: [&a x, &a y, &b [k, *a]]\n";
+        let message = super::check_yaml_limits(inside)
+            .expect_err("the walk itself must reject the document")
+            .to_string();
+        assert_eq!(
+            message,
+            "YAML anchor 'a' is defined more than once at line 3 column 19"
+        );
+        assert_eq!(
+            config_rejection(inside.to_string()),
+            defined_twice("a", 3, 19)
+        );
+    }
+
+    #[test]
+    fn an_anchor_name_defined_twice_is_rejected() {
+        // With nothing after the second definition, and with a collection
+        // as the first, the second or both.
+        assert_eq!(
+            config_rejection(ANCHOR_DEFINED_TWICE.to_string()),
+            defined_twice("a", 3, 13)
+        );
+        for (color, column) in [
+            ("[&c [x], &c [y]]", 21),
+            ("[&c {x: y}, &c z]", 24),
+            ("[&c z, &c {x: y}]", 19),
+            ("&c [&c x]", 16),
+        ] {
+            let yaml = format!("rules:\n  - regex: x\n    color: {color}\n");
+            assert_eq!(
+                config_rejection(yaml),
+                defined_twice("c", 3, column),
+                "{color}"
+            );
+        }
+
+        // A long name is cut like any other value from a file.
+        let name = "n".repeat(5_000);
+        let yaml = format!("rules:\n  - regex: x\n    color: [&{name} x, &{name} y]\n");
+        let cut = format!("{}...{}", "n".repeat(100), "n".repeat(100));
+        assert_eq!(config_rejection(yaml), defined_twice(&cut, 3, 5_018));
+
+        // Names do not carry over into the next document, which serde_norway
+        // refuses in any case.
+        let documents =
+            format!("{ANCHOR_DEFINED_TWICE}---\n{ANCHOR_DEFINED_TWICE}").replace("&a y", "&b y");
+        super::check_yaml_limits(&documents).expect("each document defines its names once");
+        let message = PrismConfig::from_chromaterm_yaml(&documents)
+            .expect_err("a second document must be rejected")
+            .to_string();
+        assert!(message.contains("more than one document"), "{message}");
+    }
+
+    #[test]
+    fn an_anchor_name_defined_twice_in_a_config_or_profile_file_is_rejected() {
+        let config = tempfile::NamedTempFile::new().expect("temp file creates");
+        std::fs::write(config.path(), ANCHOR_DEFINED_TWICE).expect("config writes");
+        let profile = tempfile::NamedTempFile::new().expect("temp file creates");
+        std::fs::write(
+            profile.path(),
+            "profile:\n  name: p\n  detection: [&a x, &a y]\nrules: []\n",
+        )
+        .expect("profile writes");
+
+        let loaders: [fn(std::path::PathBuf) -> Result<(), super::ConfigError>; 2] = [
+            |path| PrismConfig::from_chromaterm_file(path).map(|_| ()),
+            |path| load_profile_file(path).map(|_| ()),
+        ];
+        for ((file, load), column) in [&config, &profile].into_iter().zip(loaders).zip([13, 21]) {
+            let error = load(file.path().to_path_buf())
+                .expect_err("a second definition of an anchor name must be rejected");
+            assert!(
+                matches!(error, super::ConfigError::YamlFile { .. }),
+                "{error}"
+            );
+            assert_eq!(
+                error.to_string(),
+                format!(
+                    "failed to parse YAML in {}: YAML anchor 'a' is defined more than once \
+                     at line 3 column {column}",
+                    file.path().display()
+                )
+            );
+        }
+    }
+
+    /// One `%TAG` directive for each number in `handles`, each ended by
+    /// `line_break`.
+    fn tag_directives(handles: std::ops::Range<usize>, line_break: &str) -> String {
+        handles
+            .map(|index| format!("%TAG !h{index}! tag:example.com,2000:{line_break}"))
+            .collect()
+    }
+
+    const TOO_MANY_TAG_LINES: &str =
+        "failed to parse YAML: YAML has more than 64 lines that start with %TAG";
+
+    #[test]
+    fn yaml_tag_directives_are_limited() {
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "{}---\nrules:\n  - {{regex: !h63!x y, color: bold}}\n",
+            tag_directives(0..64, "\n")
+        ))
+        .expect("64 tag directives parse");
+        assert_eq!(config.rules[0].regex, "y");
+
+        // libyaml starts a line after each of these breaks.
+        for line_break in ["\n", "\r", "\r\n", "\u{85}", "\u{2028}", "\u{2029}"] {
+            let yaml = format!(
+                "{}---\nrules:\n  - {{regex: !h64!x y, color: bold}}\n",
+                tag_directives(0..65, line_break)
+            );
+            let message = parse_within_time_limit(move || {
+                PrismConfig::from_chromaterm_yaml(&yaml).map(|_| ())
+            })
+            .expect_err("65 tag directives must be rejected")
+            .to_string();
+            assert_eq!(message, TOO_MANY_TAG_LINES, "{line_break:?}");
+        }
+
+        // The directives of every document of the file count together.
+        let documents = format!(
+            "{}---\nrules: []\n...\n{}---\nrules: []\n",
+            tag_directives(0..33, "\n"),
+            tag_directives(33..66, "\n")
+        );
+        let message = PrismConfig::from_chromaterm_yaml(&documents)
+            .expect_err("66 tag directives must be rejected")
+            .to_string();
+        assert_eq!(message, TOO_MANY_TAG_LINES);
+
+        let profile = format!(
+            "{}---\nprofile:\n  name: p\nrules: []\n",
+            tag_directives(0..65, "\n")
+        );
+        let message = parse_profile_yaml(&profile)
+            .expect_err("65 tag directives must be rejected")
+            .to_string();
+        assert_eq!(message, TOO_MANY_TAG_LINES);
+    }
+
+    #[test]
+    fn the_text_of_a_tag_directive_inside_a_rule_is_not_counted() {
+        // libyaml reads a directive only where a line of the file starts.
+        // Here the text stands 201 times inside lines: in a description, in
+        // a regex and in front of each line of an indented block scalar.
+        let description = "%TAG ".repeat(100);
+        let block = "      %TAG-5-UPDOWN\n".repeat(100);
+        let config = PrismConfig::from_chromaterm_yaml(&format!(
+            "rules:\n  - description: '{description}'\n    regex: '%TAG-\\d-[A-Z]+'\n    color: bold\n  - description: |\n{block}    regex: x\n    color: bold\n"
+        ))
+        .expect("the text %TAG inside a rule parses");
+        assert_eq!(config.rules[0].description, description);
+        assert_eq!(config.rules[0].regex, "%TAG-\\d-[A-Z]+");
+        assert_eq!(config.rules[1].description.lines().count(), 100);
     }
 
     #[test]
