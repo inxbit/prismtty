@@ -560,7 +560,8 @@ Important options:
 - `--show-profile` prints profile selections and transitions to stderr. With
   auto-detection on, a selection that stays `generic` is not reported, so a
   session that never leaves `generic` prints nothing.
-- `--local-echo` locally echoes printable typed keys for no-echo device sessions.
+- `--local-echo` locally echoes printable typed keys for no-echo device
+  sessions. Do not use it at hidden prompts; it will echo typed secrets.
   For a terminal that reads as the locale says, it echoes no C1 control;
   where the locale is not a UTF-8 one it skips each byte from 80 to 9F, so
   UTF-8 text typed there is echoed incomplete.
