@@ -1,6 +1,6 @@
 use std::fs::{File, OpenOptions, Permissions};
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use std::os::unix::io::{AsRawFd, RawFd};
 #[cfg(unix)]
 use nix::libc;
 
-use crate::terminal_text::escape_untrusted_path;
+use crate::terminal_text::{escape_untrusted, escape_untrusted_path};
 
 #[derive(Clone)]
 pub(super) struct IoTrace {
@@ -30,6 +30,8 @@ const TRACE_LOCK_WAIT: Duration = Duration::from_millis(50);
 
 struct TraceInner {
     file: Mutex<File>,
+    /// Named in the warning for a write that failed.
+    path: PathBuf,
     start: Instant,
     written: AtomicU64,
     limit: u64,
@@ -40,7 +42,7 @@ struct TraceInner {
 
 impl IoTrace {
     pub(super) fn open(path: Option<&Path>) -> io::Result<Self> {
-        Self::open_with_limit(path, MAX_TRACE_FILE_BYTES)
+        Self::open_with_limit(path, trace_limit(file_size_limit()))
     }
 
     fn open_with_limit(path: Option<&Path>, limit: u64) -> io::Result<Self> {
@@ -51,6 +53,7 @@ impl IoTrace {
                 let written = file.metadata().map_err(named)?.len().min(limit);
                 Some(Arc::new(TraceInner {
                     file: Mutex::new(file),
+                    path: path.to_path_buf(),
                     start: Instant::now(),
                     written: AtomicU64::new(written),
                     limit,
@@ -63,11 +66,19 @@ impl IoTrace {
     }
 
     pub(super) fn log(&self, direction: &str, bytes: &[u8]) {
-        let Some(inner) = &self.inner else {
-            return;
-        };
+        if let Some(warning) = self.append(direction, bytes) {
+            super::diagnostic(format_args!("{warning}"));
+        }
+    }
+
+    /// Appends one line to the trace. A write that fails returns the warning
+    /// for it, which `log` prints once the file and its lock are free again:
+    /// standard error can block, and must not hold up another session that
+    /// traces to the same file.
+    fn append(&self, direction: &str, bytes: &[u8]) -> Option<String> {
+        let inner = self.inner.as_ref()?;
         if inner.written.load(Ordering::Relaxed) >= inner.limit {
-            return;
+            return None;
         }
         let elapsed = inner.start.elapsed();
         let line = format!(
@@ -77,11 +88,21 @@ impl IoTrace {
             trace_hex(bytes),
         );
         let Ok(mut file) = inner.file.lock() else {
-            return;
+            return None;
         };
         // Another session may be appending to the same file, so count what
         // is in it, not only what this session wrote, and hold the file lock
         // from the count to the write.
+        //
+        // Known limit: a session that could not take the lock counts and
+        // writes without it, so two sessions can both pass the count and one
+        // write can cross the limit. So can a write after another program
+        // appended to the file. Where the limit is the caller's file size
+        // limit, macOS lets that write through and the file ends past the
+        // limit; Linux cuts it at the limit and answers the rest with
+        // SIGXFSZ, which ends the session. No margin below the limit closes
+        // this: the other session's count can be older than any number of
+        // lines, and its line can have any length.
         #[cfg(unix)]
         let _file_lock = if inner.without_file_lock.load(Ordering::Relaxed) {
             None
@@ -96,7 +117,7 @@ impl IoTrace {
         let previous = inner.written.load(Ordering::Relaxed).max(on_disk);
         if previous >= inner.limit {
             inner.written.store(inner.limit, Ordering::Relaxed);
-            return;
+            return None;
         }
         let line_len = line.len() as u64;
         if previous.saturating_add(line_len) > inner.limit {
@@ -113,14 +134,31 @@ impl IoTrace {
             if remaining >= marker.len() {
                 end.extend_from_slice(marker.as_bytes());
             }
-            let _ = file.write_all(&end);
+            let ended = file.write_all(&end);
             inner.written.store(inner.limit, Ordering::Relaxed);
-            return;
+            return ended.err().map(|error| inner.write_failure(&error));
         }
-        if file.write_all(line.as_bytes()).is_err() {
-            return;
+        if let Err(error) = file.write_all(line.as_bytes()) {
+            // The failed write may have left a part of the line. Counting
+            // the trace as full ends it for this session, so that no later
+            // line is joined to that part.
+            inner.written.store(inner.limit, Ordering::Relaxed);
+            return Some(inner.write_failure(&error));
         }
         inner.written.store(previous + line_len, Ordering::Relaxed);
+        None
+    }
+}
+
+impl TraceInner {
+    /// The one warning of a session whose trace write failed, as on a full
+    /// disk. The session itself goes on.
+    fn write_failure(&self, error: &io::Error) -> String {
+        format!(
+            "prismtty: tracing stopped; cannot write to trace file {}: {}",
+            escape_untrusted_path(&self.path),
+            escape_untrusted(&error.to_string())
+        )
     }
 }
 
@@ -282,6 +320,30 @@ fn open_trace_file(path: &Path) -> io::Result<File> {
         return Err(io::Error::last_os_error());
     }
     Ok(file)
+}
+
+/// The caller's soft file size limit (RLIMIT_FSIZE, which a shell sets with
+/// `ulimit -f`) in bytes. Without a limit it is a number above any file
+/// size.
+#[cfg(unix)]
+fn file_size_limit() -> u64 {
+    let mut limit = libc::rlimit {
+        rlim_cur: libc::RLIM_INFINITY,
+        rlim_max: libc::RLIM_INFINITY,
+    };
+    // SAFETY: `limit` is a valid, exclusively borrowed rlimit for the call.
+    // A call that fails leaves it as it is: no limit.
+    unsafe {
+        libc::getrlimit(libc::RLIMIT_FSIZE, &mut limit);
+    }
+    limit.rlim_cur
+}
+
+/// The size at which the trace ends for a caller with this file size limit.
+/// A write past the caller's limit fails and raises SIGXFSZ, which would end
+/// the session that is being recorded, so the trace never asks for one.
+fn trace_limit(file_size_limit: u64) -> u64 {
+    MAX_TRACE_FILE_BYTES.min(file_size_limit)
 }
 
 fn trace_hex(bytes: &[u8]) -> String {
@@ -548,6 +610,139 @@ mod tests {
         drop(trace);
 
         assert_eq!(std::fs::metadata(&path).expect("trace metadata").len(), 128);
+    }
+
+    // The caller's file size limit is in bytes, and "no limit" is a number
+    // far above 64 MiB: the largest i64 on macOS, the largest u64 on Linux.
+    #[cfg(unix)]
+    #[test]
+    fn trace_limit_is_the_smaller_of_64_mib_and_the_callers_file_size_limit() {
+        const OWN: u64 = super::MAX_TRACE_FILE_BYTES;
+
+        assert_eq!(super::trace_limit(nix::libc::RLIM_INFINITY), OWN);
+        assert_eq!(super::trace_limit(i64::MAX as u64), OWN);
+        assert_eq!(super::trace_limit(u64::MAX), OWN);
+        assert_eq!(super::trace_limit(OWN + 1), OWN);
+        assert_eq!(super::trace_limit(OWN), OWN);
+        assert_eq!(super::trace_limit(OWN - 1), OWN - 1);
+        assert_eq!(super::trace_limit(4096), 4096);
+        assert_eq!(super::trace_limit(20), 20);
+        assert_eq!(super::trace_limit(0), 0);
+    }
+
+    // Under a caller's limit the trace ends as it does at its own: filled up
+    // to the limit and no further, with a marker that names that limit.
+    #[cfg(unix)]
+    #[test]
+    fn trace_under_a_callers_limit_ends_at_it_with_a_marker_that_names_it() {
+        let dir = tempfile::tempdir().expect("tempdir creates");
+        let path = dir.path().join("trace.log");
+
+        // 35 lines of 115 bytes (4025) leave room for the 39-byte marker.
+        let limit = super::trace_limit(4096);
+        let trace = super::IoTrace::open_with_limit(Some(&path), limit).expect("trace opens");
+        for _ in 0..1000 {
+            trace.log("OUT", b"some representative payload bytes");
+        }
+        drop(trace);
+
+        let contents = std::fs::read_to_string(&path).expect("trace reads");
+        let marker = "---- trace truncated at 4096 bytes ----\n";
+        assert_eq!(contents.len(), 4096, "{contents:?}");
+        assert_eq!(contents.matches(marker).count(), 1, "{contents:?}");
+        assert!(contents.ends_with(marker), "{contents:?}");
+        assert_eq!(contents.matches(" OUT ").count(), 35, "{contents:?}");
+    }
+
+    // A caller's limit can be shorter than the marker, or leave no room for
+    // one byte. Nothing is written past it, and no marker is cut to fit.
+    #[cfg(unix)]
+    #[test]
+    fn trace_under_a_limit_shorter_than_the_marker_stays_within_it() {
+        for (file_size_limit, expected) in [(20, "-------------------\n"), (1, "\n"), (0, "")] {
+            let dir = tempfile::tempdir().expect("tempdir creates");
+            let path = dir.path().join("trace.log");
+
+            // A 37-byte line, too long for each limit, then an 18-byte one.
+            let limit = super::trace_limit(file_size_limit);
+            let trace = super::IoTrace::open_with_limit(Some(&path), limit).expect("trace opens");
+            trace.log("OUT", b"payload");
+            trace.log("IN", b"a");
+            drop(trace);
+
+            let contents = std::fs::read_to_string(&path).expect("trace reads");
+            assert_eq!(contents, expected, "file size limit {file_size_limit}");
+        }
+    }
+
+    // A file that already holds as many bytes as the caller's limit allows,
+    // or more, takes no write at all.
+    #[cfg(unix)]
+    #[test]
+    fn trace_file_at_or_above_a_callers_limit_is_left_as_it_is() {
+        for existing in [4096, 5000] {
+            let dir = tempfile::tempdir().expect("tempdir creates");
+            let path = dir.path().join("trace.log");
+            std::fs::write(&path, vec![b'x'; existing]).expect("existing trace writes");
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
+                .expect("trace permissions set");
+
+            let limit = super::trace_limit(4096);
+            let trace = super::IoTrace::open_with_limit(Some(&path), limit).expect("trace opens");
+            trace.log("OUT", b"payload");
+            trace.log("IN", b"a");
+            drop(trace);
+
+            let contents = std::fs::read(&path).expect("trace reads");
+            assert!(
+                contents == vec![b'x'; existing],
+                "a trace of {existing} bytes changed: {} bytes",
+                contents.len()
+            );
+        }
+    }
+
+    // A failed write, as on a full disk, was dropped without a word, and
+    // the next line was written all the same: the trace could hold a cut
+    // line with later lines joined to it. The first failed write now gives
+    // one warning and ends the trace for the session.
+    #[cfg(unix)]
+    #[test]
+    fn a_failed_trace_write_gives_one_warning_and_ends_the_trace() {
+        // Under the first limit the second line fits and its write fails,
+        // under the second it does not fit and the marker's write fails.
+        for limit in [4096, 60] {
+            let dir = tempfile::tempdir().expect("tempdir creates");
+            // The warning names the file, so it must not carry the control.
+            let path = dir.path().join("trace\x1b[31m.log");
+            let trace = super::IoTrace::open_with_limit(Some(&path), limit).expect("trace opens");
+            let inner = trace.inner.as_ref().expect("trace is on");
+            assert_eq!(trace.append("OUT", b"payload"), None, "limit {limit}");
+
+            // A descriptor opened for reading: every write to it fails.
+            let read_only = std::fs::File::open(&path).expect("trace opens for reading");
+            let writable = std::mem::replace(&mut *inner.file.lock().expect("file"), read_only);
+            let first = trace.append("OUT", b"lost");
+            let second = trace.append("OUT", b"lost");
+            // Writes work again, for the other thread of the session too.
+            *inner.file.lock().expect("file") = writable;
+            let third = trace.clone().append("IN", b"joined");
+
+            let warning = first.unwrap_or_else(|| panic!("limit {limit}: no warning"));
+            let named = "prismtty: tracing stopped; cannot write to trace file ";
+            assert!(warning.starts_with(named), "limit {limit}: {warning:?}");
+            assert!(
+                warning.contains("trace\\x1b[31m.log: "),
+                "limit {limit}: {warning:?}"
+            );
+            assert!(!warning.contains('\x1b'), "limit {limit}: {warning:?}");
+            assert_eq!((second, third), (None, None), "limit {limit}");
+            let contents = std::fs::read_to_string(&path).expect("trace reads");
+            assert!(
+                contents.ends_with(" OUT 70 61 79 6c 6f 61 64\n") && contents.len() == 37,
+                "limit {limit}: {contents:?}"
+            );
+        }
     }
 
     #[cfg(unix)]

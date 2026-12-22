@@ -517,6 +517,10 @@ Important options:
 - `--trace-io <file>` appends hex-encoded PTY input/output plus
   rendered-output diagnostics. Trace files include all keystrokes and output
   until the file reaches 64 MiB, including passwords typed during the session.
+  Under a smaller file size limit of the caller (`ulimit -f`) the trace ends
+  at that limit instead, and the session goes on. If a write to the trace
+  file fails, for example on a full disk, PrismTTY prints one warning and
+  stops tracing.
 - `-R, --rgb` forces RGB color output.
 - `--pcre` is accepted for ChromaTerm compatibility; PCRE2 is always used.
 - `-b, --benchmark` prints per-rule timing and match-count data.

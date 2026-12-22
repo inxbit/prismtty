@@ -3948,6 +3948,78 @@ fn malformed_profiles_d_is_rejected_before_wrapped_command_runs() {
     assert!(!marker.exists(), "the wrapped command ran before the check");
 }
 
+// The limits on YAML aliases hold only while an anchor name stands for one
+// node: after a second definition of `a` the YAML loader gave an alias of
+// `a` the node of the next new name, here 100 KB for each of 50 aliases,
+// where the limit had counted one byte. Such a file is refused, at start
+// and by `profiles validate`, and so is a file with more `%TAG` directives
+// than a config needs, which took seconds to load.
+#[test]
+fn a_yaml_anchor_defined_twice_and_too_many_tag_directives_are_refused() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let rules = format!(
+        "rules:\n  - {{regex: &a x, color: bold}}\n  - {{regex: &a y, color: bold}}\n  \
+         - {{regex: &b \"{}\", color: bold}}\n{}",
+        "A".repeat(100_000),
+        "  - {regex: *a, color: bold}\n".repeat(50)
+    );
+    let twice = temp.path().join("twice.yml");
+    fs::write(&twice, &rules).expect("config writes");
+    let profile = temp.path().join("profile.yml");
+    fs::write(&profile, format!("profile:\n  name: twice\n{rules}")).expect("profile writes");
+    let directives: String = (0..65)
+        .map(|index| format!("%TAG !h{index}! tag:example.com,2000:\n"))
+        .collect();
+    let tags = temp.path().join("tags.yml");
+    fs::write(&tags, format!("{directives}---\nrules: []\n")).expect("config writes");
+
+    let cases = [
+        (
+            &["-c"][..],
+            &twice,
+            "YAML anchor 'a' is defined more than once at line 3 column 13",
+        ),
+        (
+            &["profiles", "validate"],
+            &profile,
+            "YAML anchor 'a' is defined more than once at line 5 column 13",
+        ),
+        (
+            &["-c"],
+            &tags,
+            "YAML has more than 64 lines that start with %TAG",
+        ),
+    ];
+    for (args, file, error) in cases {
+        let output = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+            .env_clear()
+            .env("PATH", "/usr/bin:/bin")
+            .env("HOME", temp.path().join("home"))
+            .env("XDG_CONFIG_HOME", temp.path().join("xdg"))
+            .env("PRISMTTY_RUNTIME_DIR", temp.path().join("runtime"))
+            .args(args)
+            .arg(file)
+            .stdin(Stdio::null())
+            .output()
+            .expect("prismtty runs");
+        assert_eq!(
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            ),
+            (
+                Some(1),
+                format!(
+                    "prismtty: failed to parse YAML in {}: {error}\n",
+                    file.display()
+                )
+            ),
+            "{args:?} {}",
+            file.display()
+        );
+    }
+}
+
 #[test]
 fn trace_path_is_rejected_before_wrapped_command_runs() {
     let temp = tempfile::tempdir().expect("tempdir");
@@ -4102,6 +4174,142 @@ fn existing_trace_path_is_checked_as_it_is_under_a_restrictive_umask() {
     assert!(
         fs::symlink_metadata(&missing).is_err(),
         "the dangling link's target was created"
+    );
+}
+
+/// Runs `ptty --trace-io <trace>` with `args` and the soft file size limit
+/// (RLIMIT_FSIZE) set to `limit` bytes in the child alone: the limit belongs
+/// to the whole process, which the tests share. A shell's `ulimit -f` sets
+/// the same limit in blocks, of 512 or 1024 bytes depending on the shell.
+#[cfg(unix)]
+fn traced_run_under_file_size_limit(
+    dir: &std::path::Path,
+    limit: u64,
+    trace: &std::path::Path,
+    args: &[&str],
+    stdin: Stdio,
+) -> std::process::Output {
+    use std::os::unix::process::CommandExt;
+
+    let config = dir.join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    let mut current = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    // SAFETY: `current` is a valid, exclusively borrowed rlimit for the call.
+    let got = unsafe { libc::getrlimit(libc::RLIMIT_FSIZE, &mut current) };
+    assert_eq!(got, 0, "getrlimit");
+    let limit = libc::rlimit {
+        rlim_cur: limit as libc::rlim_t,
+        rlim_max: current.rlim_max,
+    };
+    let mut ptty = StdCommand::new(assert_cmd::cargo::cargo_bin("ptty"));
+    ptty.env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", dir)
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", dir.join("runtime"))
+        .arg("--config")
+        .arg(&config)
+        .arg("--trace-io")
+        .arg(trace)
+        .args(args)
+        .stdin(stdin);
+    // SAFETY: setrlimit is a system call on a value prepared before the fork;
+    // it runs in the forked child before exec and allocates nothing.
+    unsafe {
+        ptty.pre_exec(move || {
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    ptty.output().expect("ptty runs")
+}
+
+// A write past the caller's file size limit (`ulimit -f`) fails and raises
+// SIGXFSZ. The trace knew only its own 64 MiB limit, so under a smaller one
+// the signal ended the session that was being recorded, with status 153 and
+// no message, at a point the recorded output chose. The trace now stops at
+// the caller's limit as it stops at its own, and the session goes on.
+#[test]
+#[cfg(unix)]
+fn trace_stops_at_the_callers_file_size_limit_and_the_session_goes_on() {
+    const SCRIPT: &str = "i=0; while [ $i -lt 400 ]; do echo \"line $i of output\"; i=$((i+1)); done; \
+         exit 7";
+    let mut failures = Vec::new();
+    // The middle limit is shorter than the truncation marker, and the last
+    // one leaves no room for a single byte.
+    for limit in [4096_u64, 20, 0] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let trace = temp.path().join("trace.log");
+
+        let output = traced_run_under_file_size_limit(
+            temp.path(),
+            limit,
+            &trace,
+            &["--", "/bin/sh", "-c", SCRIPT],
+            Stdio::null(),
+        );
+
+        let contents = fs::read_to_string(&trace).expect("trace reads");
+        // How the reads from the PTY fall decides what is left for the
+        // marker, so it is only checked where it is written.
+        let marker = format!("---- trace truncated at {limit} bytes ----\n");
+        let marker_is_last = match contents.matches("truncated").count() {
+            0 => true,
+            1 => contents.ends_with(&marker),
+            _ => false,
+        };
+        if output.status.code() != Some(7)
+            || !String::from_utf8_lossy(&output.stdout).contains("line 399 of output")
+            || !output.stderr.is_empty()
+            || contents.len() as u64 != limit
+            || !marker_is_last
+        {
+            failures.push(format!(
+                "limit {limit}: {}, {} bytes of output, stderr {:?}, trace of {} bytes ending in {:?}",
+                output.status,
+                output.stdout.len(),
+                String::from_utf8_lossy(&output.stderr),
+                contents.len(),
+                &contents[contents.len().saturating_sub(60)..],
+            ));
+        }
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// The same in stdin mode, where SIGXFSZ ended PrismTTY itself. A file that
+// fits in one read is one trace line, too long for the limit, so the whole
+// trace is known: filled up to the limit, with the marker last, and the
+// marker names the caller's limit.
+#[test]
+#[cfg(unix)]
+fn stdin_mode_trace_stops_at_the_callers_file_size_limit() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let trace = temp.path().join("trace.log");
+    let input = temp.path().join("input.txt");
+    let lines: String = (0..400).map(|n| format!("line {n} of output\n")).collect();
+    fs::write(&input, &lines).expect("input writes");
+
+    let output = traced_run_under_file_size_limit(
+        temp.path(),
+        4096,
+        &trace,
+        &[],
+        Stdio::from(fs::File::open(&input).expect("input opens")),
+    );
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output.stdout == lines.as_bytes(), "the output was cut");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let marker = "---- trace truncated at 4096 bytes ----\n";
+    assert_eq!(
+        fs::read_to_string(&trace).expect("trace reads"),
+        format!("{}\n{marker}", "-".repeat(4096 - marker.len() - 1))
     );
 }
 
@@ -4495,6 +4703,344 @@ fn runtime_dir_override_keeps_its_permissions() {
         .assert()
         .success();
     assert_eq!(mode(&missing), 0o700);
+}
+
+/// `prismtty` with nothing in its environment but a home, a config folder
+/// and `runtime` as the value of PRISMTTY_RUNTIME_DIR, as it is written.
+#[cfg(unix)]
+fn prismtty_with_runtime_dir(dir: &std::path::Path, runtime: &std::ffi::OsStr) -> StdCommand {
+    let mut command = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"));
+    command
+        .env_clear()
+        .env("HOME", dir.join("home"))
+        .env("XDG_CONFIG_HOME", dir.join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", runtime);
+    command
+}
+
+/// The names in `dir`, sorted.
+#[cfg(unix)]
+fn entry_names(dir: &std::path::Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .expect("directory reads")
+        .map(|entry| {
+            entry
+                .expect("entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    names
+}
+
+// A final slash or `/.` on PRISMTTY_RUNTIME_DIR names the same directory, but
+// the system then follows a symbolic link at that name, so the open that
+// refuses a link saw none. The directory behind the link got `pids.d` and
+// `reload`, the files in a `pids.d` already there were removed, and the
+// directory a dangling link names was created. Each spelling is refused in
+// the words used for the link itself, by `--reload` and by a session.
+#[cfg(unix)]
+#[test]
+fn runtime_dir_link_with_a_final_slash_or_dot_is_refused_like_the_link() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let config = dir.join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    // Directories of the user's: an empty one, one with a `pids.d` and a
+    // `reload` of its own, and one that does not exist.
+    let empty = dir.join("empty");
+    let used = dir.join("used");
+    let missing = dir.join("missing");
+    fs::create_dir(&empty).expect("directory creates");
+    fs::create_dir_all(used.join("pids.d")).expect("directory creates");
+    for private in [&empty, &used, &used.join("pids.d")] {
+        fs::set_permissions(private, fs::Permissions::from_mode(0o700)).expect("mode sets");
+    }
+    fs::write(used.join("pids.d").join("notes.txt"), "keep\n").expect("file writes");
+    fs::write(used.join("reload"), "mine\n").expect("file writes");
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+
+    let mut failures = Vec::new();
+    for (name, target) in [
+        ("to-empty", &empty),
+        ("to-used", &used),
+        ("dangling", &missing),
+    ] {
+        let link = dir.join(name);
+        symlink(target, &link).expect("symlink creates");
+        let refusal = format!("runtime path is not a directory: {}", link.display());
+        for suffix in ["", "/", "//", "/.", "/./", "/.//."] {
+            let mut runtime = link.clone().into_os_string();
+            runtime.push(suffix);
+            let reload = prismtty_with_runtime_dir(dir, &runtime)
+                .arg("--reload")
+                .output()
+                .expect("prismtty runs");
+            let session = Command::from_std(prismtty_with_runtime_dir(dir, &runtime))
+                .arg("--no-auto-detect")
+                .arg("--config")
+                .arg(&config)
+                .write_stdin("hello\n")
+                .output()
+                .expect("prismtty runs");
+            let seen = (
+                (
+                    reload.status.code(),
+                    text(&reload.stdout),
+                    text(&reload.stderr),
+                ),
+                (
+                    session.status.code(),
+                    text(&session.stdout),
+                    text(&session.stderr),
+                ),
+            );
+            let expected = (
+                (
+                    Some(1),
+                    String::new(),
+                    format!("prismtty: I/O error: {refusal}\n"),
+                ),
+                (
+                    Some(0),
+                    "hello\n".to_string(),
+                    format!("prismtty: live reload disabled for this session: {refusal}\n"),
+                ),
+            );
+            if seen != expected {
+                failures.push(format!("{name}{suffix}: {seen:?}"));
+            }
+        }
+    }
+    if entry_names(&empty) != [""; 0] {
+        failures.push(format!(
+            "the empty directory behind a link holds {:?}",
+            entry_names(&empty)
+        ));
+    }
+    if entry_names(&used) != ["pids.d", "reload"]
+        || entry_names(&used.join("pids.d")) != ["notes.txt"]
+        || fs::read(used.join("reload")).expect("file reads") != b"mine\n"
+    {
+        failures.push(format!(
+            "the used directory behind a link holds {:?}, its pids.d {:?}, its reload {:?}",
+            entry_names(&used),
+            entry_names(&used.join("pids.d")),
+            fs::read_to_string(used.join("reload"))
+        ));
+    }
+    if fs::symlink_metadata(&missing).is_ok() {
+        failures.push("the directory a dangling link names was created".to_string());
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+// With or without a final slash or `/.` the value is one directory: a session
+// started with one spelling is reached by `--reload` with another, and a
+// directory that does not exist yet is still created private.
+#[cfg(unix)]
+#[test]
+fn runtime_dir_with_a_final_slash_or_dot_is_the_directory_without_it() {
+    use std::io::{BufRead, BufReader};
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let config = dir.join("config.yml");
+    let rule =
+        |color: &str| format!("rules:\n  - description: hi\n    regex: hi\n    color: {color}\n");
+    let runtime = dir.join("runtime");
+    fs::create_dir(&runtime).expect("directory creates");
+    fs::set_permissions(&runtime, fs::Permissions::from_mode(0o700)).expect("mode sets");
+    let spelled = |path: &std::path::Path, suffix: &str| {
+        let mut value = path.to_path_buf().into_os_string();
+        value.push(suffix);
+        value
+    };
+
+    for (session_suffix, reload_suffix) in [("/", ""), ("", "/"), ("/./", "//.")] {
+        fs::write(&config, rule("f#ff0000")).expect("config writes");
+        let mut session = prismtty_with_runtime_dir(dir, &spelled(&runtime, session_suffix))
+            .arg("--no-auto-detect")
+            .arg("--config")
+            .arg(&config)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("prismtty starts");
+        let mut stdin = session.stdin.take().expect("stdin is piped");
+        let mut stdout = BufReader::new(session.stdout.take().expect("stdout is piped"));
+        // The session registers for reload before it reads its first line,
+        // and looks for a request after each read, before it colors the line.
+        let mut line = |input: &str| {
+            stdin.write_all(input.as_bytes()).expect("input writes");
+            let mut output = String::new();
+            stdout.read_line(&mut output).expect("output reads");
+            output
+        };
+
+        let before = line("hi\n");
+        fs::write(&config, rule("f#00ff00")).expect("config writes");
+        let reload = prismtty_with_runtime_dir(dir, &spelled(&runtime, reload_suffix))
+            .arg("--reload")
+            .output()
+            .expect("prismtty runs");
+        let after = line("hi\n");
+        drop(line);
+        drop(stdin);
+        let output = session.wait_with_output().expect("prismtty exits");
+
+        let spellings = format!("session {session_suffix:?}, --reload {reload_suffix:?}");
+        assert_eq!(
+            (
+                reload.status.code(),
+                String::from_utf8_lossy(&reload.stdout).into_owned(),
+                String::from_utf8_lossy(&reload.stderr).into_owned(),
+            ),
+            (
+                Some(0),
+                "Processes reloaded: 1\n".to_string(),
+                String::new()
+            ),
+            "{spellings}"
+        );
+        assert!(before.contains("\u{1b}["), "{spellings}: {before:?}");
+        assert!(after.contains("\u{1b}["), "{spellings}: {after:?}");
+        assert_ne!(after, before, "{spellings}: the session did not reload");
+        assert_eq!(
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stderr).into_owned()
+            ),
+            (Some(0), String::new()),
+            "{spellings}"
+        );
+    }
+    assert_eq!(entry_names(&runtime), ["pids.d", "reload"]);
+    assert_eq!(mode(&runtime), 0o700);
+
+    let missing = dir.join("new").join("runtime");
+    let output = Command::from_std(prismtty_with_runtime_dir(dir, &spelled(&missing, "/")))
+        .arg("--no-auto-detect")
+        .arg("--config")
+        .arg(&config)
+        .write_stdin("hello\n")
+        .output()
+        .expect("prismtty runs");
+    assert_eq!(
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stderr).into_owned()
+        ),
+        (Some(0), String::new())
+    );
+    assert_eq!(mode(&missing), 0o700);
+    assert_eq!(entry_names(&missing), ["pids.d"]);
+}
+
+// `a/../b` with no `a`: the first look finds nothing, although `b` exists.
+// PrismTTY then took `b` for a directory it had just made, set it to mode
+// 0700 and, on macOS, removed its allow entries. A directory PrismTTY did not
+// make keeps both and is checked like the same directory named directly.
+#[cfg(unix)]
+#[test]
+fn existing_runtime_dir_behind_a_missing_name_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let temp = tempfile::tempdir().expect("tempdir");
+    let dir = temp.path();
+    let config = dir.join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    let direct = dir.join("direct");
+    let behind = dir.join("behind");
+    for existing in [&direct, &behind] {
+        fs::create_dir(existing).expect("directory creates");
+        fs::set_permissions(existing, fs::Permissions::from_mode(0o755)).expect("mode sets");
+        // An entry that lets others only look, which the check accepts.
+        #[cfg(target_os = "macos")]
+        assert!(
+            StdCommand::new("/bin/chmod")
+                .args(["+a", "everyone allow list,search"])
+                .arg(existing)
+                .status()
+                .expect("chmod runs")
+                .success()
+        );
+    }
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    // `--reload`, then a session: the exit code, stdout and stderr of each.
+    let run = |runtime: &std::path::Path| {
+        let reload = prismtty_with_runtime_dir(dir, runtime.as_os_str())
+            .arg("--reload")
+            .output()
+            .expect("prismtty runs");
+        let session = Command::from_std(prismtty_with_runtime_dir(dir, runtime.as_os_str()))
+            .arg("--no-auto-detect")
+            .arg("--config")
+            .arg(&config)
+            .write_stdin("hello\n")
+            .output()
+            .expect("prismtty runs");
+        (
+            (
+                reload.status.code(),
+                text(&reload.stdout),
+                text(&reload.stderr),
+            ),
+            (
+                session.status.code(),
+                text(&session.stdout),
+                text(&session.stderr),
+            ),
+        )
+    };
+    let accepted = (
+        (
+            Some(0),
+            "Processes reloaded: 0\n".to_string(),
+            String::new(),
+        ),
+        (Some(0), "hello\n".to_string(), String::new()),
+    );
+    // The mode, whether the allow entry is still there, and the names.
+    let state = |path: &std::path::Path| {
+        #[cfg(target_os = "macos")]
+        let entry_kept = text(
+            &StdCommand::new("/bin/ls")
+                .arg("-lde")
+                .arg(path)
+                .output()
+                .expect("ls runs")
+                .stdout,
+        )
+        .contains(" allow list,search");
+        #[cfg(not(target_os = "macos"))]
+        let entry_kept = true;
+        (format!("{:o}", mode(path)), entry_kept, entry_names(path))
+    };
+
+    assert_eq!(run(&direct), accepted);
+    assert_eq!(run(&dir.join("a").join("..").join("behind")), accepted);
+    assert_eq!(
+        state(&direct),
+        (
+            "755".to_string(),
+            true,
+            vec!["pids.d".to_string(), "reload".to_string()]
+        )
+    );
+    assert_eq!(state(&behind), state(&direct));
+
+    // A directory that is not there is still made private, also under
+    // parents that are not there.
+    let missing = dir.join("new").join("deeper").join("runtime");
+    assert_eq!(run(&missing), accepted);
+    assert_eq!(format!("{:o}", mode(&missing)), "700");
 }
 
 // A strict umask may remove owner read permission from directories PrismTTY

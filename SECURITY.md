@@ -38,8 +38,20 @@ examples that preserve only the token shape needed to reproduce the issue.
   prompts that deliberately suppress echo (password prompts). Leave it off when
   entering credentials.
 - `--trace-io` records all PTY input and output to the trace file, including
-  typed passwords, until the file reaches 64 MiB. The file is created with
-  mode 0600. On macOS, a folder's
+  typed passwords, until the file reaches 64 MiB, or the caller's file size
+  limit (`ulimit -f`) when that is smaller. The trace ends there and the
+  session goes on: a write past the caller's limit would raise SIGXFSZ and
+  end the session, so PrismTTY does not ask for one. One case remains: the
+  file grows between PrismTTY's count and its write, because a second
+  session that traces to the same file could not lock it (for example
+  because the other was stopped while it held the lock) or because another
+  program appends to the file. The write then reaches past the limit. macOS
+  lets it through: the file ends past the limit and the session goes on.
+  Linux cuts the write at the limit and answers the rest of it with
+  SIGXFSZ, which ends that session with status 153. If a write to the trace
+  file fails, for example on a full disk, PrismTTY prints one warning and
+  stops tracing; the session goes on, and the file can end in a cut line.
+  The file is created with mode 0600. On macOS, a folder's
   access control list (ACL) can give a new file allow entries for other
   accounts. Each time PrismTTY opens the trace file it removes every allow
   entry before it writes to the file, and keeps deny entries; a file it
@@ -420,6 +432,14 @@ examples that preserve only the token shape needed to reproduce the issue.
   or delete entries in it, or change or delete the files created in it.
   PrismTTY sets its default directory, and one it creates, to mode 0700
   instead, and on macOS removes their allow entries.
+  On macOS an existing directory whose list has an allow entry that reaches
+  only its subdirectories is accepted, and a new `pids.d` in it carries that
+  entry until PrismTTY removes it a few system calls later: in that moment an
+  account the entry covers could create a name in `pids.d`. A file named
+  after a running process makes `prismtty --reload` count one session too
+  many. A directory named after a process id stays, and a session that gets
+  that id runs without live reload, with the usual warning, until you remove
+  the directory.
   Each session checks the
   runtime directory when it starts and keeps using the same directory while it
   exists, so renaming or replacing it, or `pids.d` in it, later cannot make
@@ -449,4 +469,7 @@ examples that preserve only the token shape needed to reproduce the issue.
   the directory named when the session starts:
   someone who can rename your directories in a parent of
   `PRISMTTY_RUNTIME_DIR` can still make a new session use another directory of
-  yours, which then gets a `pids.d` and a `reload` file.
+  yours, which then gets a `pids.d` and a `reload` file. If they put it there
+  in the moment after PrismTTY created a directory that did not exist and
+  before PrismTTY opened it, that directory is also set to mode 0700 and, on
+  macOS, loses its allow entries.
