@@ -34,9 +34,16 @@ examples that preserve only the token shape needed to reproduce the issue.
 
 ## Operational Cautions
 
-- `--local-echo` echoes every typed printable key, including secrets typed at
+- `--local-echo` echoes typed printable keys, including secrets typed at
   prompts that deliberately suppress echo (password prompts). Leave it off when
-  entering credentials.
+  entering credentials. The echo is written to standard output, so with
+  output redirected to a file or a pipe the typed keys, secrets included,
+  are saved there. The echo is an approximation and no record of what the
+  device received: BS and DEL are always shown as erase and Enter (CR or
+  LF) as a line break, other control keys are not shown, after `ESC [` the
+  bytes from 20 to 3F and one final byte from 40 to 7E are not shown, and
+  when a byte from 40 to 7E follows `ESC O`, neither the `O` nor that byte
+  is shown.
 - `--trace-io` records all PTY input and output to the trace file, including
   typed passwords, until the file reaches 64 MiB, or the caller's file size
   limit (`ulimit -f`) when that is smaller. The trace ends there and the
@@ -393,9 +400,11 @@ examples that preserve only the token shape needed to reproduce the issue.
   no C1 control. Outside a UTF-8 locale it skips each byte from 80 to 9F by
   itself and echoes the bytes after it as typed. In one it holds a `C2`
   until the next byte it echoes and skips the two when that byte is from 80
-  to 9F, after a CSI (`C2 9B`) also the bytes up to its final byte and after
-  an SS3 (`C2 8F`) one final byte, as for `ESC [` and `ESC O`; a byte from
-  80 to 9F with no `C2` held is echoed as text. It holds back no other cut
+  to 9F, after a CSI (`C2 9B`) also the bytes from 20 to 3F that follow and
+  one final byte from 40 to 7E, and after an SS3 (`C2 8F`) one final byte,
+  as for `ESC [` and `ESC O`; a byte from 80 to 9F with no `C2` held is
+  echoed as text. In both locales any other byte ends such a skip and is
+  handled as typed, so Enter is always shown. It holds back no other cut
   character. UTF-8 text typed where the locale is not a UTF-8 one loses its
   bytes from 80 to 9F in the echo (U+00DC, `C3 9C`, is echoed as `C3`); the
   device still receives every byte. What is written apart

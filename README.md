@@ -591,6 +591,13 @@ Important options:
   session that never leaves `generic` prints nothing.
 - `--local-echo` locally echoes printable typed keys for no-echo device
   sessions. Do not use it at hidden prompts; it will echo typed secrets.
+  The echo is written to standard output, so with output redirected to a
+  file or a pipe the typed keys, secrets included, are saved there. The
+  echo is an approximation and no record of what the device received: BS
+  and DEL are always shown as erase and Enter (CR or LF) as a line break,
+  other control keys are not shown, after `ESC [` the bytes from 20 to 3F
+  and one final byte from 40 to 7E are not shown, and when a byte from 40
+  to 7E follows `ESC O`, neither the `O` nor that byte is shown.
   For a terminal that reads as the locale says, it echoes no C1 control;
   where the locale is not a UTF-8 one it skips each byte from 80 to 9F, so
   UTF-8 text typed there is echoed incomplete.
