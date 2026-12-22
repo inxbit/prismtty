@@ -2,7 +2,8 @@ use assert_cmd::Command;
 use predicates::prelude::*;
 use std::fs;
 use std::io::Write;
-use std::process::{Command as StdCommand, Stdio};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command as StdCommand, Stdio};
 use std::thread;
 use std::time::Duration;
 
@@ -490,6 +491,211 @@ fn wrapped_command_draws_a_held_prompt_on_a_pipe_once_its_output_is_quiet() {
         String::from_utf8_lossy(&output)
     );
     assert_eq!(output, b"Choice 1:2:\nx\n");
+}
+
+/// Starts `prismtty` with the generic profile, `args` and its stdin and
+/// stdout on pipes, in an environment of its own under `home`. Returns it
+/// with the file it traces its reads to.
+fn prismtty_on_pipes(home: &Path, args: &[&str]) -> (Child, PathBuf) {
+    let config = home.join("empty.yml");
+    fs::write(&config, "rules: []\n").expect("config writes");
+    let trace = home.join("io.trace");
+    let child = StdCommand::new(assert_cmd::cargo::cargo_bin("prismtty"))
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", home)
+        .env("XDG_CONFIG_HOME", home.join("xdg"))
+        .env("PRISMTTY_RUNTIME_DIR", home.join("runtime"))
+        .env("LC_ALL", "en_US.UTF-8")
+        .args(["--profile", "generic", "--rgb", "--config"])
+        .arg(&config)
+        .arg("--trace-io")
+        .arg(&trace)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("prismtty starts");
+    (child, trace)
+}
+
+/// Waits until the trace shows `reads` reads, however long prismtty takes
+/// to start or to be given the processor.
+fn wait_for_reads(trace: &Path, reads: usize) {
+    let started = std::time::Instant::now();
+    while !fs::read_to_string(trace).is_ok_and(|trace| trace.matches(" OUT ").count() >= reads) {
+        assert!(
+            started.elapsed() < Duration::from_secs(30),
+            "prismtty made fewer than {reads} reads in 30 seconds"
+        );
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// The `OUT` records of the trace: what each read brought.
+fn reads_in_trace(trace: &Path) -> Vec<Vec<u8>> {
+    fs::read_to_string(trace)
+        .expect("trace reads")
+        .lines()
+        .filter_map(|line| line.split_once(" OUT ").map(|(_, bytes)| bytes.to_string()))
+        .map(|bytes| {
+            bytes
+                .split_whitespace()
+                .map(|byte| u8::from_str_radix(byte, 16).expect("hex byte"))
+                .collect()
+        })
+        .collect()
+}
+
+/// Starts `prismtty` as [`prismtty_on_pipes`] does and writes `first`. Once
+/// the trace shows that it has been read, writes `drip` every `gap`, at most
+/// `drips` times, until `shown` holds for what has been written back.
+/// Returns after how many drips that was, if it was, then closes stdin and
+/// returns everything written back, and the `OUT` records of the trace:
+/// what each read brought.
+fn dripped_through_pipes(
+    args: &[&str],
+    first: &[u8],
+    (drip, gap, drips): (&[u8], Duration, usize),
+    shown: impl Fn(&[u8]) -> bool,
+) -> (Option<usize>, Vec<u8>, Vec<Vec<u8>>) {
+    use std::io::Read;
+
+    let home = tempfile::tempdir().expect("scratch home");
+    let (mut child, trace) = prismtty_on_pipes(home.path(), args);
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    stdin.write_all(first).expect("input writes");
+    let mut stdout = child.stdout.take().expect("stdout pipe");
+    let (chunks, received) = std::sync::mpsc::channel();
+    let reader = thread::spawn(move || {
+        let mut buffer = [0_u8; 4096];
+        while let Ok(read @ 1..) = stdout.read(&mut buffer) {
+            if chunks.send(buffer[..read].to_vec()).is_err() {
+                break;
+            }
+        }
+    });
+    // The first piece is one read, however long prismtty takes to start.
+    wait_for_reads(&trace, 1);
+    let mut output = Vec::new();
+    let mut seen_after = None;
+    for written in 1..=drips {
+        thread::sleep(gap);
+        stdin.write_all(drip).expect("drip writes");
+        output.extend(received.try_iter().flatten());
+        if shown(&output) {
+            seen_after = Some(written);
+            break;
+        }
+    }
+    drop(stdin);
+    output.extend(received.iter().flatten());
+    reader.join().expect("reader ends");
+    assert!(child.wait().expect("prismtty exits").success());
+    (seen_after, output, reads_in_trace(&trace))
+}
+
+/// Starts `prismtty` as [`prismtty_on_pipes`] does and writes `pieces` one
+/// after the other, each as soon as the trace shows that the one before it
+/// has been read, so each piece is one read and no time is spent between two
+/// of them that the machine does not take. Then closes stdin and returns
+/// everything written back, and what each read brought.
+fn read_by_read_through_pipes(pieces: &[&[u8]]) -> (Vec<u8>, Vec<Vec<u8>>) {
+    let home = tempfile::tempdir().expect("scratch home");
+    let (mut child, trace) = prismtty_on_pipes(home.path(), &[]);
+    let mut stdin = child.stdin.take().expect("stdin pipe");
+    for (written, piece) in pieces.iter().enumerate() {
+        wait_for_reads(&trace, written);
+        stdin.write_all(piece).expect("input writes");
+    }
+    drop(stdin);
+    let output = child.wait_with_output().expect("prismtty exits");
+    assert!(output.status.success());
+    (output.stdout, reads_in_trace(&trace))
+}
+
+const EVERY_100_MS: Duration = Duration::from_millis(100);
+
+// A program that writes a word and then one dot every 100 ms never pauses
+// for the 250 ms after which PrismTTY draws a held word, and the dots make
+// the word longer, so nothing was drawn until 512 bytes had come. The word
+// is drawn while the dots still come, and no byte is lost or written twice.
+#[test]
+fn stdin_mode_draws_a_word_that_keeps_growing_while_it_still_grows() {
+    for flags in [&[][..], &["--sanitize"], &["--strip-ansi"]] {
+        let (seen_after, output, _) =
+            dripped_through_pipes(flags, b"Copying", (b".", EVERY_100_MS, 100), |output| {
+                output.starts_with(b"Copying.")
+            });
+        assert!(
+            seen_after.is_some(),
+            "{flags:?}: nothing was written back while 100 dots came 100 ms apart: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        let dots = seen_after.expect("checked");
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            format!("Copying{}", ".".repeat(dots)),
+            "{flags:?}"
+        );
+    }
+}
+
+// The same for a word in front of a string that does not end, a window
+// title here: its bytes are no part of the word, so the word was held for as
+// long as they kept coming, without any limit.
+#[test]
+fn stdin_mode_draws_a_word_while_an_unfinished_string_after_it_goes_on() {
+    for flags in [&[][..], &["--sanitize"], &["--strip-ansi"]] {
+        let (seen_after, output, _) = dripped_through_pipes(
+            flags,
+            b"Username\x1b]0;",
+            (b"a", EVERY_100_MS, 100),
+            |output| output.starts_with(b"Username"),
+        );
+        assert!(
+            seen_after.is_some(),
+            "{flags:?}: the word was not written back while the string went on: {:?}",
+            String::from_utf8_lossy(&output)
+        );
+        // The string never ended, so the end of input drops it.
+        assert_eq!(String::from_utf8_lossy(&output), "Username", "{flags:?}");
+    }
+}
+
+// A word or an address that three reads bring, each read made as soon as
+// the one before it, is still matched whole: the hold ends only 250 ms after
+// the word was first held. With a hold that ends at once, the second read
+// draws the first two parts without the third. A machine under load can take
+// longer than 250 ms between two reads, so one run in five must be colored
+// whole, and each run must show the three reads.
+#[test]
+fn stdin_mode_colors_a_word_whole_when_three_reads_bring_it_inside_the_hold() {
+    for (pieces, colored) in [
+        (
+            [&b"link e"[..], b"rr", b"or\n"],
+            "\x1b[1;38;2;255;0;0merror\x1b[0m",
+        ),
+        (
+            [&b"peer 192."[..], b"0.", b"2.1\n"],
+            "\x1b[38;2;0;255;255m192.0.2.1\x1b[0m",
+        ),
+    ] {
+        let mut outputs = Vec::new();
+        let whole = (0..5).any(|_| {
+            let (output, reads) = read_by_read_through_pipes(&pieces);
+            let output = String::from_utf8_lossy(&output).into_owned();
+            assert_eq!(reads, pieces, "the reads of {output:?}");
+            let whole = output.contains(colored);
+            outputs.push(output);
+            whole
+        });
+        assert!(
+            whole,
+            "the word was not colored whole in five runs: {outputs:?}"
+        );
+    }
 }
 
 // Outside a UTF-8 locale a Latin-1 letter at the end of the input so far is

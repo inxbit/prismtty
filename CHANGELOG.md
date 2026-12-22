@@ -249,6 +249,41 @@ All notable changes to PrismTTY are documented here.
   profile, and in all by 5 bytes for cisco, 7 for fortinet, 8 for juniper
   and for arista, 9 for arubacx, 10 for palo-alto and 11 for versa, which
   counts toward the 262,144-byte limit shared with your own rules.
+- The last word of what a program had written so far stayed hidden for as
+  long as more output kept coming less than 250 ms apart. PrismTTY holds
+  back a word that ends a read, so that it is colored as one with its rest,
+  and draws it after 250 ms of quiet output; output that keeps coming is
+  never quiet. `Copying` followed by one dot every 200 ms showed nothing
+  until the dots ended (8.5 seconds for 40 of them; the 512-byte limit comes
+  after 104 seconds), through a pipe, on a terminal and for a wrapped
+  command; with a dot every 20 ms, nothing for 12.5 to 13.7 seconds, until
+  512 bytes had come. A word in front of a control that had not ended, such
+  as `Username` and then a window title that keeps coming, stayed hidden
+  with no limit: for all 30 seconds of the run that measured it. A held word
+  is now also drawn by the first read that comes 250 ms or more after it was
+  held, so it stays hidden for about half a second at most: over several
+  runs of each, 0.42 to 0.47 seconds in the first case, 0.28 to 0.49 in the
+  second and 0.26 to 0.30 in the third. This holds for output that
+  arrives live (through a pipe, on a terminal or from a wrapped command); a
+  file is read to its end without it, and is colored as before. What you may
+  notice: a word that takes longer than 250 ms to arrive, one letter or one
+  dot at a time, can be drawn in pieces, and each piece is colored by
+  itself, so it can lose its color or get a wrong one, as a word that the
+  output pauses in already could. A word cut by two reads less than 250 ms
+  apart is still colored whole. No byte of text or of a control is added,
+  dropped or reordered; only color sequences differ. Every version up to
+  1.7.4 has the bug (1.7.4 measured, 0.2.1 read from its code).
+- When reading the output failed, PrismTTY ended without writing what it had
+  already read and was holding back: the last word of the output, or a
+  character or a control that the last read had cut. With input from a
+  terminal that PrismTTY was no longer allowed to read, `held tail 10.0.`
+  came out as `held tail `. It now writes what it holds first, as it does at
+  the end of the output, with no color left on, and then reports the same
+  error with exit status 1 as before, once that write has gone through: a
+  background writer on a terminal with `tostop` set is stopped by the write,
+  as any program is. The `--benchmark` report is still not printed for such
+  a run. A signal that ends PrismTTY can still lose held bytes. Every version
+  up to 1.7.4 has the bug (1.7.4 measured, 0.2.1 read from its code).
 
 ### Documentation
 
@@ -273,6 +308,11 @@ All notable changes to PrismTTY are documented here.
   bytes from 20 to 3F and one final byte from 40 to 7E are not shown, and
   when a byte from 40 to 7E follows `ESC O`, neither the `O` nor that byte
   is shown.
+- README.md and README.crates.md said that highlighting pauses on the
+  alternate screen "when PrismTTY reads a file or a pipe". The pause depends
+  on where the output goes: in stdin mode it applies when the output goes to
+  a file or a pipe, and with the output on a terminal highlighting goes on.
+  Both now say so. No behavior changed.
 
 ### Release and QA
 

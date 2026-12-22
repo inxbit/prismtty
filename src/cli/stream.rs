@@ -110,6 +110,11 @@ const SLOW_RULE_WARN_THRESHOLD: Duration = Duration::from_secs(5);
 /// milliseconds apart still highlights as one span; short enough that output
 /// the program has already sent never waits on its next byte, which can be
 /// seconds away (Cisco `ping` prints one dot per two-second probe).
+///
+/// The hold ends once the source has been quiet for this long (see
+/// `flush_held_after_quiet`) and, while output keeps coming from a source
+/// that is not a regular file, with the first read that comes this long or
+/// more after the tail was held (see `flush_tail_held_through_reads`).
 pub(super) const PROGRAM_OUTPUT_HOLDBACK: Duration = Duration::from_millis(250);
 
 /// A macOS PTY reader uses this private error to give the stream an idle turn
@@ -697,10 +702,15 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         session.flush_input_echo(writer, &trace)?;
     }
     flush_echoed_letter(&mut session, &mut chunk_filter, writer, &trace, &input)?;
+    let mut held_tail = HeldTail {
+        since: None,
+        reads_a_file: input.idle_fd.is_some() && waiting_fd.is_none(),
+    };
+    flush_tail_held_through_reads(&mut held_tail, &mut session, writer, &trace, &input)?;
     report_rule_messages(&mut session, writer, &trace, &input)?;
     flush_before_wait(&mut session, writer, &trace, &input)?;
 
-    loop {
+    let read_error = loop {
         // No echo trigger drew the held-back tail, so it is most likely
         // program output whose next byte may complete it. Wait for that byte
         // only so long; a program that has gone quiet still gets its output
@@ -722,6 +732,8 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
                 &trace,
                 &input,
             )?;
+            // What it left held is held from the next read on.
+            held_tail.since = None;
         }
         let read = match read_retrying_eintr(&mut reader, &mut buffer) {
             Err(error) if is_provisional_eof_idle(&error) => {
@@ -734,13 +746,16 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
                     &trace,
                     &input,
                 )?;
+                held_tail.since = None;
                 continue;
             }
-            result => result?,
+            // What was read before the error is still written, as the end of
+            // input writes it: the last word of the output, or a character
+            // or a control the last read cut, is held back until then.
+            Err(error) => break Some(error),
+            Ok(0) => break None,
+            Ok(read) => read,
         };
-        if read == 0 {
-            break;
-        }
         trace.log("OUT", &buffer[..read]);
         let chunk = prepare_chunk(
             &buffer[..read],
@@ -843,19 +858,59 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             session.flush_input_echo(writer, &trace)?;
         }
         flush_echoed_letter(&mut session, &mut chunk_filter, writer, &trace, &input)?;
+        flush_tail_held_through_reads(&mut held_tail, &mut session, writer, &trace, &input)?;
         report_rule_messages(&mut session, writer, &trace, &input)?;
         flush_before_wait(&mut session, writer, &trace, &input)?;
+    };
+
+    let finished = finish_stream(
+        &mut session,
+        &mut chunk_filter,
+        (auto_detect_pending && bytes_since_auto_detect > 0).then_some(&detection_sample[..]),
+        writer,
+        &trace,
+        &input,
+    );
+    // A stream that a read error ended has still written what it had read.
+    // The read error is the one it reports, also when a step after it failed.
+    if let Some(error) = read_error {
+        return Err(error.into());
+    }
+    finished?;
+
+    if options.benchmark {
+        print_benchmark_report(
+            session.benchmark_report(),
+            input_bytes,
+            started.elapsed().as_secs_f64(),
+        );
     }
 
+    Ok(())
+}
+
+/// The steps of the end of input: writes what the stream has read and still
+/// holds, closes what it left open on the terminal, and makes the reports of
+/// the end. `detection_sample` is the sample of startup detection when it
+/// has bytes that no pass has seen.
+fn finish_stream<W: Write>(
+    session: &mut HighlightSession<'_>,
+    chunk_filter: &mut ChunkFilterState,
+    detection_sample: Option<&[u8]>,
+    writer: &mut WellFormedUtf8<&mut W>,
+    trace: &IoTrace,
+    input: &InputSource,
+) -> Result<(), CliError> {
+    let options = session.options;
     // Output that ended mid-line has had no pass since, and no later read will
     // bring the line end that triggers one. Make it now, so a signal on an
     // unterminated last line still selects its profile and the tail held back
     // until `finish` is drawn with it.
-    if auto_detect_pending && bytes_since_auto_detect > 0 {
+    if let Some(detection_sample) = detection_sample {
         let next_profile_names =
-            select_profile_names_with_store(options, session.profile_store(), &detection_sample)?;
+            select_profile_names_with_store(options, session.profile_store(), detection_sample)?;
         if next_profile_names.as_slice() != session.profile_names() {
-            apply_automatic_profile_switch(&mut session, writer, &trace, None, next_profile_names);
+            apply_automatic_profile_switch(session, writer, trace, None, next_profile_names);
         }
     }
 
@@ -874,23 +929,14 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         } else {
             std::mem::take(&mut chunk_filter.carry)
         };
-        session.push(writer, &trace, &AnsiChunk::new(trailing))?;
+        session.push(writer, trace, &AnsiChunk::new(trailing))?;
     }
-    session.finish(writer, &trace)?;
+    session.finish(writer, trace)?;
     writer.end_of_input()?;
     // A last line with no newline is matched only now.
-    report_rule_messages(&mut session, writer, &trace, &input)?;
+    report_rule_messages(session, writer, trace, input)?;
     writer.flush()?;
     session.report_current();
-
-    if options.benchmark {
-        print_benchmark_report(
-            session.benchmark_report(),
-            input_bytes,
-            started.elapsed().as_secs_f64(),
-        );
-    }
-
     Ok(())
 }
 
@@ -948,6 +994,108 @@ fn flush_held_after_quiet<W: Write>(
         flush_before_wait(session, writer, trace, input)?;
     }
     write_held_letter(session, chunk_filter, writer, trace, b"holdback")
+}
+
+/// Whether a tail that has been held back for `held_for` has waited out
+/// [`PROGRAM_OUTPUT_HOLDBACK`].
+fn hold_is_over(held_for: Duration) -> bool {
+    held_for >= PROGRAM_OUTPUT_HOLDBACK
+}
+
+/// Since when the stream has held back the tail it holds.
+#[derive(Default)]
+struct HeldTail {
+    since: Option<Instant>,
+    /// The stream reads a regular file. The rest of a file is already
+    /// there: its next read comes at once, and the end of the input draws
+    /// the tail. So the age of its tail is not asked, and a file is drawn
+    /// the same however long the time between two of its reads is.
+    reads_a_file: bool,
+}
+
+impl HeldTail {
+    /// After a read that leaves a tail held, at `now`: whether it is drawn
+    /// now. `kept` says whether bytes of it were held before that read. A
+    /// tail that is all of this read starts its wait here, and the wait of
+    /// one that is older does not start again.
+    fn due(&mut self, kept: bool, now: Instant) -> bool {
+        match self.since {
+            Some(since) if kept => hold_is_over(now.saturating_duration_since(since)),
+            _ => {
+                self.since = Some(now);
+                false
+            }
+        }
+    }
+}
+
+/// After a read: draws the tail the stream still holds back when bytes of it
+/// were held before that read and have been held for
+/// [`PROGRAM_OUTPUT_HOLDBACK`]. Output that keeps coming in reads less than
+/// the holdback apart never gives the loop the quiet turn of
+/// [`flush_held_after_quiet`]: a word that each read makes longer, or one in
+/// front of a control whose end does not come, waited for the end of that
+/// output. A tail the read drew and replaced with a new one starts its wait
+/// again, so a word that two reads less than the holdback apart cut is still
+/// matched whole.
+///
+/// Only a read asks, never the clock alone, so the loop does not wake up for
+/// it: a read costs one check while nothing is held and one reading of the
+/// clock while something is. What it draws is what the quiet turn draws.
+/// Once the wrapped command has exited the end of the stream draws the tail,
+/// as it does in front of a quiet source. A regular file is not asked at
+/// all (see [`HeldTail::reads_a_file`]).
+fn flush_tail_held_through_reads<W: Write>(
+    held_tail: &mut HeldTail,
+    session: &mut HighlightSession<'_>,
+    writer: &mut W,
+    trace: &IoTrace,
+    input: &InputSource,
+) -> Result<(), CliError> {
+    if held_tail.reads_a_file {
+        return Ok(());
+    }
+    if !session.streaming.holds_output() {
+        held_tail.since = None;
+        return Ok(());
+    }
+    if !held_tail.due(session.streaming.kept_held_bytes(), held_clock())
+        || session.child_exit_seen()
+    {
+        return Ok(());
+    }
+    // What is held is looked at only now. A control or a character that a
+    // read cut is not drawn without its rest: when that is all there is,
+    // nothing is written, and the next read asks again.
+    let echo_held = input.interactive && !session.buffered_echo().is_empty();
+    if !echo_held && !session.holds_tail() {
+        return Ok(());
+    }
+    held_tail.since = None;
+    trace.log("FLUSH", b"holdback");
+    if echo_held {
+        session.flush_input_echo(writer, trace)?;
+    }
+    if session.holds_tail() {
+        session.flush_held_tail(writer, trace)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test hook: time added to [`held_clock`] on this thread, so a test
+    /// lets the holdback pass between two reads without a sleep.
+    static HELD_CLOCK_AHEAD: std::cell::Cell<Duration> =
+        const { std::cell::Cell::new(Duration::ZERO) };
+}
+
+/// The time on the clock that the hold of a tail is measured with.
+fn held_clock() -> Instant {
+    #[cfg(test)]
+    return Instant::now() + HELD_CLOCK_AHEAD.with(std::cell::Cell::get);
+    #[cfg(not(test))]
+    Instant::now()
 }
 
 /// Writes the letter of [`ChunkFilterState::held_letter`] when the
@@ -1910,7 +2058,8 @@ fn prepare_chunk(
 ///
 /// A tail none of these match is program output and stays buffered, as does
 /// such a letter, but only for [`PROGRAM_OUTPUT_HOLDBACK`]: the read loop
-/// draws it once the source has been quiet that long.
+/// draws it once the source has been quiet that long, and the tail also with
+/// the first read that comes that long or more after it was held.
 fn should_flush_input_echo(
     interactive: bool,
     pty_fd: Option<RawFd>,
@@ -2975,6 +3124,1085 @@ mod tests {
         }
     }
 
+    /// What the stream writes for each of `reads` with the generic profile
+    /// and the flags of `mode` (strip, sanitize): entry `n` after read `n`,
+    /// the last at the end of input. The source is never quiet for the
+    /// holdback, and before each read after the first, `apart` passes on the
+    /// clock that a hold is measured with, without a sleep. `pty_fd` is the
+    /// wrapped command's terminal, for an interactive stream that has one.
+    fn stream_writes_with_reads_apart(
+        reads: &[&[u8]],
+        interactive: bool,
+        pty_fd: Option<std::os::fd::RawFd>,
+        mode: (bool, bool),
+        apart: std::time::Duration,
+    ) -> Vec<Vec<u8>> {
+        stream_writes_with_reads_apart_in(reads, interactive, pty_fd, mode, apart, |_| {})
+    }
+
+    /// As [`stream_writes_with_reads_apart`], with the session passed to
+    /// `prepare` before the stream starts.
+    fn stream_writes_with_reads_apart_in(
+        reads: &[&[u8]],
+        interactive: bool,
+        pty_fd: Option<std::os::fd::RawFd>,
+        mode: (bool, bool),
+        apart: std::time::Duration,
+        prepare: impl FnOnce(&mut super::PreparedSession<'_>),
+    ) -> Vec<Vec<u8>> {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        struct Reads(VecDeque<Vec<u8>>, Rc<Cell<usize>>, Duration);
+        impl Read for Reads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.1.get() > 0 {
+                    super::HELD_CLOCK_AHEAD.with(|ahead| ahead.set(ahead.get() + self.2));
+                }
+                self.1.set(self.1.get() + 1);
+                match self.0.pop_front() {
+                    Some(read) => {
+                        buf[..read.len()].copy_from_slice(&read);
+                        Ok(read.len())
+                    }
+                    None => Ok(0),
+                }
+            }
+        }
+        struct Writes(Rc<RefCell<Vec<Vec<u8>>>>, Rc<Cell<usize>>);
+        impl Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut()[self.1.get() - 1].extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            force_rgb: true,
+            strip_ansi: mode.0,
+            sanitize: mode.1,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let input = super::InputSource {
+            interactive,
+            pty_fd,
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let reads_made = Rc::new(Cell::new(0));
+        let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
+        let reader = Reads(
+            reads.iter().map(|read| read.to_vec()).collect(),
+            reads_made.clone(),
+            apart,
+        );
+        let mut writer = Writes(writes.clone(), reads_made);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let mut prepared = generic_session(&options, interactive);
+        prepare(&mut prepared);
+        super::highlight_stream(reader, &mut writer, prepared, input, None, trace, None)
+            .expect("highlight_stream succeeds");
+        writes.take()
+    }
+
+    /// A session with the built-in generic profile, whatever profiles the
+    /// host of the tests has.
+    fn generic_session(
+        options: &crate::cli::args::Options,
+        interactive: bool,
+    ) -> super::PreparedSession<'_> {
+        let session = super::HighlightSession::new(
+            options,
+            crate::profiles::ProfileStore::builtin(),
+            interactive,
+            vec!["generic".to_string()],
+        )
+        .expect("session builds");
+        super::PreparedSession { session }
+    }
+
+    // The hold is over once it has lasted the holdback, and no sooner.
+    #[test]
+    fn a_hold_is_over_once_it_has_lasted_the_holdback() {
+        use std::time::Duration;
+
+        let holdback = super::PROGRAM_OUTPUT_HOLDBACK;
+        assert!(!super::hold_is_over(Duration::ZERO));
+        assert!(!super::hold_is_over(holdback - Duration::from_millis(1)));
+        assert!(super::hold_is_over(holdback));
+        assert!(super::hold_is_over(holdback * 400));
+    }
+
+    // The clock of a held tail starts at the read that first leaves it
+    // held and does not start over at the reads after it, however close
+    // together they come: the first of them that comes the holdback or more
+    // after that start draws the tail. A read that drew what was held and
+    // holds a tail of its own starts the clock again.
+    #[test]
+    fn a_held_tail_is_due_the_holdback_after_the_read_that_first_held_it() {
+        let holdback = super::PROGRAM_OUTPUT_HOLDBACK;
+        let step = holdback / 5;
+        let start = std::time::Instant::now();
+        let mut tail = super::HeldTail::default();
+        assert!(!tail.due(false, start), "first held");
+        for reads in 1..5 {
+            assert!(!tail.due(true, start + step * reads), "read {reads}");
+        }
+        assert!(tail.due(true, start + step * 5), "the holdback after");
+        assert!(tail.due(true, start + step * 6), "and still, until drawn");
+
+        // A tail of the read's own, also long after the first one was held.
+        assert!(!tail.due(false, start + holdback * 8));
+        assert!(!tail.due(true, start + holdback * 8 + step * 4));
+        assert!(tail.due(true, start + holdback * 9));
+
+        // Nothing was held before: the clock starts, whatever the read kept.
+        let mut tail = super::HeldTail::default();
+        assert!(!tail.due(true, start));
+        assert!(tail.due(true, start + holdback));
+    }
+
+    // A word that never stops growing and never pauses for the holdback:
+    // `Copying` and a dot every 100 ms. It was held until 512 bytes of it had
+    // come. Now the read that leaves it held the holdback after it was first
+    // held draws what has come, and the dots after it are held anew.
+    #[test]
+    fn output_that_keeps_coming_draws_a_held_word_once_it_has_waited_out_the_holdback() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut reads = vec![b"Copying".as_slice()];
+        reads.extend([b".".as_slice(); 10]);
+        let mut expected = vec![Vec::new(); reads.len() + 1];
+        expected[3] = b"Copying...".to_vec();
+        expected[7] = b"....".to_vec();
+        expected[11] = b"...".to_vec();
+        for (interactive, pty_fd) in [
+            (false, None),
+            (true, None),
+            (true, Some(pty.master.as_raw_fd())),
+        ] {
+            let writes = stream_writes_with_reads_apart(
+                &reads,
+                interactive,
+                pty_fd,
+                (false, false),
+                Duration::from_millis(100),
+            );
+            let drawn: Vec<Vec<u8>> = writes
+                .iter()
+                .map(|write| super::strip_ansi(write))
+                .collect();
+            assert_eq!(
+                drawn, expected,
+                "interactive {interactive}, terminal {pty_fd:?}"
+            );
+        }
+    }
+
+    // A word in front of a string that does not end: the bytes of the string
+    // add nothing to the word, so its 512 bytes never ended the hold, and it
+    // stayed off the screen for as long as the string went on. It is drawn
+    // by the read that comes the holdback after it was held, once, and the
+    // reads after that draw nothing: the unfinished string is no held word.
+    #[test]
+    fn a_word_in_front_of_an_unfinished_string_is_drawn_while_the_string_goes_on() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut reads = vec![b"Username\x1b]0;".as_slice()];
+        reads.extend([b"a".as_slice(); 9]);
+        let mut expected = vec![Vec::new(); reads.len() + 1];
+        expected[3] = b"Username".to_vec();
+        for mode in MODES {
+            for (interactive, pty_fd) in [
+                (false, None),
+                (true, None),
+                (true, Some(pty.master.as_raw_fd())),
+            ] {
+                let writes = stream_writes_with_reads_apart(
+                    &reads,
+                    interactive,
+                    pty_fd,
+                    mode,
+                    Duration::from_millis(100),
+                );
+                assert_eq!(
+                    writes, expected,
+                    "{mode:?}, interactive {interactive}, terminal {pty_fd:?}"
+                );
+            }
+        }
+    }
+
+    // A word or an address that reads cut in three or four, with all of it
+    // there before the holdback is over, is still held and colored as in one
+    // read.
+    #[test]
+    fn a_word_cut_by_reads_that_come_inside_the_holdback_is_colored_whole() {
+        use std::time::Duration;
+
+        let line = b"peer 192.0.2.1 is up, no error\n";
+        let whole = generic_stream_writes_with_quiet(&[line], false, Some(false)).concat();
+        assert!(whole.contains(&0x1b), "the line is colored: {whole:?}");
+        for first in 1..line.len() - 1 {
+            for second in first + 1..line.len() {
+                let reads = [&line[..first], &line[first..second], &line[second..]];
+                let writes = stream_writes_with_reads_apart(
+                    &reads,
+                    false,
+                    None,
+                    (false, false),
+                    Duration::from_millis(50),
+                );
+                assert_eq!(writes.concat(), whole, "cut at {first} and {second}");
+            }
+        }
+        let reads: [&[u8]; 4] = [b"peer 192.", b"0.", b"2.", b"1 is up, no error\n"];
+        let writes = stream_writes_with_reads_apart(
+            &reads,
+            false,
+            None,
+            (false, false),
+            Duration::from_millis(60),
+        );
+        assert_eq!(writes.concat(), whole);
+    }
+
+    // A busy stream: every read ends inside a word or an address, or right
+    // after one, and the holdback passes on the clock between any two reads.
+    // Each read completes the tail of the read before it and holds one of
+    // its own, whose wait starts with that read. So no tail is ever as old
+    // as the holdback, and each word is colored whole: the output is that of
+    // the same reads with no time between them.
+    #[test]
+    fn a_stream_whose_every_read_cuts_a_word_is_colored_as_with_no_time_between_its_reads() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let line = b"interface down error 192.0.2.1 up\n";
+        // Inside `down`, inside `error`, inside the address, after it.
+        let cuts = [12, 18, 25, 31];
+        let mut reads: Vec<Vec<u8>> = Vec::new();
+        let mut carried: Vec<u8> = Vec::new();
+        for round in 0..12 {
+            let cut = cuts[round % cuts.len()];
+            let mut read = std::mem::take(&mut carried);
+            read.extend_from_slice(&line[..cut]);
+            carried = line[cut..].to_vec();
+            reads.push(read);
+        }
+        reads.push(carried);
+        let reads: Vec<&[u8]> = reads.iter().map(Vec::as_slice).collect();
+        let whole = generic_stream_writes_with_quiet(&[line], false, Some(false)).concat();
+        for (interactive, pty_fd) in [
+            (false, None),
+            (true, None),
+            (true, Some(pty.master.as_raw_fd())),
+        ] {
+            for mode in MODES {
+                let at_once = stream_writes_with_reads_apart(
+                    &reads,
+                    interactive,
+                    pty_fd,
+                    mode,
+                    Duration::ZERO,
+                )
+                .concat();
+                if !interactive && mode == (false, false) {
+                    assert_eq!(at_once, whole.repeat(12), "each line as in one read");
+                }
+                for apart in [300, 1000] {
+                    let timed = stream_writes_with_reads_apart(
+                        &reads,
+                        interactive,
+                        pty_fd,
+                        mode,
+                        Duration::from_millis(apart),
+                    )
+                    .concat();
+                    assert_eq!(
+                        String::from_utf8_lossy(&timed),
+                        String::from_utf8_lossy(&at_once),
+                        "interactive {interactive}, terminal {pty_fd:?}, {mode:?}, {apart} ms between the reads"
+                    );
+                }
+            }
+        }
+    }
+
+    // What a quiet release leaves held starts its wait again with the next
+    // read. A character at the end of a read, in front of a control that the
+    // read cut (`\xc3`, then `ESC [ 3`), is held as cut off, and no release
+    // draws it alone. The read after it is held too, for the output that
+    // waits after it, and comes later than the holdback after the character.
+    // With no release between the two it is drawn at once, by what the
+    // character has waited, as the text typed at a prompt, without the
+    // color the program gave it. After a release, at the provisional end of
+    // input or on a quiet source, it is drawn with the output it waits for.
+    // The quiet-source case is staged: the stand-in says "quiet" while the
+    // next read waits in the pipe, which one descriptor in a session does
+    // not do as far as a review could tell. The provisional end is reached.
+    #[test]
+    fn a_quiet_release_starts_the_wait_of_what_it_leaves_held_again() {
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        for (reads, waiting, release) in [
+            (
+                [&b"% "[..], b"\xc3\x1b[3", b"2mab", b"cd\x1b[39m\n"],
+                [false, false, true, false],
+                Turn::ProvisionalEnd,
+            ),
+            (
+                [&b"x\n"[..], b"% ab\xc3\x1b[3", b"2mcd", b"ef\x1b[39m\n"],
+                [false, true, true, false],
+                Turn::QuietSource,
+            ),
+        ] {
+            let [late, released] = [Turn::LateRead, release].map(|turn| {
+                stream_writes_over_one_pipe(
+                    "generic",
+                    &reads,
+                    &waiting,
+                    true,
+                    false,
+                    Some((turn, 2)),
+                )
+                .expect("the pipe stays open for the last read")
+            });
+            assert!(
+                !late[2].is_empty() && !late.concat().windows(5).any(|at| at == b"\x1b[32m"),
+                "{release:?}, no release: {late:?}"
+            );
+            assert_eq!(
+                released[2..4],
+                [Vec::new(), [b"\xc3\x1b[3", reads[2], reads[3]].concat()],
+                "{release:?}"
+            );
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    /// What the stream writes for `content` read from a file, 8192 bytes a
+    /// read, with the generic profile and the flags of `mode` (strip,
+    /// sanitize), when `apart` passes on the clock that a hold is measured
+    /// with before each read.
+    fn file_stream_output(
+        content: &[u8],
+        interactive: bool,
+        mode: (bool, bool),
+        apart: std::time::Duration,
+    ) -> Vec<u8> {
+        use std::io::{Read, Seek, Write};
+        use std::os::fd::AsRawFd;
+
+        struct FileReads(std::fs::File, std::time::Duration);
+        impl Read for FileReads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                super::HELD_CLOCK_AHEAD.with(|ahead| ahead.set(ahead.get() + self.1));
+                self.0.read(buf)
+            }
+        }
+
+        let mut file = tempfile::tempfile().expect("temp file");
+        file.write_all(content).expect("file writes");
+        file.rewind().expect("file rewinds");
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            force_rgb: true,
+            strip_ansi: mode.0,
+            sanitize: mode.1,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let input = super::InputSource {
+            interactive,
+            pty_fd: None,
+            idle_fd: Some(file.as_raw_fd()),
+            recent_input: None,
+            terminal: None,
+            holdback: None,
+        };
+        let mut output = Vec::new();
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let prepared = generic_session(&options, interactive);
+        super::highlight_stream(
+            FileReads(file, apart),
+            &mut output,
+            prepared,
+            input,
+            None,
+            trace,
+            None,
+        )
+        .expect("highlight_stream succeeds");
+        output
+    }
+
+    // Input read from a file never pauses, so its colors do not depend on
+    // timing: a word that the end of a read cuts is completed by the next
+    // read, which draws it whole, however long after. Here every read ends
+    // inside a word or an address, and a second passes between two reads.
+    // Each read completes the word of the read before it, so no tail is
+    // kept through a read and the age of a tail is never asked: this test
+    // passes without the rule for files. The test that holds that rule is
+    // `a_file_keeps_a_cut_word_for_its_rest_through_a_read_that_brings_no_text`.
+    #[test]
+    fn a_file_is_drawn_the_same_however_far_apart_its_reads_are() {
+        use std::time::Duration;
+
+        let line = b"interface down error 192.0.2.1 up\n";
+        let content: Vec<u8> = line.iter().copied().cycle().take(10 * 8192 + 100).collect();
+        assert_eq!(&content[8191..8193], b"up", "read 1 ends inside a word");
+        assert_eq!(&content[3 * 8192 - 7..3 * 8192 + 2], b"192.0.2.1");
+        assert_eq!(&content[8 * 8192 - 3..8 * 8192 + 2], b"error");
+        for interactive in [false, true] {
+            for mode in MODES {
+                let at_once = file_stream_output(&content, interactive, mode, Duration::ZERO);
+                assert_eq!(super::strip_ansi(&at_once), content);
+                if !interactive {
+                    let whole = line.len() * (content.len() / line.len());
+                    let colored = generic_stream_writes_with_quiet(&[line], false, Some(false))
+                        .concat()
+                        .repeat(content.len() / line.len());
+                    assert_eq!(
+                        at_once[..colored.len()],
+                        colored,
+                        "{mode:?}: each of the {whole} bytes in whole lines is colored as in one read"
+                    );
+                }
+                assert_eq!(
+                    file_stream_output(&content, interactive, mode, Duration::from_secs(1)),
+                    at_once,
+                    "interactive {interactive}, {mode:?}"
+                );
+            }
+        }
+    }
+
+    // Once the wrapped command has exited, the tail waits for the end of
+    // the stream, which comes at once, as it does in front of a quiet
+    // source: reads that come long after it was held do not draw it.
+    #[test]
+    fn a_tail_held_past_the_holdback_waits_for_the_end_once_the_command_has_exited() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+        use std::time::Duration;
+
+        let reads: [&[u8]; 4] = [b"lastword", b"ab", b"cd", b"ef"];
+        let mut expected = vec![Vec::new(); reads.len() + 1];
+        expected[4] = b"lastwordabcdef".to_vec();
+        for interactive in [false, true] {
+            let writes = stream_writes_with_reads_apart_in(
+                &reads,
+                interactive,
+                None,
+                (false, false),
+                Duration::from_millis(300),
+                |prepared| prepared.end_holdback_at_child_exit(Arc::new(AtomicBool::new(true))),
+            );
+            assert_eq!(writes, expected, "interactive {interactive}");
+        }
+    }
+
+    /// `output` without its SGR sequences (`ESC [`, parameters, `m`).
+    fn without_colors(output: &[u8]) -> Vec<u8> {
+        let mut plain = Vec::new();
+        let mut at = 0;
+        while at < output.len() {
+            if output[at..].starts_with(b"\x1b[") {
+                let parameters = output[at + 2..]
+                    .iter()
+                    .take_while(|byte| matches!(byte, b'0'..=b'9' | b';' | b':'))
+                    .count();
+                if output.get(at + 2 + parameters) == Some(&b'm') {
+                    at += parameters + 3;
+                    continue;
+                }
+            }
+            plain.push(output[at]);
+            at += 1;
+        }
+        plain
+    }
+
+    // What the holdback draws between two reads is drawn by the same step
+    // that draws it in front of a quiet source, so it can write nothing that
+    // `--sanitize` or `--strip-ansi` take out. Each input here comes a byte
+    // a read with the holdback over at every read, so every tail that stays
+    // held through a read is drawn early. But for the colors, the output is
+    // byte for byte that of the same reads with no time between them. The
+    // colors taken out are those of the program as well as those of
+    // PrismTTY: whether a color sequence of the program is written can
+    // depend on how the reads fall, as it could before.
+    #[test]
+    fn a_tail_drawn_between_reads_changes_no_byte_but_colors() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let inputs: [&[u8]; 28] = [
+            b"A \x1b]52;c;QUJD\x07 error B\n",
+            b"A \x1b]52;c;QUJD\x1b\\ error B\n",
+            b"A \x1b]0;T error 192.0.2.1 B\n",
+            b"A \x1bP1$q m\x1b\\B\n",
+            b"A \x1b_Gi=1\x1b\\B\n",
+            b"A \x1bktitle\x1b\\B\n",
+            b"A \xc2\x9d0;T\xc2\x9cB\n",
+            b"A \x9d0;T\x9cB\n",
+            b"A \x9b31mB\x9b0m\n",
+            b"A \x1b]0;T\xe2\x80\x9cx\x07B\n",
+            b"word\x1b]0;T\x07s next\n",
+            b"log \x1b[1;",
+            b"log \x1b]0;T",
+            b"log \xe2\x80",
+            b"A\xe2\x80\x1b]0;T\x07\xaeB\n",
+            b"A\xc3\x1b_x\x1b\\\xa9B\n",
+            b"caf\xe9 na\xefve \xfcber\n",
+            b"caf\xe9",
+            b"x \x1b[34merror\x1b[0m y failed\n",
+            b"interface down error failed 192.0.2.1 up\n",
+            b"r1# \x1b[31mshow\x1b[0m ip\r\nout error\r\nr1# ",
+            b"user@host:~$ \x1b]0;T\x07ls error\r\n",
+            b"r1# ab\x08\x08\x1b[31mshow\x1b[0m\r\n",
+            b"a \x1b[?1049h error \x1b]0;T\x07\x1b[?1049l error\n",
+            b"addr 2001:db8::1 [2001:db8::2]:443 \x1b]0;T\x07x\n",
+            b"A \x1b]8;;http://x\x1b\\link\x1b]8;;\x1b\\B\n",
+            b"50% done\r\nhost% \x1b[1mls\x1b[0m\r\n",
+            b"\xe2\x9d\xaf \x1b[35mgit\x1b[0m st\r\n",
+        ];
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let mut drawn_early = 0;
+        for reads_utf8 in [true, false] {
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(reads_utf8)));
+            for input in inputs {
+                let reads: Vec<&[u8]> = input.chunks(1).collect();
+                for mode in MODES {
+                    for (interactive, pty_fd) in
+                        [(false, None), (true, Some(pty.master.as_raw_fd()))]
+                    {
+                        let [at_once, apart] =
+                            [Duration::ZERO, Duration::from_millis(300)].map(|apart| {
+                                stream_writes_with_reads_apart(
+                                    &reads,
+                                    interactive,
+                                    pty_fd,
+                                    mode,
+                                    apart,
+                                )
+                            });
+                        if at_once != apart {
+                            drawn_early += 1;
+                        }
+                        assert_eq!(
+                            String::from_utf8_lossy(&without_colors(&apart.concat())),
+                            String::from_utf8_lossy(&without_colors(&at_once.concat())),
+                            "{:?}, UTF-8 {reads_utf8}, {mode:?}, interactive {interactive}",
+                            String::from_utf8_lossy(input)
+                        );
+                        assert_eq!(
+                            without_colors(&apart.concat()),
+                            without_colors(&at_once.concat()),
+                            "{input:02x?}, UTF-8 {reads_utf8}, {mode:?}, interactive {interactive}"
+                        );
+                    }
+                }
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        assert!(
+            drawn_early > 200,
+            "only {drawn_early} runs drew a tail between two reads"
+        );
+    }
+
+    type HeldAtAReadError = ((bool, bool), bool, &'static [&'static [u8]]);
+
+    /// The inputs of the read-error tests: the flags (strip, sanitize),
+    /// whether the terminal reads UTF-8, and the reads, which leave bytes
+    /// held: a word, a character or a control that the end of the read cut,
+    /// an open highlight, a string that has not ended.
+    const HELD_AT_A_READ_ERROR: [HeldAtAReadError; 12] = [
+        (
+            (false, false),
+            true,
+            &[b"first error line\nheld tail 192.0."],
+        ),
+        ((false, false), true, &[b"first line\ncaf\xc3"]),
+        ((false, true), true, &[b"first line\ncaf\xc3"]),
+        ((true, false), true, &[b"first line\ncaf\xc3"]),
+        ((false, false), true, &[b"first line\ntext \x1b[3"]),
+        ((false, true), true, &[b"first line\ntext \x1b[3"]),
+        ((true, false), true, &[b"first line\ntext \x1b[3"]),
+        ((false, false), true, &[b"first line\nfatal error"]),
+        ((false, false), true, &[b"first line\nstate down 192.0.2.1"]),
+        ((false, true), true, &[b"first line\ntitle \x1b]0;T"]),
+        ((false, false), false, &[b"first line\ncaf\xe9"]),
+        (
+            (false, false),
+            true,
+            &[b"first error line\n", b"a second re", b"ad 192.0."],
+        ),
+    ];
+
+    /// What the stream wrote and returned for `reads` with the generic
+    /// profile and the flags of `mode`, when the read after them is the end
+    /// of input or, with `fails`, an error.
+    fn stream_output_until(
+        reads: &[&[u8]],
+        interactive: bool,
+        mode: (bool, bool),
+        fails: bool,
+    ) -> (Vec<u8>, Result<(), String>) {
+        struct ReadsThenEnd<'a>(std::slice::Iter<'a, &'a [u8]>, bool);
+        impl std::io::Read for ReadsThenEnd<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.next() {
+                    Some(read) => {
+                        buf[..read.len()].copy_from_slice(read);
+                        Ok(read.len())
+                    }
+                    None if self.1 => Err(std::io::Error::other("the read failed")),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            force_rgb: true,
+            strip_ansi: mode.0,
+            sanitize: mode.1,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let input = super::InputSource {
+            interactive,
+            pty_fd: None,
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let mut output = Vec::new();
+        let result = super::highlight_stream(
+            ReadsThenEnd(reads.iter(), fails),
+            &mut output,
+            generic_session(&options, interactive),
+            input,
+            None,
+            super::IoTrace::open(None).expect("no-op trace"),
+            None,
+        );
+        (output, result.map_err(|error| error.to_string()))
+    }
+
+    // A read error ended the stream where it stood: what the stream had read
+    // and was holding was never written, the last word of the output, a
+    // character or a control cut at the end of a read. It is written as the
+    // end of input writes it, with no color left on, and the read error is
+    // still what the stream returns.
+    #[test]
+    fn a_read_error_writes_what_the_end_of_input_writes() {
+        for (mode, reads_utf8, reads) in HELD_AT_A_READ_ERROR {
+            crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD
+                .with(|switch| switch.set(Some(reads_utf8)));
+            for interactive in [false, true] {
+                let (at_the_end, ended) = stream_output_until(reads, interactive, mode, false);
+                let (at_the_error, failed) = stream_output_until(reads, interactive, mode, true);
+                let case = format!(
+                    "{:?}, {mode:?}, interactive {interactive}",
+                    String::from_utf8_lossy(&reads.concat())
+                );
+                assert_eq!(ended, Ok(()), "{case}");
+                assert_eq!(
+                    failed,
+                    Err("I/O error: the read failed".to_string()),
+                    "{case}"
+                );
+                assert_eq!(
+                    String::from_utf8_lossy(&at_the_error),
+                    String::from_utf8_lossy(&at_the_end),
+                    "{case}"
+                );
+                assert_eq!(at_the_error, at_the_end, "{case}");
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+        // The cases do hold bytes back: the end of input writes more than
+        // the reads had drawn.
+        let (output, _) =
+            stream_output_until(&[b"first line\ntext \x1b[3"], false, MODES[0], false);
+        assert_eq!(output, b"first line\ntext ^[3");
+        let (output, _) = stream_output_until(&[b"first line\nfatal error"], true, MODES[0], false);
+        assert!(output.ends_with(b"error\x1b[39m"), "{output:?}");
+    }
+
+    // The last pass of startup detection belongs to the end of input: it
+    // selects the profile that the held tail is drawn with. A read error
+    // runs it too, so what it writes is still what the end of input writes.
+    #[test]
+    fn a_read_error_runs_the_detection_pass_of_the_end_of_input() {
+        use crate::cli::profile_selection::DETECTION_PASSES;
+
+        struct ReadsThenEnd(std::collections::VecDeque<&'static [u8]>, bool);
+        impl std::io::Read for ReadsThenEnd {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.pop_front() {
+                    Some(read) => {
+                        buf[..read.len()].copy_from_slice(read);
+                        Ok(read.len())
+                    }
+                    None if self.1 => Err(std::io::Error::other("the read failed")),
+                    None => Ok(0),
+                }
+            }
+        }
+
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            force_rgb: true,
+            config: Some(config.path().to_path_buf()),
+            ..crate::cli::args::Options::default()
+        };
+        let run = |fails: bool| {
+            let input = super::InputSource {
+                interactive: false,
+                pty_fd: None,
+                idle_fd: None,
+                recent_input: None,
+                terminal: None,
+                holdback: Some(std::sync::Arc::new(|| false)),
+            };
+            let reads: [&[u8]; 2] = [b"hello\n", b"Cisco IOS XE Software GigabitEthernet0/1"];
+            let mut output = Vec::new();
+            DETECTION_PASSES.with(|passes| passes.set(0));
+            let result = super::highlight_stream(
+                ReadsThenEnd(reads.into(), fails),
+                &mut output,
+                generic_session(&options, false),
+                input,
+                None,
+                super::IoTrace::open(None).expect("no-op trace"),
+                None,
+            );
+            (
+                output,
+                result.map_err(|error| error.to_string()),
+                DETECTION_PASSES.with(std::cell::Cell::get),
+            )
+        };
+
+        let (at_the_end, ended, passes_at_the_end) = run(false);
+        let (at_the_error, failed, passes_at_the_error) = run(true);
+        assert_eq!(ended, Ok(()));
+        assert_eq!(failed, Err("I/O error: the read failed".to_string()));
+        assert_eq!(
+            passes_at_the_end, 2,
+            "one for the first read and one at the end"
+        );
+        assert_eq!(passes_at_the_error, passes_at_the_end);
+        assert_eq!(
+            String::from_utf8_lossy(&at_the_error),
+            String::from_utf8_lossy(&at_the_end)
+        );
+        // The pass matters: the interface name is drawn in the color of the
+        // profile it selected.
+        assert!(
+            at_the_end.ends_with(b"mGigabitEthernet0/1\x1b[0m"),
+            "{:?}",
+            String::from_utf8_lossy(&at_the_end)
+        );
+    }
+
+    // When writing what was held fails after a read error, the read error
+    // is still the one the stream returns.
+    #[test]
+    fn a_read_error_is_returned_when_the_writes_after_it_fail_too() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+
+        struct FailingRead(Option<&'static [u8]>, Rc<Cell<bool>>);
+        impl std::io::Read for FailingRead {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                match self.0.take() {
+                    Some(read) => {
+                        buf[..read.len()].copy_from_slice(read);
+                        Ok(read.len())
+                    }
+                    None => {
+                        self.1.set(true);
+                        Err(std::io::Error::other("the read failed"))
+                    }
+                }
+            }
+        }
+        /// Takes every write until the read has failed, and none after.
+        struct FailsAfterTheRead(Vec<u8>, Rc<Cell<bool>>, usize);
+        impl std::io::Write for FailsAfterTheRead {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                if self.1.get() {
+                    self.2 += 1;
+                    return Err(std::io::Error::other("the write failed"));
+                }
+                self.0.extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let input = super::InputSource {
+            interactive: false,
+            pty_fd: None,
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let read_failed = Rc::new(Cell::new(false));
+        let mut writer = FailsAfterTheRead(Vec::new(), read_failed.clone(), 0);
+        let result = super::highlight_stream(
+            FailingRead(Some(b"first line\nheld tail 192.0."), read_failed),
+            &mut writer,
+            generic_session(&options, false),
+            input,
+            None,
+            super::IoTrace::open(None).expect("no-op trace"),
+            None,
+        );
+        assert_eq!(writer.0, b"first line\nheld tail ");
+        assert!(
+            writer.2 > 0,
+            "the held tail was not written after the error"
+        );
+        assert_eq!(
+            result.map_err(|error| error.to_string()),
+            Err("I/O error: the read failed".to_string())
+        );
+    }
+
+    /// Two inputs of three reads of 8192 bytes: the first ends inside the
+    /// word `error`, the second brings no text, and the third starts with
+    /// the rest of the word. The second is all colors, which are no text
+    /// where `--strip-ansi` takes them out, or all of it is the start of a
+    /// window title, which is no text under any flags.
+    fn inputs_with_a_read_that_brings_no_text() -> [Vec<u8>; 2] {
+        let mut cut_by_colors = b"x ".repeat(4094);
+        cut_by_colors.extend_from_slice(b"erro");
+        assert_eq!(cut_by_colors.len(), 8192);
+        cut_by_colors.extend(b"\x1b[0m".repeat(2048));
+        cut_by_colors.extend_from_slice(b"r 192.0.2.1\n");
+        let mut cut_by_a_title = b"x ".repeat(4094);
+        cut_by_a_title.extend_from_slice(b"erro\x1b]0;");
+        cut_by_a_title.extend(b"t".repeat(8188));
+        cut_by_a_title.extend_from_slice(b"\x07r 192.0.2.1\n");
+        [cut_by_colors, cut_by_a_title]
+    }
+
+    // A read of a file can bring nothing that is drawn: 8192 bytes of colors
+    // that `--strip-ansi` takes out, or of a window title. A word that the
+    // read before it cut is then still held after it, as old as the time
+    // between the reads. It still waits for its rest, which a file always
+    // has by then: how a file is drawn does not depend on timing.
+    #[test]
+    fn a_file_keeps_a_cut_word_for_its_rest_through_a_read_that_brings_no_text() {
+        use std::time::Duration;
+
+        for content in inputs_with_a_read_that_brings_no_text() {
+            for interactive in [false, true] {
+                for mode in MODES {
+                    let at_once = file_stream_output(&content, interactive, mode, Duration::ZERO);
+                    let apart =
+                        file_stream_output(&content, interactive, mode, Duration::from_secs(1));
+                    assert_eq!(
+                        String::from_utf8_lossy(&apart[apart.len() - 80..]),
+                        String::from_utf8_lossy(&at_once[at_once.len() - 80..]),
+                        "interactive {interactive}, {mode:?}"
+                    );
+                    assert_eq!(apart, at_once, "interactive {interactive}, {mode:?}");
+                }
+            }
+        }
+    }
+
+    /// What the stream writes for `content` read from a pipe, 8192 bytes a
+    /// read, with the generic profile and the flags of `mode` (strip,
+    /// sanitize): entry `n` after read `n`, the last at the end of input.
+    /// The bytes of the next read are in the pipe when a read returns, and
+    /// the source is never quiet for the holdback: the output keeps coming.
+    /// `apart` passes on the clock that a hold is measured with before each
+    /// read.
+    fn pipe_stream_writes(
+        content: &[u8],
+        interactive: bool,
+        mode: (bool, bool),
+        apart: std::time::Duration,
+    ) -> Vec<Vec<u8>> {
+        use std::cell::{Cell, RefCell};
+        use std::collections::VecDeque;
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+        use std::rc::Rc;
+
+        struct PipeReads {
+            source: std::fs::File,
+            pipe: std::fs::File,
+            reads: VecDeque<Vec<u8>>,
+            in_pipe: usize,
+            made: Rc<Cell<usize>>,
+            apart: std::time::Duration,
+        }
+        impl Read for PipeReads {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                super::HELD_CLOCK_AHEAD.with(|ahead| ahead.set(ahead.get() + self.apart));
+                self.made.set(self.made.get() + 1);
+                let read = self.in_pipe;
+                self.source.read_exact(&mut buf[..read])?;
+                self.in_pipe = match self.reads.pop_front() {
+                    Some(next) => {
+                        self.pipe.write_all(&next)?;
+                        next.len()
+                    }
+                    None => 0,
+                };
+                Ok(read)
+            }
+        }
+        struct Writes(Rc<RefCell<Vec<Vec<u8>>>>, Rc<Cell<usize>>);
+        impl Write for Writes {
+            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+                self.0.borrow_mut()[self.1.get() - 1].extend_from_slice(buf);
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (source, pipe) = nix::unistd::pipe().expect("pipe");
+        for fd in [source.as_raw_fd(), pipe.as_raw_fd()] {
+            // SAFETY: `fd` is an open descriptor this test owns.
+            let flagged =
+                unsafe { nix::libc::fcntl(fd, nix::libc::F_SETFD, nix::libc::FD_CLOEXEC) };
+            assert_eq!(flagged, 0, "FD_CLOEXEC");
+        }
+        let config = tempfile::NamedTempFile::new().expect("temp config");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            profiles: vec!["generic".to_string()],
+            no_auto_detect: true,
+            no_dynamic_profile: true,
+            force_rgb: true,
+            strip_ansi: mode.0,
+            sanitize: mode.1,
+            config: Some(config.path().to_path_buf()),
+            ..Default::default()
+        };
+        let input = super::InputSource {
+            interactive,
+            pty_fd: None,
+            idle_fd: Some(source.as_raw_fd()),
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let mut reads: VecDeque<Vec<u8>> = content.chunks(8192).map(<[u8]>::to_vec).collect();
+        let mut pipe = std::fs::File::from(pipe);
+        let first = reads.pop_front().expect("content");
+        pipe.write_all(&first).expect("pipe writes");
+        let made = Rc::new(Cell::new(0));
+        let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 2]));
+        let reader = PipeReads {
+            source: std::fs::File::from(source),
+            pipe,
+            reads,
+            in_pipe: first.len(),
+            made: made.clone(),
+            apart,
+        };
+        let mut writer = Writes(writes.clone(), made);
+        let trace = super::IoTrace::open(None).expect("no-op trace");
+        let prepared = generic_session(&options, interactive);
+        super::highlight_stream(reader, &mut writer, prepared, input, None, trace, None)
+            .expect("highlight_stream succeeds");
+        writes.take()
+    }
+
+    // The other side of the rule for files: the same two inputs through a
+    // pipe, where the output arrives live. The read that brings no text
+    // comes a second after the word was held, by the clock of the hold, so
+    // the word is drawn with that read and not with its rest. With no time
+    // between the reads it waits for its rest, as it does in a file.
+    #[test]
+    fn a_pipe_draws_a_cut_word_at_a_read_that_brings_no_text_once_the_holdback_is_over() {
+        use std::time::Duration;
+
+        let [cut_by_colors, cut_by_a_title] = inputs_with_a_read_that_brings_no_text();
+        let stripped: Vec<_> = MODES.into_iter().filter(|mode| mode.0).collect();
+        for (content, modes) in [(cut_by_colors, stripped), (cut_by_a_title, MODES.to_vec())] {
+            for interactive in [false, true] {
+                for &mode in &modes {
+                    let [at_once, apart] = [Duration::ZERO, Duration::from_secs(1)]
+                        .map(|apart| pipe_stream_writes(&content, interactive, mode, apart));
+                    let case = format!("interactive {interactive}, {mode:?}");
+                    assert_eq!(at_once.len(), 4, "three reads and the end: {case}");
+                    assert_eq!(
+                        String::from_utf8_lossy(&at_once[1]),
+                        "",
+                        "the word waits for its rest: {case}"
+                    );
+                    assert_eq!(
+                        String::from_utf8_lossy(&without_colors(&apart[1])),
+                        "erro",
+                        "the word is drawn once it has waited out the holdback: {case}"
+                    );
+                    assert_eq!(apart[0], at_once[0], "{case}");
+                    assert_eq!(
+                        String::from_utf8_lossy(&without_colors(&apart.concat())),
+                        String::from_utf8_lossy(&without_colors(&at_once.concat())),
+                        "{case}"
+                    );
+                }
+            }
+        }
+    }
+
     /// What the stream writes with `profile`, in true color, when it reads
     /// from a pipe, as a wrapped command's output is read from its terminal:
     /// read `n` returns exactly `reads[n]`. When `waiting[n]` is true, the
@@ -3010,7 +4238,7 @@ mod tests {
     ) -> Vec<Vec<u8>> {
         for _ in 0..100 {
             if let Some(writes) =
-                stream_writes_over_one_pipe(profile, reads, waiting, interactive, quiet)
+                stream_writes_over_one_pipe(profile, reads, waiting, interactive, quiet, None)
             {
                 return writes;
             }
@@ -3018,20 +4246,38 @@ mod tests {
         panic!("the write end of every pipe read as held elsewhere, or the poll failed");
     }
 
+    /// What a test lets happen in front of one read of
+    /// [`stream_writes_over_one_pipe`], which then comes twice the holdback
+    /// after the read before it, by the clock of the hold.
+    #[derive(Clone, Copy, Debug)]
+    enum Turn {
+        /// Nothing but the time.
+        LateRead,
+        /// The source reads as quiet for the holdback.
+        QuietSource,
+        /// The reader reports the provisional end of input, as the reader
+        /// of a wrapped command does on macOS.
+        ProvisionalEnd,
+    }
+
     /// One run of [`stream_writes_over_a_pipe_quiet`], or `None` when the
     /// pipe was closed for the last read and another process still held its
     /// write end once that read was read, or the poll that checks it failed.
+    /// `turn` names what happens in front of one read, and that read.
     fn stream_writes_over_one_pipe(
         profile: &str,
         reads: &[&[u8]],
         waiting: &[bool],
         interactive: bool,
         quiet: bool,
+        turn: Option<(Turn, usize)>,
     ) -> Option<Vec<Vec<u8>>> {
         use std::cell::{Cell, RefCell};
         use std::io::{Read, Write};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         use std::rc::Rc;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
 
         struct PipeReads {
             reads: Vec<Vec<u8>>,
@@ -3039,13 +4285,21 @@ mod tests {
             written: usize,
             pipe: Option<std::fs::File>,
             source: std::fs::File,
-            made: Rc<Cell<usize>>,
+            made: Arc<AtomicUsize>,
             held_elsewhere: Rc<Cell<bool>>,
+            turn: Option<(Turn, usize)>,
         }
         impl Read for PipeReads {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let index = self.made.get();
-                self.made.set(index + 1);
+                let index = self.made.load(Ordering::Relaxed);
+                if let Some((turn, _)) = self.turn.take_if(|(_, read)| *read == index) {
+                    super::HELD_CLOCK_AHEAD
+                        .with(|ahead| ahead.set(ahead.get() + 2 * super::PROGRAM_OUTPUT_HOLDBACK));
+                    if matches!(turn, Turn::ProvisionalEnd) {
+                        return Err(super::provisional_eof_idle());
+                    }
+                }
+                self.made.store(index + 1, Ordering::Relaxed);
                 let Some(len) = self.reads.get(index).map(Vec::len) else {
                     return Ok(0);
                 };
@@ -3083,10 +4337,10 @@ mod tests {
                 Ok(len)
             }
         }
-        struct Writes(Rc<RefCell<Vec<Vec<u8>>>>, Rc<Cell<usize>>);
+        struct Writes(Rc<RefCell<Vec<Vec<u8>>>>, Arc<AtomicUsize>);
         impl Write for Writes {
             fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.borrow_mut()[self.1.get() - 1].extend_from_slice(buf);
+                self.0.borrow_mut()[self.1.load(Ordering::Relaxed) - 1].extend_from_slice(buf);
                 Ok(buf.len())
             }
             fn flush(&mut self) -> std::io::Result<()> {
@@ -3121,15 +4375,22 @@ mod tests {
             ..Default::default()
         };
         let source_fd = source.as_raw_fd();
+        let made = Arc::new(AtomicUsize::new(0));
         let input = super::InputSource {
             interactive,
             pty_fd: interactive.then_some(source_fd),
             idle_fd: Some(source_fd),
             recent_input: None,
             terminal: None,
-            holdback: Some(std::sync::Arc::new(move || quiet)),
+            holdback: Some({
+                let made = made.clone();
+                Arc::new(move || {
+                    quiet
+                        || matches!(turn, Some((Turn::QuietSource, read))
+                            if read == made.load(Ordering::Relaxed))
+                })
+            }),
         };
-        let made = Rc::new(Cell::new(0));
         let held_elsewhere = Rc::new(Cell::new(false));
         let writes = Rc::new(RefCell::new(vec![Vec::new(); reads.len() + 1]));
         let reader = PipeReads {
@@ -3140,6 +4401,7 @@ mod tests {
             source: std::fs::File::from(source),
             made: made.clone(),
             held_elsewhere: held_elsewhere.clone(),
+            turn,
         };
         let mut writer = Writes(writes.clone(), made);
         let trace = super::IoTrace::open(None).expect("no-op trace");

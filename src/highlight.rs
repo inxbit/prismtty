@@ -239,6 +239,12 @@ pub struct StreamingHighlighter {
     /// one read; `finish` and `flush_buffered_echo` write it as if nothing
     /// had waited.
     pending_held_for_color_removal: bool,
+    /// True when the last push left bytes in `pending` that were there before
+    /// it, so what is held now has been held since an earlier read. The read
+    /// loop draws a tail that stays held this way once it has waited long
+    /// enough; a tail that the push drew and replaced with a new one starts
+    /// its wait again.
+    pending_kept_by_last_push: bool,
     /// True when the current visible line has been rewritten in place: a
     /// backspace or a CSI cursor-back / in-line delete moved back over text
     /// already on the line so new text could be written over it. Sticky for the
@@ -1302,6 +1308,7 @@ impl StreamingHighlighter {
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
             pending_held_for_color_removal: false,
+            pending_kept_by_last_push: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1330,6 +1337,7 @@ impl StreamingHighlighter {
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
             pending_held_for_color_removal: false,
+            pending_kept_by_last_push: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1358,6 +1366,7 @@ impl StreamingHighlighter {
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
             pending_held_for_color_removal: false,
+            pending_kept_by_last_push: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1386,6 +1395,7 @@ impl StreamingHighlighter {
             pending_from_prompt_echo_remainder: false,
             pending_from_interactive_split: false,
             pending_held_for_color_removal: false,
+            pending_kept_by_last_push: false,
             read_ends_mid_sequence: false,
             terminal_size: None,
             output_waits: false,
@@ -1494,6 +1504,7 @@ impl StreamingHighlighter {
             else {
                 self.terminal_size = None;
                 self.output_waits = false;
+                self.pending_kept_by_last_push = !self.pending.is_empty();
                 return Vec::new();
             };
             suffix
@@ -1502,10 +1513,12 @@ impl StreamingHighlighter {
         };
 
         let mut combined = std::mem::take(&mut self.pending);
+        let held_before = combined.len();
         self.pending_held_for_color_removal = false;
         combined.extend_from_slice(&incoming);
         let filtered = self.oversized_string_controls.filter_reassembled(&combined);
         let chunk = AnsiChunk::new(filtered);
+        let pushed = chunk.bytes().len();
         // Before the chunk is written: a prompt-echo prefix that the branches
         // below pass through can set a mode ahead of the part the cursor-move
         // bypass judges. A setter in that part is off the promotion list.
@@ -1513,6 +1526,9 @@ impl StreamingHighlighter {
             self.layout_modes.observe(&chunk.tokens);
         }
         let output = self.push_combined_chunk(chunk);
+        // What was held comes first in what was pushed, and what is held now
+        // is the end of it.
+        self.pending_kept_by_last_push = pushed.saturating_sub(self.pending.len()) < held_before;
         self.terminal_size = None;
         self.output_waits = false;
         output
@@ -1837,6 +1853,13 @@ impl StreamingHighlighter {
     /// before it only when none is.
     pub(crate) fn holds_output(&self) -> bool {
         !self.pending.is_empty()
+    }
+
+    /// Whether the last push left bytes held that were already held before
+    /// it: it wrote fewer bytes than were held. False when it wrote all of
+    /// them, also when it holds bytes of its own chunk since.
+    pub(crate) fn kept_held_bytes(&self) -> bool {
+        self.pending_kept_by_last_push
     }
 
     /// Draws what is held when all of it is a character cut off at its end

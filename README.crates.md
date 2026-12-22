@@ -266,10 +266,17 @@ A read can end in the middle of a word or an address. PrismTTY holds back
 such a tail, at most 512 bytes, so that it is colored as one with the read
 that completes it. A held tail is drawn after 250 ms of quiet output, also
 when the output goes to a file or a pipe, so a prompt that ends in a word
-reaches a program that reads the output and waits for it. A word or an
-address that the output pauses in for longer than that is colored in two
-parts: it can lose its color or get a wrong one, and it keeps the colors in
-force when it is drawn, even if output after it selects another profile. Input
+reaches a program that reads the output and waits for it. While output that
+arrives live (through a pipe, on a terminal or from a wrapped command) keeps
+coming, a held tail is drawn with the first read that comes 250 ms or more
+after it was held, so it stays hidden for about half a second at most; a file
+is read to its end without that limit. A word or an address that the output
+pauses in for longer than 250 ms, or that takes longer than that to arrive,
+such as a word a program writes one letter at a time or the dots it adds to
+one, can be colored in two or more parts: it can lose its color or get a
+wrong one, and it keeps the colors in force when it is drawn, even if output
+after it selects another profile. A prompt that takes longer than 250 ms to
+arrive can be drawn in two parts as well, the first without its color. Input
 read from a file (`prismtty < log`) never pauses, so its colors do not depend
 on timing.
 Output whose last word is hex digits, dots and colons with a colon before
@@ -308,11 +315,13 @@ prismtty --profile cisco < show-tech.txt
 journalctl -xe | prismtty --profile linux-unix
 ```
 
-When PrismTTY reads a file or a pipe, highlighting pauses while the alternate
-screen that full-screen programs such as `less` and `vim` draw on is active,
-and resumes when that screen is closed or the terminal is reset. Output that
-ends before then, such as a log cut off while a pager was open, stays
-unhighlighted from the switch on.
+When the output of stdin mode goes to a file or a pipe, highlighting pauses
+while the alternate screen that full-screen programs such as `less` and `vim`
+draw on is active, and resumes when that screen is closed or the terminal is
+reset. Output that ends before then, such as a log cut off while a pager was
+open, stays unhighlighted from the switch on. When the output goes to a
+terminal, as in the two examples above, highlighting goes on while the
+alternate screen is active.
 
 A wrapped command runs in the current directory. Descriptors above 2 that the
 caller passes (`ptty cmd 3<file`, `ptty diff <(a) <(b)`) reach the command as
