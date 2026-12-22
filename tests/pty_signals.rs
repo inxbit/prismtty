@@ -34,8 +34,9 @@ const CLEANUP_WAIT_LIMIT: Duration = Duration::from_secs(2);
 const THREAD_JOIN_LIMIT: Duration = Duration::from_millis(250);
 // A supervised job-control stop lasts until something continues the wrapper,
 // so the transition is sampled continuously rather than read after a fixed
-// sleep. Nothing in the kernel ends it early: a `setsid` PTY session leader
-// that stops stays stopped. Some developer machines run security tooling that
+// sleep. Nothing in the kernel ends it early: a wrapper started as a job (see
+// `spawn_wrapper_as_a_job`) that stops stays stopped until this test, its
+// parent, continues it. Some developer machines run security tooling that
 // sends SIGCONT to freshly executed binaries (observed here from a root
 // daemon, identified through `si_pid`), which truncates the stop and, because
 // SIGCONT also discards a pending SIGSTOP, can hide it from any sampler.
@@ -1640,6 +1641,46 @@ fn resumed_lines(path: &std::path::Path) -> usize {
     })
 }
 
+/// The slave of the terminal `master` belongs to, opened without making it
+/// this test's controlling terminal.
+fn open_slave(master: &dyn portable_pty::MasterPty) -> File {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .custom_flags(libc::O_NOCTTY)
+        .open(master.tty_name().expect("outer PTY tty name"))
+        .expect("open outer slave tty")
+}
+
+/// Starts `ptty -c <config> -- /bin/sh -c <script>` on the terminal `tty` the
+/// way a job-control shell starts a job: in a process group of its own, in
+/// this test's session, with this test as its parent. Something in the
+/// session can continue such a group, so a stop signal stops the wrapper
+/// there; in the group of a session's leader it is discarded (see
+/// `assert_stop_is_discarded_in_the_session_leaders_group`). The terminal is
+/// the wrapper's stdin, stdout and stderr, and not its controlling terminal.
+fn spawn_wrapper_as_a_job(scratch: &Scratch, tty: &File, script: &str) -> ProcessGuard {
+    let mut command = scratch.wrapper(&[], script);
+    command
+        .stdin(tty.try_clone().expect("stdin tty"))
+        .stdout(tty.try_clone().expect("stdout tty"))
+        .stderr(tty.try_clone().expect("stderr tty"));
+    let mut signals = at_default(&TEST_SIGNALS);
+    signals.extend(at_default(&JOB_CONTROL_TEST_SIGNALS));
+    start_with_signals(&mut command, Leader::Job, &signals);
+    let wrapper = ProcessGuard::new(command.spawn().expect("spawn ptty as a job"));
+    let pid = wrapper.pid();
+    // SAFETY: getpgid and getsid have no memory-safety preconditions.
+    let (group, leader) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+    assert!(
+        group == pid && leader != pid,
+        "the wrapper is not a job: pid {pid}, process group {group}, session {leader}"
+    );
+    wrapper
+}
+
 /// One stop and resume of a wrapped shell by `signal`. Returns what was seen
 /// when the shell's heartbeat moved while ptty was stopped, after finishing
 /// the round; every other failure panics.
@@ -1648,48 +1689,27 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
     use nix::unistd::Pid;
 
-    let marker_dir = tempfile::tempdir().expect("job-control marker directory");
-    let child_pid_path = marker_dir.path().join("child.pid");
-    let heartbeat_path = marker_dir.path().join("heartbeat");
-    let resume_path = marker_dir.path().join("resumed");
-    let size_path = marker_dir.path().join("size");
+    let scratch = Scratch::new();
+    let child_pid_path = scratch.path("child.pid");
+    let heartbeat_path = scratch.path("heartbeat");
+    let resume_path = scratch.path("resumed");
+    let size_path = scratch.path("size");
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
-    let tty_name = pair.master.tty_name().expect("outer PTY tty name");
-    let tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&tty_name)
-        .expect("open outer slave tty");
+    let tty = open_slave(&*pair.master);
     let original = tcgetattr(&tty).expect("original tty attrs");
     let mut child_guard = PidGuard::from_marker(&child_pid_path);
-    let config = marker_dir.path().join("empty.yml");
-    std::fs::write(&config, "rules: []\n").expect("empty config");
-    let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
-    builder.arg("-c");
-    builder.arg(&config);
-    builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
-    builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
-    builder.env("PRISMTTY_HEARTBEAT", &heartbeat_path);
-    builder.env("PRISMTTY_RESUMED", &resume_path);
-    builder.env("PRISMTTY_SIZE", &size_path);
-    builder.arg("sh");
-    builder.arg("-c");
-    builder.arg(
-        "trap 'echo resumed >> \"$PRISMTTY_RESUMED\"' CONT; echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; i=0; while true; do i=$((i+1)); echo $i > \"$PRISMTTY_HEARTBEAT\"; stty size > \"$PRISMTTY_SIZE\"; sleep 0.03; done",
+    let capture = CaptureTask::from_master(&*pair.master);
+    let mut ptty = spawn_wrapper_as_a_job(
+        &scratch,
+        &tty,
+        "trap 'echo resumed >> \"$SCRATCH/resumed\"' CONT; echo $$ > \"$SCRATCH/child.pid\"; echo READY; i=0; while true; do i=$((i+1)); echo $i > \"$SCRATCH/heartbeat\"; stty size > \"$SCRATCH/size\"; sleep 0.03; done",
     );
-    let child = pair
-        .slave
-        .spawn_command(builder)
-        .expect("spawn interactive ptty");
     let spawned_at = Instant::now();
     drop(pair.slave);
-    let mut ptty = PtySession::new(child, &*pair.master);
     let pid = ptty.pid();
-    let ready = ptty
-        .capture()
-        .wait_until(Duration::from_secs(10), |out| contains_bytes(out, b"READY"));
+    let ready = capture.wait_until(Duration::from_secs(10), |out| contains_bytes(out, b"READY"));
     assert!(
         contains_bytes(&ready, b"READY"),
         "wrapped child reached READY"
@@ -1823,9 +1843,7 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
             .unwrap_or(false)
     });
     if !resumed_raw {
-        let diagnostics = ptty
-            .capture()
-            .wait_until(Duration::from_millis(200), |_| false);
+        let diagnostics = capture.wait_until(Duration::from_millis(200), |_| false);
         panic!(
             "ptty did not reapply raw mode after resume; output: {:?}",
             String::from_utf8_lossy(&diagnostics)
@@ -1852,8 +1870,9 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
     assert_eq!(
-        ptty.wait_for_exit(Duration::from_secs(5)),
-        Some(128 + libc::SIGTERM as u32),
+        ptty.wait_for_exit(Duration::from_secs(5))
+            .and_then(|status| status.code()),
+        Some(128 + libc::SIGTERM),
         "ptty exits after cleanup signal"
     );
     assert!(
@@ -1871,34 +1890,385 @@ fn job_control_signals_restore_stop_and_resume_wrapper_and_child() {
     }
 }
 
-/// Smoke coverage for an ordinary foreground stop while the command is
-/// already ending. The deterministic action test and the bounded stop gate,
-/// not this timing sample, pin the macOS give-back behavior.
+/// The signals of a job-control stop, and the one that resumes it.
+const JOB_CONTROL_TEST_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT];
+
+/// A wrapper in the process group of its session's leader; here it leads the
+/// session of its terminal itself, in the terminal's foreground, as one that
+/// a terminal window, tmux, ssh or a container starts directly does. Nothing
+/// in that session can continue it, so the kernel would discard `signal` with
+/// its default action, and the wrapper discards it too: it and its command
+/// are not stopped, the terminal keeps its mode, and the session goes on to
+/// its normal end. Through 1.7.4 the wrapper stopped itself and its command
+/// with SIGSTOP there, and stayed stopped until a SIGCONT came from outside
+/// the session.
+fn assert_stop_is_discarded_in_the_session_leaders_group(signal: libc::c_int, name: &str) {
+    use std::os::unix::process::ExitStatusExt;
+
+    let scratch = Scratch::new();
+    let mut session = OnTerminal::start_with(
+        &scratch,
+        &[],
+        "trap 'echo got >> \"$SCRATCH/got\"' USR1; echo READY; i=0; \
+         until [ -e \"$SCRATCH/go\" ] || [ $i -ge 400 ]; do \
+         i=$((i+1)); echo beat >> \"$SCRATCH/beat\"; sleep 0.05; done; \
+         [ -e \"$SCRATCH/go\" ] && exit 7; exit 9",
+        &JOB_CONTROL_TEST_SIGNALS,
+    );
+    let pid = session.pid;
+    // SAFETY: getpgid and getsid have no memory-safety preconditions.
+    let (group, leader) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+    assert_eq!(
+        (group, leader),
+        (pid, pid),
+        "the wrapper does not lead its session and its process group"
+    );
+    let command = wait_for_pid_file(&scratch.sessions(), Duration::from_secs(5));
+    let raw = session.settings();
+
+    send(pid, signal);
+    // The watcher that takes the stop request passes SIGUSR1 on as well, in
+    // the order their handlers ran, and a stopped wrapper passes nothing on.
+    // The pause lets the stop request be queued first: once the command has
+    // the SIGUSR1, the request was taken and did not stop the wrapper. The
+    // normal end below fails for a stop that came later all the same.
+    thread::sleep(Duration::from_millis(100));
+    send(pid, libc::SIGUSR1);
+    wait_for_condition(Duration::from_secs(5), || {
+        process_is_stopped(pid) || lines_in(&scratch, "got") > 0
+    });
+    let beats = lines_in(&scratch, "beat");
+    let sample_until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < sample_until {
+        assert!(
+            !process_is_stopped(pid),
+            "SIG{name} stopped a wrapper that nothing in its session can continue"
+        );
+        assert!(
+            !shell_job_is_stopped(command),
+            "SIG{name} stopped the command of a wrapper that nothing in its session can continue"
+        );
+        assert!(
+            same_terminal_mode(&session.settings(), &raw),
+            "SIG{name} changed the mode of the terminal of a wrapper that it must not stop"
+        );
+        thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
+    }
+    assert_eq!(
+        lines_in(&scratch, "got"),
+        1,
+        "the SIGUSR1 sent after SIG{name} did not reach the command once"
+    );
+    assert!(
+        wait_for_condition(Duration::from_secs(5), || {
+            lines_in(&scratch, "beat") > beats
+        }),
+        "the command made no progress after SIG{name}"
+    );
+
+    std::fs::write(scratch.path("go"), "").expect("let the command end");
+    let status = session.wait(Duration::from_secs(10));
+    assert_eq!(
+        (status.signal(), status.code()),
+        (None, Some(7)),
+        "SIG{name}: {:?}",
+        String::from_utf8_lossy(&session.output())
+    );
+    assert!(
+        wait_for_condition(Duration::from_secs(1), || session.is_restored()),
+        "the terminal was not given back in its own settings after SIG{name}"
+    );
+}
+
 #[test]
-fn foreground_stop_near_teardown_does_not_strand_the_wrapper() {
-    let runtime = tempfile::tempdir().expect("runtime directory");
+fn sigtstp_is_discarded_in_the_session_leaders_process_group() {
+    assert_stop_is_discarded_in_the_session_leaders_group(libc::SIGTSTP, "TSTP");
+}
+
+#[test]
+fn sigttin_is_discarded_in_the_session_leaders_process_group() {
+    assert_stop_is_discarded_in_the_session_leaders_group(libc::SIGTTIN, "TTIN");
+}
+
+#[test]
+fn sigttou_is_discarded_in_the_session_leaders_process_group() {
+    assert_stop_is_discarded_in_the_session_leaders_group(libc::SIGTTOU, "TTOU");
+}
+
+/// A wrapper that leads a session without a controlling terminal, as one that
+/// cron, a service manager or ssh without a terminal starts: no terminal has
+/// it in its background, and the three stop signals are discarded there too.
+/// Through 1.7.4 each of them stopped it.
+#[test]
+fn stop_signals_are_discarded_in_a_session_without_a_terminal() {
+    use std::os::unix::process::ExitStatusExt;
+
+    let scratch = Scratch::new();
+    let output = scratch.path("output");
+    let mut command = scratch.wrapper(&[], &format!("echo READY; {IDLE}"));
+    command.stdout(File::create(&output).expect("output file"));
+    // Runs in the child before what `Redirected` adds.
+    start_with_signals(
+        &mut command,
+        Leader::Session,
+        &at_default(&JOB_CONTROL_TEST_SIGNALS),
+    );
+    let mut run = Redirected::spawn(&scratch, command, output);
+    run.wait_for_ready();
+    let pid = run.pid;
+    // SAFETY: getpgid and getsid have no memory-safety preconditions.
+    let (group, leader) = unsafe { (libc::getpgid(pid), libc::getsid(pid)) };
+    assert_eq!(
+        (group, leader),
+        (pid, pid),
+        "the wrapper does not lead its session and its process group"
+    );
+
+    for (signal, name) in [
+        (libc::SIGTSTP, "TSTP"),
+        (libc::SIGTTIN, "TTIN"),
+        (libc::SIGTTOU, "TTOU"),
+    ] {
+        send(pid, signal);
+        let sample_until = Instant::now() + Duration::from_millis(300);
+        while Instant::now() < sample_until {
+            assert!(
+                !process_is_stopped(pid),
+                "SIG{name} stopped a wrapper that leads a session without a terminal"
+            );
+            thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
+        }
+    }
+    send(pid, libc::SIGTERM);
+    let status = run.wait(Duration::from_secs(10));
+    assert_eq!(
+        (status.signal(), status.code()),
+        (None, Some(128 + libc::SIGTERM)),
+        "{:?}",
+        run.output()
+    );
+}
+
+/// Names the part `leaders_group_stage` plays: `leader` or `job`.
+const STAGE_PART: &str = "PTY4_STAGE_PART";
+
+/// A wrapper in the process group of its session's leader that is in the
+/// background of its terminal, with its parent in the foreground job: where
+/// bash 3.2 puts the process of a process substitution in a pipeline
+/// (`cat <(ptty cmd) | cat`). Its parent could continue that group, so the
+/// kernel does not take it as orphaned, and sends SIGTTIN again each time the
+/// wrapper's read of the terminal restarts. The wrapper must stop there, as it
+/// did through 1.7.4 and as a plain program does: a wrapper that discarded
+/// the stop would take one SIGTTIN after another in a busy loop.
+#[test]
+fn a_wrapper_in_the_leaders_group_stops_in_the_background_of_its_terminal() {
+    let scratch = Scratch::new();
+    let (master, _tty_path, tty) = open_terminal();
+    // Declared before the guards below, so the terminal is still read while
+    // they end the session.
+    let capture = CaptureTask::from_master(&*master);
+    let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+    scratch.environment(&mut command);
+    command
+        .args([
+            "--exact",
+            "leaders_group_stage",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(STAGE_PART, "leader")
+        .stdin(tty.try_clone().expect("stdin tty"))
+        .stdout(tty.try_clone().expect("stdout tty"))
+        .stderr(tty.try_clone().expect("stderr tty"));
+    start_with_signals(
+        &mut command,
+        Leader::SessionOnTerminal,
+        &at_default(&TEST_SIGNALS),
+    );
+    let stage = ProcessGuard::new(command.spawn().expect("spawn the session leader"));
+    let leader = stage.pid();
+    // Declared after the leader's guard, so it runs first, while the tree is
+    // whole.
+    let _sweep = SessionSweep::new(leader, scratch.sessions());
+    let output =
+        || String::from_utf8_lossy(&capture.wait_until(Duration::ZERO, |_| true)).into_owned();
+
+    let staged = scratch.path("staged");
+    assert!(
+        wait_for_condition(MARKER_WAIT, || staged.exists()),
+        "the staging did not start the wrapper: {:?}",
+        output()
+    );
+    let (wrapper, job) = wait_for_pid_pair(&staged, MARKER_WAIT);
+    let master_fd = master.as_raw_fd().expect("the terminal's master");
+    // SAFETY: getpgid, getsid and tcgetpgrp have no memory-safety
+    // preconditions.
+    let ids = unsafe {
+        (
+            libc::getpgid(wrapper),
+            libc::getsid(wrapper),
+            libc::getpgid(job),
+            libc::getsid(job),
+            libc::tcgetpgrp(master_fd),
+        )
+    };
+    assert_eq!(
+        ids,
+        (leader, leader, job, leader, job),
+        "the wrapper's group and session, its parent's group and session, and the terminal's \
+         foreground group"
+    );
+
+    assert!(
+        wait_for_condition(JOB_CONTROL_OBSERVE_LIMIT, || process_is_stopped(wrapper)),
+        "the wrapper keeps running in the background of its terminal: {:?}",
+        output()
+    );
+    // And it stays stopped. Something that continues a new stop once (see
+    // `JOB_CONTROL_OBSERVE_LIMIT`) costs a sample or two; a wrapper in a busy
+    // loop is never stopped.
+    let (mut samples, mut stopped) = (0u32, 0u32);
+    let sample_until = Instant::now() + Duration::from_millis(500);
+    while Instant::now() < sample_until {
+        samples += 1;
+        stopped += u32::from(process_is_stopped(wrapper));
+        thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
+    }
+    assert!(
+        stopped * 10 >= samples * 9,
+        "the wrapper was stopped in only {stopped} of {samples} samples"
+    );
+}
+
+/// The session leader and the foreground job of the test above, when
+/// `STAGE_PART` names the part; as an ordinary test it does nothing.
+///
+/// `leader` leads the session of the terminal on its stdin and ignores the
+/// stop signals, as an interactive shell does: the kernel sends the SIGTTIN
+/// for the wrapper's read to the whole process group. It starts `job` in a
+/// process group of its own and makes that group the terminal's foreground
+/// job. `job` starts the wrapper, which moves into the leader's process group
+/// before its exec, and writes the wrapper's pid and its own to
+/// `$SCRATCH/staged`. Both parts end by themselves after thirty seconds.
+#[test]
+fn leaders_group_stage() {
+    use std::os::unix::process::CommandExt;
+
+    let Some(part) = std::env::var_os(STAGE_PART) else {
+        return;
+    };
+    let _started = if part == "leader" {
+        // SAFETY: signal has no memory-safety preconditions, and SIG_IGN is a
+        // valid action for these three.
+        unsafe {
+            for signal in [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                libc::signal(signal, libc::SIG_IGN);
+            }
+        }
+        settle_fork_handlers();
+        let mut command = std::process::Command::new(std::env::current_exe().expect("test binary"));
+        command
+            .args([
+                "--exact",
+                "leaders_group_stage",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(STAGE_PART, "job");
+        // Only the child sets its group: macOS can refuse one side when the
+        // parent sets it too.
+        // SAFETY: the closure runs in the forked child before exec and only
+        // calls setpgid, which is async-signal-safe.
+        unsafe {
+            command.pre_exec(|| {
+                if libc::setpgid(0, 0) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let job = command.spawn().expect("spawn the foreground job");
+        // SAFETY: tcsetpgrp has no memory-safety preconditions; the group is
+        // the one the job made before its exec.
+        let given = unsafe { libc::tcsetpgrp(libc::STDIN_FILENO, job.id() as libc::pid_t) };
+        assert_eq!(
+            given,
+            0,
+            "make the job the terminal's foreground job: {}",
+            std::io::Error::last_os_error()
+        );
+        ProcessGuard::new(job)
+    } else {
+        assert!(
+            // SAFETY: tcgetpgrp and getpgrp have no memory-safety
+            // preconditions.
+            wait_for_condition(Duration::from_secs(5), || unsafe {
+                libc::tcgetpgrp(libc::STDIN_FILENO) == libc::getpgrp()
+            }),
+            "the job was not made the terminal's foreground job"
+        );
+        // SAFETY: getsid has no memory-safety preconditions.
+        let leader = unsafe { libc::getsid(0) };
+        let mut command =
+            std::process::Command::new(std::env::var_os("PTTY").expect("wrapper path"));
+        command
+            .arg("-c")
+            .arg(std::env::var_os("CONFIG").expect("config path"))
+            .args([
+                "--",
+                "/bin/sh",
+                "-c",
+                "echo $$ >> \"$SCRATCH/sessions\"; exec sleep 30",
+            ]);
+        let mut signals = at_default(&TEST_SIGNALS);
+        signals.extend(at_default(&JOB_CONTROL_TEST_SIGNALS));
+        start_with_signals(&mut command, Leader::Inherited, &signals);
+        // SAFETY: the closure runs in the forked child before exec and only
+        // calls setpgid, which is async-signal-safe.
+        unsafe {
+            command.pre_exec(move || {
+                if libc::setpgid(0, leader) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let wrapper = command.spawn().expect("spawn ptty");
+        let scratch =
+            std::path::PathBuf::from(std::env::var_os("SCRATCH").expect("scratch directory"));
+        // Renamed into place, so the test never reads half of it.
+        std::fs::write(
+            scratch.join("staged.new"),
+            format!("{} {}\n", wrapper.id(), std::process::id()),
+        )
+        .expect("write the pids");
+        std::fs::rename(scratch.join("staged.new"), scratch.join("staged"))
+            .expect("publish the pids");
+        ProcessGuard::new(wrapper)
+    };
+    thread::sleep(Duration::from_secs(30));
+}
+
+/// Smoke coverage for a stop of a job while its command is already ending.
+/// The wrapper is a job in a process group of its own, with the terminal as
+/// its stdio and not as its controlling terminal (see
+/// `spawn_wrapper_as_a_job`); the `set -m` tests below stop a foreground job
+/// on its controlling terminal. The deterministic action test and the
+/// bounded stop gate, not this timing sample, pin the macOS give-back
+/// behavior.
+#[test]
+fn a_stop_near_teardown_does_not_strand_the_wrapper() {
+    let scratch = Scratch::new();
     let pair = native_pty_system()
         .openpty(PtySize::default())
         .expect("openpty");
-    let config = runtime.path().join("empty.yml");
-    std::fs::write(&config, "rules: []\n").expect("empty config");
-    let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
-    builder.arg("-c");
-    builder.arg(&config);
-    builder.env("PRISMTTY_RUNTIME_DIR", runtime.path().join("runtime"));
-    builder.arg("sh");
-    builder.arg("-c");
-    builder.arg("echo READY; sleep 0.03");
-    let child = pair
-        .slave
-        .spawn_command(builder)
-        .expect("spawn interactive ptty");
+    let tty = open_slave(&*pair.master);
+    let capture = CaptureTask::from_master(&*pair.master);
+    let mut ptty = spawn_wrapper_as_a_job(&scratch, &tty, "echo READY; sleep 0.03");
     drop(pair.slave);
-    let mut ptty = PtySession::new(child, &*pair.master);
     let pid = ptty.pid();
-    let ready = ptty
-        .capture()
-        .wait_until(Duration::from_secs(5), |out| contains_bytes(out, b"READY"));
+    let ready = capture.wait_until(Duration::from_secs(5), |out| contains_bytes(out, b"READY"));
     assert!(
         contains_bytes(&ready, b"READY"),
         "wrapper never became ready"
@@ -1928,7 +2298,11 @@ fn foreground_stop_near_teardown_does_not_strand_the_wrapper() {
         }
         exit = ptty.wait_for_exit(Duration::from_secs(5));
     }
-    assert_eq!(exit, Some(0), "foreground teardown stop smoke failed");
+    assert_eq!(
+        exit.and_then(|status| status.code()),
+        Some(0),
+        "teardown stop smoke failed"
+    );
 }
 
 #[test]
@@ -4712,6 +5086,10 @@ enum Entry {
 enum Leader {
     /// The test's own, as a command run from a shell script is.
     Inherited,
+    /// The test's own, in a process group of its own, as a job-control shell
+    /// starts a job: its parent, this test, is in another group of the same
+    /// session, so the group is one that can be continued.
+    Job,
     /// A new session of its own, without a terminal.
     Session,
     /// A new session whose controlling terminal is the one on its stdin.
@@ -4801,12 +5179,16 @@ fn start_with_signals(
     settle_fork_handlers();
     let signals = signals.to_vec();
     // SAFETY: the closure runs in the forked child before exec and only calls
-    // async-signal-safe functions (setsid, ioctl, signal, sigemptyset,
-    // sigaddset, sigprocmask) on a stack-local signal set; `signals` was
-    // allocated before the fork and is only read.
+    // async-signal-safe functions (setpgid, setsid, ioctl, signal,
+    // sigemptyset, sigaddset, sigprocmask) on a stack-local signal set;
+    // `signals` was allocated before the fork and is only read.
     unsafe {
         command.pre_exec(move || {
-            if leader != Leader::Inherited && libc::setsid() == -1 {
+            if leader == Leader::Job && libc::setpgid(0, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            if matches!(leader, Leader::Session | Leader::SessionOnTerminal) && libc::setsid() == -1
+            {
                 return Err(std::io::Error::last_os_error());
             }
             if leader == Leader::SessionOnTerminal && libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1
@@ -6076,6 +6458,17 @@ struct OnTerminal {
 
 impl OnTerminal {
     fn start(scratch: &Scratch, extra: &[&std::ffi::OsStr], script: &str) -> Self {
+        Self::start_with(scratch, extra, script, &[])
+    }
+
+    /// As `start`, with each of `more` at its default action and unblocked
+    /// too.
+    fn start_with(
+        scratch: &Scratch,
+        extra: &[&std::ffi::OsStr],
+        script: &str,
+        more: &[libc::c_int],
+    ) -> Self {
         let (master, tty_path, tty) = open_terminal();
         let cooked = outer_terminal_settings(&tty, &*master);
         let mut command = scratch.wrapper(extra, script);
@@ -6085,6 +6478,7 @@ impl OnTerminal {
             .stderr(tty.try_clone().expect("stderr tty"));
         let mut signals = at_default(&TEST_SIGNALS);
         signals.extend(at_default(&FATAL_TEST_SIGNALS));
+        signals.extend(at_default(more));
         start_with_signals(&mut command, Leader::SessionOnTerminal, &signals);
         let wrapper = ProcessGuard::new(command.spawn().expect("spawn ptty"));
         let pid = wrapper.pid();

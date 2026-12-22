@@ -128,6 +128,11 @@ fn lf_needs_a_cr(flags: nix::sys::termios::OutputFlags) -> bool {
 const BROKEN_PIPE_EXIT_STATUS: u8 = 141;
 
 /// Runs the CLI using process arguments and returns the desired exit code.
+///
+/// Call it once per process. A PTY session that is sent an ending signal
+/// claims the exit of the process and the claim is never reset, so a later
+/// PTY session in the same process that is sent an ending signal never
+/// returns, and SIGTERM or SIGINT no longer end it.
 pub fn run() -> ExitCode {
     match run_inner(std::env::args_os().skip(1).collect()) {
         Ok(code) => code,
