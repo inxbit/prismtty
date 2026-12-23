@@ -54,6 +54,114 @@ const POST_EXEC_SETTLE: Duration = Duration::from_millis(2000);
 /// another continue. A test that sends one continue waits this long after it
 /// has seen the stop.
 const OBSERVED_STOP_SETTLE: Duration = Duration::from_millis(50);
+/// How many times in all a stop watch sends its stop to one wrapper when
+/// something other than the test continued the wrapper during a try (see
+/// `job_change`). Such a try is not judged: a stop that was cut short or
+/// hidden says nothing of what the wrapper does when it is left alone. The
+/// senders described at `JOB_CONTROL_OBSERVE_LIMIT` react mostly to a program
+/// shortly after its start, so the next try on the same wrapper is most
+/// often clean. A try in which nothing else continued the wrapper is the
+/// verdict, whatever it shows, and a test that expects a stop passes only on
+/// a stop it saw.
+const STOP_TRIES: u32 = 3;
+/// How long a stop watch gives a wrapper around a continue from outside. A
+/// stop that such a continue came just ahead of shows within it. A wrapper
+/// that such a continue set going again is sent the next stop this long
+/// after it is back in raw mode: it has then dropped the stop requests that
+/// were queued before its resume, and would drop a new one with them.
+const OUTSIDE_CONTINUE_SETTLE: Duration = Duration::from_millis(250);
+
+/// Longer than the second for which a wrapper that was resumed from a stop
+/// drops a SIGTTIN or SIGTTOU that reaches it in the foreground (its
+/// `STALE_STOP_WINDOW`).
+const STALE_STOP_WAIT: Duration = Duration::from_millis(1500);
+
+/// What `job_change` reports of a wrapper.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum JobChange {
+    /// It is stopped, by this signal, and the stop was not reported yet.
+    Stopped(libc::c_int),
+    /// A SIGCONT reached it since its last stop and since the last report.
+    /// macOS reports every SIGCONT, also one that met a running process or
+    /// that discarded a stop still pending, and one that the process sent
+    /// itself the same as one from outside; Linux one that ended a stop.
+    Continued,
+}
+
+/// One look of a stop watch at `pid`, a child of this test, without waiting
+/// for it and without reaping it. A watch that only asks from time to time
+/// whether the child is stopped takes a stop that something else ended
+/// between two looks for no stop at all (see `JOB_CONTROL_OBSERVE_LIMIT`).
+/// The kernel keeps the continue for the parent until it is reported or the
+/// child stops again, so a watch that asks for both sees the stop or the
+/// continue that ended it, however long it slept, when the continue came
+/// half a millisecond or more after the stop showed. An earlier one can be
+/// lost on macOS (measured: 1 to 10 of 80 at 0 to 200 microseconds, none of
+/// 80 from 500): nothing is reported then, neither stop nor continue, and
+/// the process stays suspended until one more SIGCONT while its process
+/// state says that it runs, so `process_is_stopped` does not show it
+/// either. A watch for a stop then ends at its limit with no stop seen:
+/// this report makes that false failure rarer, not impossible.
+///
+/// A continue that the test did not send makes the try one that is not
+/// judged (see `STOP_TRIES`). The report does not name the sender, so on
+/// macOS a wrapper that continues itself looks the same as one that
+/// something else continued: a wrapper that answers some stop requests with
+/// a SIGCONT to itself passes a test that expects a stop on the stop of
+/// another try. A wrapper that does so at every stop request is caught by
+/// `macos_sigcont_dispositions_stay_unchanged_and_ignore_reaches_exec` in
+/// src/cli/pty.rs, whose probe must be seen stopped at its stop request in
+/// one of three runs, not by the tests here. One that does so only now and
+/// then can pass there as well: a run that was continued is not judged.
+fn job_change(pid: libc::pid_t) -> Option<JobChange> {
+    // SAFETY: siginfo_t is a plain C struct; all-zero bytes are a valid value that waitid
+    // overwrites.
+    let mut info = unsafe { std::mem::zeroed::<libc::siginfo_t>() };
+    // SAFETY: `info` is valid for the call. Without WEXITED an exit is not reported, so the
+    // child is left to be reaped by its guard.
+    let result = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut info,
+            libc::WSTOPPED | libc::WCONTINUED | libc::WNOHANG,
+        )
+    };
+    assert_eq!(
+        result,
+        0,
+        "waitid for pid {pid}: {}",
+        std::io::Error::last_os_error()
+    );
+    // SAFETY: waitid returned 0, so `info` is populated; its pid stays 0 when there is nothing
+    // to report.
+    let (reported, status) = unsafe { (info.si_pid(), info.si_status()) };
+    match info.si_code {
+        libc::CLD_STOPPED if reported == pid => Some(JobChange::Stopped(status)),
+        libc::CLD_CONTINUED if reported == pid => Some(JobChange::Continued),
+        _ => None,
+    }
+}
+
+/// Says that try `tries` of the stop watch of `what` is not judged, or fails
+/// the test when it was the last of `STOP_TRIES`.
+fn stop_try_is_not_judged(tries: u32, what: &str) {
+    assert!(
+        tries < STOP_TRIES,
+        "{what}: in each of {STOP_TRIES} tries the wrapper or its command got a SIGCONT that \
+         this test did not send, from something else or from the wrapper itself, so none of \
+         them is a verdict"
+    );
+    // Past the test harness's capture, so that the output of a test that
+    // passes in the end shows it too, and in one write, so that the
+    // harness's own lines cannot split it.
+    let line = format!(
+        "{}: {what}: try {tries} of {STOP_TRIES} is not judged, because the wrapper or its \
+         command got a SIGCONT that this test did not send; sending the stop again\n",
+        thread::current().name().unwrap_or("a stop watch")
+    );
+    let _ = std::io::stderr().write_all(line.as_bytes());
+}
 
 struct PtyChildGuard {
     child: Option<Box<dyn portable_pty::Child + Send + Sync>>,
@@ -505,6 +613,39 @@ fn shell_job_is_stopped(pid: libc::pid_t) -> bool {
 #[cfg(target_os = "macos")]
 fn shell_job_is_stopped(pid: libc::pid_t) -> bool {
     process_is_stopped(pid)
+}
+
+/// True while a child of the shell `pid` is stopped and the shell is not. A
+/// stop of the shell's process group stops the shell with its children, so
+/// something continued the shell alone, as the senders described at
+/// `JOB_CONTROL_OBSERVE_LIMIT` do with a shell that a new binary started.
+/// The shell runs its CONT trap only once the command it waits for is over,
+/// so the stopped command is all that shows of it.
+#[cfg(target_os = "macos")]
+fn shell_was_continued_alone(pid: libc::pid_t) -> bool {
+    if process_is_stopped(pid) {
+        return false;
+    }
+    let mut children = [0 as libc::pid_t; 16];
+    // SAFETY: the buffer is valid for writes of the size passed; entries the call does not
+    // fill stay 0.
+    unsafe {
+        libc::proc_listchildpids(
+            pid,
+            children.as_mut_ptr().cast(),
+            std::mem::size_of_val(&children) as libc::c_int,
+        );
+    }
+    children
+        .iter()
+        .any(|child| *child > 0 && process_is_stopped(*child))
+}
+
+/// Not looked for on Linux, where `shell_job_is_stopped` takes a stopped
+/// child of a waiting shell for a stopped job.
+#[cfg(not(target_os = "macos"))]
+fn shell_was_continued_alone(_pid: libc::pid_t) -> bool {
+    false
 }
 
 fn process_exists(pid: libc::pid_t) -> bool {
@@ -1619,9 +1760,11 @@ fn file_counter(path: &std::path::Path) -> Option<u64> {
 }
 
 /// Runs the job-control round for `signal`, and once more if the wrapped
-/// child ran while ptty was stopped. A SIGCONT from outside (see
-/// JOB_CONTROL_OBSERVE_LIMIT) can run it for a moment in one round; ptty
-/// continuing it before its own stop would do so in every round, and fails.
+/// child ran while ptty was stopped and nothing had continued ptty (a
+/// continue of ptty itself from outside is dealt with in the round, see
+/// `STOP_TRIES`). A SIGCONT from outside to the child alone can run it for a
+/// moment in one round; ptty continuing it before its own stop would do so
+/// in every round, and fails.
 fn assert_job_control_stop_resume(signal: libc::c_int) {
     let Some(first) = job_control_round(signal) else {
         return;
@@ -1682,12 +1825,10 @@ fn spawn_wrapper_as_a_job(scratch: &Scratch, tty: &File, script: &str) -> Proces
 }
 
 /// One stop and resume of a wrapped shell by `signal`. Returns what was seen
-/// when the shell's heartbeat moved while ptty was stopped, after finishing
-/// the round; every other failure panics.
+/// when the shell's heartbeat moved while ptty was stopped and nothing had
+/// continued ptty, after finishing the round; every other failure panics.
 fn job_control_round(signal: libc::c_int) -> Option<String> {
     use nix::sys::termios::{LocalFlags, tcgetattr};
-    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-    use nix::unistd::Pid;
 
     let scratch = Scratch::new();
     let child_pid_path = scratch.path("child.pid");
@@ -1723,12 +1864,13 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
         }),
         "wrapped child heartbeat did not start"
     );
+    let is_raw = || {
+        tcgetattr(&tty)
+            .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
+            .unwrap_or(false)
+    };
     assert!(
-        wait_for_condition(Duration::from_secs(5), || {
-            tcgetattr(&tty)
-                .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
-                .unwrap_or(false)
-        }),
+        wait_for_condition(Duration::from_secs(5), is_raw),
         "ptty never entered raw mode before job-control signal {signal}"
     );
 
@@ -1738,91 +1880,148 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     if !settle.is_zero() {
         thread::sleep(settle);
     }
-    let heartbeat_before_stop = file_counter(&heartbeat_path).unwrap_or(0);
-    // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
-    assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+    let what = format!("the supervised stop for signal {signal}");
+    let mut tries = 0;
+    let (missed_freeze, stopped_heartbeat) = loop {
+        tries += 1;
+        // A SIGCONT from before this try did not end its stop.
+        let _ = job_change(pid);
+        let cont_trap_lines = resumed_lines(&resume_path);
+        let heartbeat_before_stop = file_counter(&heartbeat_path).unwrap_or(0);
+        // SAFETY: kill has no memory-safety preconditions; the target is a process this test
+        // spawned.
+        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
 
-    // Sample the whole transition instead of waiting for it and then assuming
-    // it holds: the wrapper reports its stop through waitpid, the wrapped child
-    // must be stopped too, and the terminal must be cooked while that lasts.
-    let mut observed_stop = None;
-    let mut observed_child_stopped = false;
-    let mut observed_cooked_terminal = false;
-    let deadline = Instant::now() + JOB_CONTROL_OBSERVE_LIMIT;
-    while Instant::now() < deadline {
-        // `let` chains need Rust 1.88; this crate builds on 1.85.
-        let wait_status = if observed_stop.is_none() {
-            waitpid(
-                Pid::from_raw(pid),
-                Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG),
-            )
-            .ok()
-        } else {
-            None
-        };
-        if let Some(WaitStatus::Stopped(_, stopped_by)) = wait_status {
-            observed_stop = Some(stopped_by);
+        // Sample the whole transition instead of waiting for it and then
+        // assuming it holds: the kernel reports the wrapper's stop to this
+        // test, its parent, the wrapped child must be stopped too, and the
+        // terminal must be cooked while that lasts.
+        let mut observed_stop = None;
+        let mut observed_child_stopped = false;
+        let mut observed_cooked_terminal = false;
+        // Since when a SIGCONT that this test did not send has reached the
+        // wrapper with no stop after it.
+        let mut continued_at: Option<Instant> = None;
+        // The wrapper is stopped and the wrapped shell was not seen stopped,
+        // but its CONT trap ran or a command of it is stopped (see
+        // `shell_was_continued_alone`). A stopped wrapper sends no SIGCONT,
+        // so something else continued the shell, and can have done so before
+        // any look saw its stop. The shell must be seen stopped itself: a
+        // wrapper that leaves it running fails in every try.
+        let mut shell_continued = false;
+        let deadline = Instant::now() + JOB_CONTROL_OBSERVE_LIMIT;
+        while Instant::now() < deadline {
+            match job_change(pid) {
+                Some(JobChange::Stopped(stopped_by)) => {
+                    observed_stop = Some(stopped_by);
+                    continued_at = None;
+                }
+                Some(JobChange::Continued) => {
+                    // What was seen so far belongs to a stop that is over.
+                    observed_stop = None;
+                    observed_child_stopped = false;
+                    observed_cooked_terminal = false;
+                    continued_at = Some(Instant::now());
+                }
+                None => {}
+            }
+            if !observed_child_stopped && shell_job_is_stopped(child_pid) {
+                observed_child_stopped = true;
+            }
+            if !observed_cooked_terminal
+                && tcgetattr(&tty).is_ok_and(|attrs| {
+                    attrs.local_flags.contains(LocalFlags::ICANON)
+                        && same_terminal_mode(&attrs, &original)
+                })
+            {
+                observed_cooked_terminal = true;
+            }
+            if observed_stop.is_some() && observed_child_stopped && observed_cooked_terminal {
+                break;
+            }
+            if continued_at.is_some_and(|at| at.elapsed() >= OUTSIDE_CONTINUE_SETTLE) {
+                break;
+            }
+            if observed_stop.is_some()
+                && !observed_child_stopped
+                && (resumed_lines(&resume_path) > cont_trap_lines
+                    || shell_was_continued_alone(child_pid))
+            {
+                shell_continued = true;
+                break;
+            }
+            thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
         }
-        if !observed_child_stopped && shell_job_is_stopped(child_pid) {
-            observed_child_stopped = true;
-        }
-        if !observed_cooked_terminal
-            && tcgetattr(&tty).is_ok_and(|attrs| {
-                attrs.local_flags.contains(LocalFlags::ICANON)
-                    && same_terminal_mode(&attrs, &original)
-            })
-        {
-            observed_cooked_terminal = true;
-        }
-        if observed_stop.is_some() && observed_child_stopped && observed_cooked_terminal {
-            break;
-        }
-        thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
-    }
 
-    if observed_stop.is_some() {
-        assert_eq!(
-            observed_stop,
-            Some(nix::sys::signal::Signal::SIGSTOP),
-            "ptty stopped before completing its supervised job-control transition for signal {signal}"
+        let mut not_judged = continued_at.is_some() || shell_continued;
+        let mut missed_freeze = None;
+        if !not_judged {
+            if observed_stop.is_some() {
+                assert_eq!(
+                    observed_stop,
+                    Some(libc::SIGSTOP),
+                    "ptty stopped before completing its supervised job-control transition for signal {signal}"
+                );
+            }
+            assert!(
+                observed_stop.is_some(),
+                "ptty did not stop through its supervised job-control transition for signal {signal}"
+            );
+            assert!(
+                observed_cooked_terminal,
+                "terminal was never cooked around the job-control stop for signal {signal}"
+            );
+            assert!(
+                observed_child_stopped,
+                "wrapped child was never stopped while ptty was stopped by signal {signal}"
+            );
+            // The stop persists until this test resumes the wrapper, so the
+            // child must stay frozen: a momentary stop followed by a spurious
+            // continue would advance the heartbeat here. A continue of the
+            // wrapper from outside in this window ends the try unjudged, as
+            // one before it does. When the heartbeat moved without one, what
+            // was seen is recorded, with whether the shell's CONT trap ran.
+            let frozen_heartbeat = file_counter(&heartbeat_path);
+            let resumed_before = resumed_lines(&resume_path);
+            thread::sleep(HEARTBEAT_FREEZE_WINDOW);
+            let heartbeat_after = file_counter(&heartbeat_path);
+            not_judged = job_change(pid) == Some(JobChange::Continued);
+            if !not_judged && heartbeat_after != frozen_heartbeat {
+                missed_freeze = Some(format!(
+                    "heartbeat {frozen_heartbeat:?} then {heartbeat_after:?} though nothing \
+                     continued the wrapper, CONT trap lines {resumed_before} then {}",
+                    resumed_lines(&resume_path)
+                ));
+            }
+        }
+        if !not_judged {
+            break (
+                missed_freeze,
+                file_counter(&heartbeat_path).unwrap_or(heartbeat_before_stop),
+            );
+        }
+        stop_try_is_not_judged(tries, &what);
+        if shell_continued {
+            // The wrapper is still in its stop.
+            // SAFETY: kill has no memory-safety preconditions; the target is a process this
+            // test spawned.
+            assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
+        }
+        // The wrapper went on as after a resume: it is in raw mode again and
+        // its command runs.
+        assert!(
+            wait_for_condition(Duration::from_secs(5), is_raw),
+            "ptty did not return to raw mode after a continue from outside"
         );
-    }
-    assert!(
-        observed_stop.is_some(),
-        "ptty did not stop through its supervised job-control transition for signal {signal}"
-    );
-    assert!(
-        observed_cooked_terminal,
-        "terminal was never cooked around the job-control stop for signal {signal}"
-    );
-    assert!(
-        observed_child_stopped,
-        "wrapped child was never stopped while ptty was stopped by signal {signal}"
-    );
-    // The stop persists until this test resumes the wrapper, so the child must
-    // stay frozen: a momentary stop followed by a spurious continue would
-    // advance the heartbeat here. When it does, what continued whom is
-    // recorded: whether the wrapper was continued (WCONTINUED) and whether
-    // the shell's CONT trap ran.
-    let frozen_heartbeat = file_counter(&heartbeat_path);
-    let resumed_before = resumed_lines(&resume_path);
-    thread::sleep(HEARTBEAT_FREEZE_WINDOW);
-    let heartbeat_after = file_counter(&heartbeat_path);
-    let missed_freeze = (heartbeat_after != frozen_heartbeat).then(|| {
-        let wrapper_continued = matches!(
-            waitpid(
-                Pid::from_raw(pid),
-                Some(WaitPidFlag::WCONTINUED | WaitPidFlag::WNOHANG)
-            ),
-            Ok(WaitStatus::Continued(_))
+        let beat = file_counter(&heartbeat_path);
+        assert!(
+            wait_for_condition(Duration::from_secs(5), || {
+                file_counter(&heartbeat_path) != beat
+            }),
+            "wrapped child did not go on after a continue from outside"
         );
-        format!(
-            "heartbeat {frozen_heartbeat:?} then {heartbeat_after:?}, wrapper continued \
-             (WCONTINUED) {wrapper_continued}, CONT trap lines {resumed_before} then {}",
-            resumed_lines(&resume_path)
-        )
-    });
-    let stopped_heartbeat = file_counter(&heartbeat_path).unwrap_or(heartbeat_before_stop);
+        thread::sleep(OUTSIDE_CONTINUE_SETTLE);
+    };
 
     let resized = PtySize {
         rows: 31,
@@ -1835,13 +2034,10 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
             .expect("resize outer PTY while stopped");
     }
 
+    let resumed_before = resumed_lines(&resume_path);
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
     assert_eq!(unsafe { libc::kill(pid, libc::SIGCONT) }, 0);
-    let resumed_raw = wait_for_condition(Duration::from_secs(5), || {
-        tcgetattr(&tty)
-            .map(|attrs| !attrs.local_flags.contains(LocalFlags::ICANON))
-            .unwrap_or(false)
-    });
+    let resumed_raw = wait_for_condition(Duration::from_secs(5), is_raw);
     if !resumed_raw {
         let diagnostics = capture.wait_until(Duration::from_millis(200), |_| false);
         panic!(
@@ -1852,9 +2048,7 @@ fn job_control_round(signal: libc::c_int) -> Option<String> {
     assert!(
         wait_for_condition(Duration::from_secs(5), || {
             file_counter(&heartbeat_path).is_some_and(|value| value > stopped_heartbeat)
-                && std::fs::read_to_string(&resume_path)
-                    .map(|contents| contents.contains("resumed"))
-                    .unwrap_or(false)
+                && resumed_lines(&resume_path) > resumed_before
         }),
         "wrapped child did not resume after job-control signal {signal}"
     );
@@ -1894,6 +2088,62 @@ fn job_control_signals_restore_stop_and_resume_wrapper_and_child() {
 const JOB_CONTROL_TEST_SIGNALS: [libc::c_int; 4] =
     [libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU, libc::SIGCONT];
 
+/// Watches `pid`, a wrapper that must discard the stop signal it was just
+/// sent, for 300 ms. A stop fails the test with `stopped`: one that the
+/// kernel reports to this test, its parent, or one that shows in the
+/// wrapper's state; `each_look` asserts what else must hold meanwhile.
+/// Returns false when something other than this test continued the wrapper
+/// since the last `job_change`: that can have ended a stop before any look
+/// saw it, so the try is not judged (see `STOP_TRIES`).
+///
+/// The tests of a discard take every SIGCONT at the wrapper for one that the
+/// wrapper did not send, and every one at its command for the end of a stop
+/// (see `CONT_WITNESS`): a wrapper that discards the signal sends neither.
+/// One that discarded it by a SIGCONT to itself would fail them on macOS,
+/// where the kernel reports that one too, with nothing stopped.
+fn no_stop_shows(pid: libc::pid_t, stopped: &str, mut each_look: impl FnMut()) -> bool {
+    let mut judged = true;
+    let sample_until = Instant::now() + Duration::from_millis(300);
+    while Instant::now() < sample_until {
+        match job_change(pid) {
+            Some(JobChange::Stopped(_)) => panic!("{stopped}"),
+            Some(JobChange::Continued) => judged = false,
+            None => {}
+        }
+        assert!(!process_is_stopped(pid), "{stopped}");
+        each_look();
+        thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
+    }
+    judged
+}
+
+/// For the script of a command that its wrapper must not stop: the command
+/// adds a line to `cont` in the scratch directory for each SIGCONT it gets.
+/// The wrapper sends its command a SIGCONT only after it stopped it, and
+/// passes on none that reaches itself, so a line there says that the command
+/// was stopped and that something continued it, the wrapper or something
+/// else (see `JOB_CONTROL_OBSERVE_LIMIT`). The looks at the command's state
+/// miss a stop that ended between two of them. The shell runs the trap
+/// between two commands of its own, once the one it waits for is over: the
+/// line is there by the time it starts its second command after the SIGCONT.
+const CONT_WITNESS: &str = "trap 'echo cont >> \"$SCRATCH/cont\"' CONT";
+
+/// Fails the test with `stopped` when the command of a wrapper is stopped
+/// now, or was stopped and then continued by whatever it was: the shell
+/// `command` whose script holds `CONT_WITNESS`, or a command of it that
+/// stayed stopped when the shell alone was continued.
+fn assert_command_was_not_stopped(scratch: &Scratch, command: libc::pid_t, stopped: &str) {
+    assert!(
+        !shell_job_is_stopped(command) && !shell_was_continued_alone(command),
+        "{stopped}"
+    );
+    assert_eq!(
+        lines_in(scratch, "cont"),
+        0,
+        "{stopped}, and something continued it: the command got a SIGCONT"
+    );
+}
+
 /// A wrapper in the process group of its session's leader; here it leads the
 /// session of its terminal itself, in the terminal's foreground, as one that
 /// a terminal window, tmux, ssh or a container starts directly does. Nothing
@@ -1910,10 +2160,12 @@ fn assert_stop_is_discarded_in_the_session_leaders_group(signal: libc::c_int, na
     let mut session = OnTerminal::start_with(
         &scratch,
         &[],
-        "trap 'echo got >> \"$SCRATCH/got\"' USR1; echo READY; i=0; \
-         until [ -e \"$SCRATCH/go\" ] || [ $i -ge 400 ]; do \
-         i=$((i+1)); echo beat >> \"$SCRATCH/beat\"; sleep 0.05; done; \
-         [ -e \"$SCRATCH/go\" ] && exit 7; exit 9",
+        &format!(
+            "trap 'echo got >> \"$SCRATCH/got\"' USR1; {CONT_WITNESS}; echo READY; i=0; \
+             until [ -e \"$SCRATCH/go\" ] || [ $i -ge 400 ]; do \
+             i=$((i+1)); echo beat >> \"$SCRATCH/beat\"; sleep 0.05; done; \
+             [ -e \"$SCRATCH/go\" ] && exit 7; exit 9"
+        ),
         &JOB_CONTROL_TEST_SIGNALS,
     );
     let pid = session.pid;
@@ -1925,40 +2177,55 @@ fn assert_stop_is_discarded_in_the_session_leaders_group(signal: libc::c_int, na
         "the wrapper does not lead its session and its process group"
     );
     let command = wait_for_pid_file(&scratch.sessions(), Duration::from_secs(5));
+    let command_stopped = format!(
+        "SIG{name} stopped the command of a wrapper that nothing in its session can continue"
+    );
     let raw = session.settings();
 
-    send(pid, signal);
-    // The watcher that takes the stop request passes SIGUSR1 on as well, in
-    // the order their handlers ran, and a stopped wrapper passes nothing on.
-    // The pause lets the stop request be queued first: once the command has
-    // the SIGUSR1, the request was taken and did not stop the wrapper. The
-    // normal end below fails for a stop that came later all the same.
-    thread::sleep(Duration::from_millis(100));
-    send(pid, libc::SIGUSR1);
-    wait_for_condition(Duration::from_secs(5), || {
-        process_is_stopped(pid) || lines_in(&scratch, "got") > 0
-    });
-    let beats = lines_in(&scratch, "beat");
-    let sample_until = Instant::now() + Duration::from_millis(300);
-    while Instant::now() < sample_until {
-        assert!(
-            !process_is_stopped(pid),
-            "SIG{name} stopped a wrapper that nothing in its session can continue"
+    let mut tries = 0;
+    let beats = loop {
+        tries += 1;
+        // A SIGCONT from before this try hid no stop of it.
+        let _ = job_change(pid);
+        send(pid, signal);
+        // The watcher that takes the stop request passes SIGUSR1 on as well,
+        // in the order their handlers ran, and a stopped wrapper passes
+        // nothing on. The pause lets the stop request be queued first: once
+        // the command has the SIGUSR1, the request was taken and did not
+        // stop the wrapper. The normal end below fails for a stop that came
+        // later all the same.
+        thread::sleep(Duration::from_millis(100));
+        send(pid, libc::SIGUSR1);
+        wait_for_condition(Duration::from_secs(5), || {
+            process_is_stopped(pid) || lines_in(&scratch, "got") >= tries as usize
+        });
+        let beats = lines_in(&scratch, "beat");
+        let judged = no_stop_shows(
+            pid,
+            &format!("SIG{name} stopped a wrapper that nothing in its session can continue"),
+            || {
+                assert_command_was_not_stopped(&scratch, command, &command_stopped);
+                assert!(
+                    same_terminal_mode(&session.settings(), &raw),
+                    "SIG{name} changed the mode of the terminal of a wrapper that it must not \
+                     stop"
+                );
+            },
         );
-        assert!(
-            !shell_job_is_stopped(command),
-            "SIG{name} stopped the command of a wrapper that nothing in its session can continue"
-        );
-        assert!(
-            same_terminal_mode(&session.settings(), &raw),
-            "SIG{name} changed the mode of the terminal of a wrapper that it must not stop"
-        );
-        thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
-    }
+        if judged {
+            break beats;
+        }
+        stop_try_is_not_judged(tries, &format!("the discard of SIG{name}"));
+        // A wrapper that did stop, and that something else continued, is in
+        // the foreground of its terminal here and takes a SIGTTIN or SIGTTOU
+        // of the next second for a stale request of that stop: it would not
+        // stop at the next try, which would then pass.
+        thread::sleep(STALE_STOP_WAIT);
+    };
     assert_eq!(
         lines_in(&scratch, "got"),
-        1,
-        "the SIGUSR1 sent after SIG{name} did not reach the command once"
+        tries as usize,
+        "each SIGUSR1 sent after a SIG{name} did not reach the command once"
     );
     assert!(
         wait_for_condition(Duration::from_secs(5), || {
@@ -1975,6 +2242,8 @@ fn assert_stop_is_discarded_in_the_session_leaders_group(signal: libc::c_int, na
         "SIG{name}: {:?}",
         String::from_utf8_lossy(&session.output())
     );
+    // The command ran every trap that was due when it was told to end.
+    assert_eq!(lines_in(&scratch, "cont"), 0, "{command_stopped}");
     assert!(
         wait_for_condition(Duration::from_secs(1), || session.is_restored()),
         "the terminal was not given back in its own settings after SIG{name}"
@@ -2006,7 +2275,13 @@ fn stop_signals_are_discarded_in_a_session_without_a_terminal() {
 
     let scratch = Scratch::new();
     let output = scratch.path("output");
-    let mut command = scratch.wrapper(&[], &format!("echo READY; {IDLE}"));
+    let mut command = scratch.wrapper(
+        &[],
+        &format!(
+            "{CONT_WITNESS}; echo READY; i=0; while [ $i -lt 100 ]; do \
+             echo beat >> \"$SCRATCH/beat\"; sleep 0.1; i=$((i+1)); done"
+        ),
+    );
     command.stdout(File::create(&output).expect("output file"));
     // Runs in the child before what `Redirected` adds.
     start_with_signals(
@@ -2024,22 +2299,46 @@ fn stop_signals_are_discarded_in_a_session_without_a_terminal() {
         (pid, pid),
         "the wrapper does not lead its session and its process group"
     );
+    let command = wait_for_pid_file(&scratch.sessions(), Duration::from_secs(5));
 
     for (signal, name) in [
         (libc::SIGTSTP, "TSTP"),
         (libc::SIGTTIN, "TTIN"),
         (libc::SIGTTOU, "TTOU"),
     ] {
-        send(pid, signal);
-        let sample_until = Instant::now() + Duration::from_millis(300);
-        while Instant::now() < sample_until {
-            assert!(
-                !process_is_stopped(pid),
-                "SIG{name} stopped a wrapper that leads a session without a terminal"
-            );
-            thread::sleep(JOB_CONTROL_SAMPLE_INTERVAL);
+        let command_stopped = format!(
+            "SIG{name} stopped the command of a wrapper that leads a session without a terminal"
+        );
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            // A SIGCONT from before this try hid no stop of it.
+            let _ = job_change(pid);
+            send(pid, signal);
+            if no_stop_shows(
+                pid,
+                &format!("SIG{name} stopped a wrapper that leads a session without a terminal"),
+                || assert_command_was_not_stopped(&scratch, command, &command_stopped),
+            ) {
+                break;
+            }
+            stop_try_is_not_judged(tries, &format!("the discard of SIG{name}"));
         }
     }
+    // Two more turns of the command's loop: it runs, and it has run every
+    // trap that was due when the last look ended (see `CONT_WITNESS`).
+    let beats = lines_in(&scratch, "beat");
+    assert!(
+        wait_for_condition(Duration::from_secs(5), || {
+            lines_in(&scratch, "beat") >= beats + 2
+        }),
+        "the command made no progress after the stop signals"
+    );
+    assert_command_was_not_stopped(
+        &scratch,
+        command,
+        "a stop signal stopped the command of a wrapper that leads a session without a terminal",
+    );
     send(pid, libc::SIGTERM);
     let status = run.wait(Duration::from_secs(10));
     assert_eq!(
@@ -2118,6 +2417,15 @@ fn a_wrapper_in_the_leaders_group_stops_in_the_background_of_its_terminal() {
         (leader, leader, job, leader, job),
         "the wrapper's group and session, its parent's group and session, and the terminal's \
          foreground group"
+    );
+    // The look that `StrandWatch` takes at a job-control shell's group finds
+    // a wrapper there by its name: here one is known to be in its leader's.
+    // What it finds can also be the wrapper's command, which has the
+    // wrapper's name and group until it leaves both on its way to its exec.
+    #[cfg(target_os = "macos")]
+    assert!(
+        wrapper_in_group(leader).is_some(),
+        "the strand watch does not know the wrapper in its session leader's group"
     );
 
     assert!(
@@ -2399,8 +2707,6 @@ fn ordinary_true_sessions_exit_zero_under_two_sigcont_floods() {
 #[test]
 fn uncatchable_stop_then_continue_reapplies_raw_mode() {
     use nix::sys::termios::{LocalFlags, SetArg, tcgetattr, tcsetattr};
-    use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-    use nix::unistd::Pid;
 
     let pair = native_pty_system()
         .openpty(PtySize::default())
@@ -2465,17 +2771,24 @@ fn uncatchable_stop_then_continue_reapplies_raw_mode() {
         thread::sleep(settle);
     }
 
+    // A SIGCONT from before the stop did not end it.
+    let _ = job_change(pid);
     // SAFETY: kill has no memory-safety preconditions; the target is a process this test spawned.
-    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let stop = || assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    stop();
     assert!(
-        wait_for_condition(Duration::from_secs(5), || {
-            matches!(
-                waitpid(
-                    Pid::from_raw(pid),
-                    Some(WaitPidFlag::WUNTRACED | WaitPidFlag::WNOHANG)
-                ),
-                Ok(WaitStatus::Stopped(..))
-            )
+        wait_for_condition(Duration::from_secs(5), || match job_change(pid) {
+            Some(JobChange::Stopped(_)) => true,
+            // Something else continued the wrapper (see `job_change`). The
+            // test's subject is what follows a stop that lasts, and SIGSTOP
+            // stops the wrapper whatever it does, so it is sent again, each
+            // time: no count of tries as in `STOP_TRIES` and no note, the
+            // five seconds of this wait are the bound.
+            Some(JobChange::Continued) => {
+                stop();
+                false
+            }
+            None => false,
         }),
         "ptty did not stop on SIGSTOP"
     );
@@ -2657,13 +2970,21 @@ impl Drop for StrandWatch {
     }
 }
 
-/// A process named `ptty` in the process group `group` now, other than its
-/// leader, if there is one. Its group and its name are read in one snapshot,
+/// A process with the wrapper's name in the process group `group` now, other
+/// than its leader, if there is one. The name is that of the binary under
+/// test, as the kernel keeps it: at most 15 bytes of its file name, so a
+/// build that names the wrapper otherwise is watched all the same. Its group
+/// and its name are read in one snapshot,
 /// so a job that dash has forked and that has not exec'd yet (it is still
 /// named dash) does not count, nor one that leaves the group between the
 /// listing and that read.
 #[cfg(target_os = "macos")]
 fn wrapper_in_group(group: libc::pid_t) -> Option<libc::pid_t> {
+    let wrapper_name = std::path::Path::new(env!("CARGO_BIN_EXE_ptty"))
+        .file_name()
+        .expect("the wrapper's file name")
+        .as_encoded_bytes();
+    let wrapper_name = &wrapper_name[..wrapper_name.len().min(15)];
     let mut pids = [0 as libc::pid_t; 64];
     // SAFETY: `pids` is valid for writes of the size passed.
     let count = unsafe {
@@ -2695,9 +3016,13 @@ fn wrapper_in_group(group: libc::pid_t) -> Option<libc::pid_t> {
             }
             // SAFETY: proc_pidinfo reported it filled the whole structure.
             let info = unsafe { info.assume_init() };
-            // The name is `ptty` when a NUL follows its four bytes.
-            let name = info.pbsi_comm[..5].iter().map(|byte| *byte as u8);
-            info.pbsi_pgid == group as u32 && name.eq(*b"ptty\0")
+            // The name ends at its NUL.
+            let name = info
+                .pbsi_comm
+                .iter()
+                .map(|byte| *byte as u8)
+                .take_while(|byte| *byte != 0);
+            info.pbsi_pgid == group as u32 && name.eq(wrapper_name.iter().copied())
         })
 }
 
@@ -4404,123 +4729,20 @@ fn reload_works_at_the_lowest_descriptor_limit_that_registers_it() {
     panic!("no limit registered the session for live reload");
 }
 
-/// How many times in all a terminal-hangup test runs on a new terminal when
-/// another process held the master of the one it hung up (see `hung_up`).
-const HANGUP_ATTEMPTS: u32 = 3;
-/// How long a terminal-hangup test gives the master it closed to read as
-/// closed: its own capture thread, or a command that another test is just
-/// starting, can hold a copy for some milliseconds more.
-const HANGUP_PROBE_WAIT: Duration = Duration::from_secs(1);
-
-/// Whether the terminal that `tty` has open has hung up, for a test that has
-/// just closed its last descriptor of the master. portable-pty opens a pair
-/// and only then sets close-on-exec on it, so a command that another test
-/// starts through std `Command` in between keeps the master open for its
-/// whole life, and the hangup reaches the wrapper only once that command
-/// ends. Tests that start together catch that window often, so `OnTerminal`
-/// opens its terminal close-on-exec from the start (see `open_terminal`);
-/// `assert_hangup_exits_cleanly` starts the wrapper through portable-pty's
-/// slave and keeps its pair. On macOS the slave reads POLLHUP once no process
-/// holds the master, and POLLNVAL once the wrapper, its session leader, has
-/// exited, which revokes it. Both count as hung up: the test's own asserts
-/// judge how the wrapper ended.
-#[cfg(target_os = "macos")]
-fn hung_up(tty: &File) -> bool {
-    let mut probe = libc::pollfd {
-        fd: tty.as_raw_fd(),
-        events: libc::POLLIN,
-        revents: 0,
-    };
-    // SAFETY: `probe` is one valid, initialized entry; `poll` only reads `fd`
-    // and `events` and writes `revents`. The zero timeout makes it nonblocking.
-    let ready = unsafe { libc::poll(&mut probe, 1, 0) };
-    ready > 0 && probe.revents & (libc::POLLHUP | libc::POLLNVAL) != 0
-}
-
-/// Not probed elsewhere: every try counts.
-#[cfg(not(target_os = "macos"))]
-fn hung_up(_tty: &File) -> bool {
-    true
-}
-
-/// Runs `run`, one try of a terminal-hangup test on a new terminal, until it
-/// returns true, `HANGUP_ATTEMPTS` times at most. A try returns false when
-/// another process still held the master once the test had closed it, so
-/// the hangup could not reach the wrapper (see `hung_up`); the test says so
-/// on its standard error.
-fn until_the_hangup_reaches_the_wrapper(run: impl Fn() -> bool) {
-    let name = thread::current()
-        .name()
-        .unwrap_or("a terminal-hangup test")
-        .to_owned();
-    for attempt in 1..=HANGUP_ATTEMPTS {
-        if run() {
-            return;
-        }
-        // Past the test harness's capture, so that the output of a test that
-        // passes in the end shows it too, and in one write, so that the
-        // harness's own lines cannot split it.
-        let line = format!(
-            "{name}: run {attempt} of {HANGUP_ATTEMPTS}: another process held the terminal's \
-             master once the test had closed it, so the hangup could not reach the wrapper; \
-             starting again on a new terminal\n"
-        );
-        let _ = std::io::stderr().write_all(line.as_bytes());
-    }
-    panic!(
-        "another process held the terminal's master {HANGUP_ATTEMPTS} times once the test had \
-         closed it"
-    );
-}
-
 /// Closing the outer terminal (a window close, or a dropped ssh link) hangs
 /// up the wrapper's controlling tty: stderr becomes unwritable and SIGHUP
 /// arrives. Cleanup diagnostics must not panic there, so the wrapper still
 /// reaps the wrapped child and exits 128+SIGHUP instead of aborting.
 fn assert_hangup_exits_cleanly(script: &str, pending_input: usize) {
-    until_the_hangup_reaches_the_wrapper(|| hangup_exits_cleanly(script, pending_input));
-}
-
-/// One try of `assert_hangup_exits_cleanly`, false when the hangup could not
-/// reach the wrapper (see `until_the_hangup_reaches_the_wrapper`).
-fn hangup_exits_cleanly(script: &str, pending_input: usize) -> bool {
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let marker_dir = tempfile::tempdir().expect("hangup marker directory");
-    let child_pid_path = marker_dir.path().join("child.pid");
-    let mut child_guard = PidGuard::from_marker(&child_pid_path);
-    let pair = native_pty_system()
-        .openpty(PtySize::default())
-        .expect("openpty");
-    let config = marker_dir.path().join("empty.yml");
-    std::fs::write(&config, "rules: []\n").expect("empty config");
-    let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
-    builder.arg("-c");
-    builder.arg(&config);
-    builder.env("PRISMTTY_RUNTIME_DIR", marker_dir.path().join("runtime"));
-    builder.env("PRISMTTY_CHILD_PID", &child_pid_path);
-    builder.arg("sh");
-    builder.arg("-c");
-    builder.arg(script);
-    let child = pair
-        .slave
-        .spawn_command(builder)
-        .expect("spawn interactive ptty");
-    drop(pair.slave);
-    let mut ptty = PtyChildGuard::new(child);
-    let mut capture = CaptureTask::from_master(&*pair.master);
-    let ready = capture.wait_until(Duration::from_secs(10), |out| contains_bytes(out, b"READY"));
-    assert!(
-        contains_bytes(&ready, b"READY"),
-        "wrapped child reached READY"
-    );
-    let child_pid = wait_for_pid_file(&child_pid_path, Duration::from_secs(2));
-    child_guard.set(child_pid);
+    let scratch = Scratch::new();
+    let mut session = OnTerminal::start(&scratch, &[], script);
+    let child_pid = wait_for_pid_file(&scratch.sessions(), Duration::from_secs(2));
 
     if pending_input > 0 {
         // Queue more input than the wrapped child's PTY holds, so the input
         // forwarder is blocked writing it when the hangup arrives.
-        let master_fd = pair.master.as_raw_fd().expect("PTY master fd");
+        let master = session.master.as_ref().expect("terminal open");
+        let master_fd = master.as_raw_fd().expect("PTY master fd");
         // Close-on-exec for the reason given in `CaptureTask::from_master`.
         // SAFETY: `master_fd` is the open PTY master; F_DUPFD_CLOEXEC returns a fresh descriptor
         // this test owns.
@@ -4545,46 +4767,30 @@ fn hangup_exits_cleanly(script: &str, pending_input: usize) -> bool {
         thread::sleep(Duration::from_millis(200));
     }
 
-    let tty = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(libc::O_NOCTTY)
-        .open(pair.master.tty_name().expect("outer PTY tty name"))
-        .expect("open outer slave tty");
-    capture.stop_bounded();
-    drop(pair.master);
-    if !wait_for_condition(HANGUP_PROBE_WAIT, || hung_up(&tty)) {
-        return false;
-    }
-    drop(tty);
+    session.hang_up();
 
     assert_eq!(
-        ptty.wait_for_exit(Duration::from_secs(10)),
-        Some(128 + libc::SIGHUP as u32),
+        session
+            .wrapper
+            .wait_for_exit(Duration::from_secs(10))
+            .and_then(|status| status.code()),
+        Some(128 + libc::SIGHUP),
         "wrapper did not exit cleanly after a terminal hangup"
     );
     assert!(
         wait_for_condition(Duration::from_secs(5), || !process_exists(child_pid)),
         "wrapped child survived a terminal hangup"
     );
-    child_guard.disarm();
-    true
 }
 
 #[test]
 fn terminal_hangup_exits_cleanly_and_reaps_child() {
-    assert_hangup_exits_cleanly(
-        "echo $$ > \"$PRISMTTY_CHILD_PID\"; echo READY; exec sleep 1000",
-        0,
-    );
+    assert_hangup_exits_cleanly("echo READY; exec sleep 1000", 0);
 }
 
 #[test]
 fn terminal_hangup_with_blocked_input_forwarder_still_terminates() {
-    assert_hangup_exits_cleanly(
-        "echo $$ > \"$PRISMTTY_CHILD_PID\"; stty raw -echo; echo READY; exec sleep 1000",
-        128 * 1024,
-    );
+    assert_hangup_exits_cleanly("stty raw -echo; echo READY; exec sleep 1000", 128 * 1024);
 }
 
 /// Opens the slave of the PTY that `master` belongs to as a new file
@@ -6323,8 +6529,7 @@ impl Redirected {
 /// A terminal for `OnTerminal`: its master, the path of its slave, and the
 /// slave, open. On macOS the master is open close-on-exec from the start:
 /// one from portable-pty is not for a moment, and a command that another test
-/// starts then keeps it open, so a hangup would not reach the wrapper (see
-/// `hung_up`).
+/// starts then keeps it open, so a hangup would not reach the wrapper.
 #[cfg(target_os = "macos")]
 fn open_terminal() -> (
     Box<dyn portable_pty::MasterPty + Send>,
@@ -6550,13 +6755,14 @@ impl OnTerminal {
     }
 
     /// Closes every descriptor of the terminal this test holds, which hangs
-    /// up the terminal the wrapper leads. False when the hangup could not
-    /// reach the wrapper (see `until_the_hangup_reaches_the_wrapper`).
-    fn hang_up(&mut self) -> bool {
+    /// up the terminal the wrapper leads. On macOS no other process holds
+    /// its master: `open_terminal` opens it close-on-exec there. Elsewhere
+    /// the master is portable-pty's, which is not close-on-exec for a moment
+    /// after it is opened.
+    fn hang_up(&mut self) {
         self.capture.stop_bounded();
         drop(self.master.take());
-        let tty = self.tty.take().expect("terminal open");
-        wait_for_condition(HANGUP_PROBE_WAIT, || hung_up(&tty))
+        drop(self.tty.take());
     }
 
     /// Reads the terminal again after `capture.stop_bounded`.
@@ -7452,30 +7658,25 @@ fn an_output_failure_after_a_handled_term_ends_with_143() {
 fn a_terminal_hangup_the_command_handles_ends_with_129_or_its_code() {
     use std::os::unix::process::ExitStatusExt;
 
-    until_the_hangup_reaches_the_wrapper(|| {
-        let scratch = Scratch::new();
-        let mut session = OnTerminal::start(
-            &scratch,
-            &[],
-            &format!("trap 'sleep 0.3; echo bye; exit 0' HUP; echo READY; {IDLE}"),
-        );
-        if !session.hang_up() {
-            return false;
-        }
-        let status = session.wait(Duration::from_secs(10));
-        assert!(
-            matches!(
-                (status.signal(), status.code()),
-                (None, Some(0)) | (None, Some(129))
-            ),
-            "{status:?}"
-        );
-        assert!(
-            !scratch.pid_file(session.pid).exists(),
-            "the session's pid file was not removed"
-        );
-        true
-    });
+    let scratch = Scratch::new();
+    let mut session = OnTerminal::start(
+        &scratch,
+        &[],
+        &format!("trap 'sleep 0.3; echo bye; exit 0' HUP; echo READY; {IDLE}"),
+    );
+    session.hang_up();
+    let status = session.wait(Duration::from_secs(10));
+    assert!(
+        matches!(
+            (status.signal(), status.code()),
+            (None, Some(0)) | (None, Some(129))
+        ),
+        "{status:?}"
+    );
+    assert!(
+        !scratch.pid_file(session.pid).exists(),
+        "the session's pid file was not removed"
+    );
 }
 
 /// A message that kills the command ends the session at once even while a

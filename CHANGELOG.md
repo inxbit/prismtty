@@ -92,6 +92,34 @@ All notable changes to PrismTTY are documented here.
   now ends after 20 minutes: the release script tests give each of their 16
   runs up to 300 seconds, so a script that hangs held that step for up to 80
   minutes.
+- A job-control test could report that the wrapper did not stop when it
+  had. On a developer Mac a security tool can continue a program moments
+  after it stops, and a test that looked for the stop every few
+  milliseconds then missed it: one failure in a full local test run. The
+  eight tests that watch for such a stop now tell a stop that something
+  else ended from no stop, unless the continue came within a fraction of a
+  millisecond of the stop. Such a try is not judged and is made again, at
+  most three times in all; the test of a stop that cannot be caught sends
+  its stop again each time instead, within its five seconds. A test that
+  expects a stop still passes only on a stop it saw, of the wrapper and of
+  the wrapped shell itself. The four tests that expect no stop no longer
+  pass when a stop of the wrapper or of its command was hidden that way:
+  the command now reports a continue that reached it, and that fails the
+  test whoever sent it. No product behavior changed.
+- Three smaller test changes, from remarks of an earlier review. The
+  terminal-hangup tests open their terminal the way the other tests do, so
+  they no longer start again when another test held the terminal open. A new
+  unit test fails every time when a wrapper in the background puts its saved
+  terminal mode back on the terminal; the test of a termination in the
+  background reaches that code only in some runs, when the termination is
+  handled before the continue. The watch for a job that macOS started in
+  the wrong process group knows the wrapper by the name of the binary under
+  test, not by a fixed name. No product behavior changed.
+- The tests of the local colors no longer fail when macOS leaves a program
+  that bash 3.2 just started in the shell's process group: a session in
+  which bash reports that failed start and which then fails is not judged
+  and is run again, at most three times in all; a third such failure in a
+  row is the verdict. No product behavior changed.
 
 ## 1.7.5 - 2026-12-22
 
