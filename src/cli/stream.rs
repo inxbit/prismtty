@@ -25,8 +25,8 @@ use super::CliError;
 use super::args::Options;
 use super::profile_selection::{
     ProfileReporter, auto_detect_enabled, build_highlighter_for_profiles_with_store,
-    dynamic_profile_enabled, load_overlay_config, profile_store, select_profile_names_with_store,
-    should_continue_auto_detect,
+    dynamic_profile_enabled, load_overlay_config, profile_store, select_profile_names,
+    select_profile_names_with_store, should_continue_auto_detect,
 };
 use super::runtime::ReloadWatcher;
 use super::trace::IoTrace;
@@ -667,12 +667,20 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
     } else {
         None
     };
-    let mut auto_detect_pending = !dynamic_profiles
-        && first_switch_accepted
-        && should_continue_auto_detect(options, session.profile_names());
+    let mut auto_detect_pending =
+        first_switch_accepted && should_continue_auto_detect(options, session.profile_names());
+    // Where the profiles follow the session, startup detection goes on over
+    // later reads only as the start of the session: until the first typed
+    // key or the first profile either rule selects. After that the session
+    // rule judges alone. In those later reads the weak `detection` hints do
+    // not count: a hint word there, such as the name of a directory in the
+    // local prompt, gives the session no vendor to start from.
+    let later_hints_count = !dynamic_profiles;
+    if observe_typed_input(&mut profile_runtime, profile_input_rx.as_ref(), terminal) {
+        auto_detect_pending = false;
+    }
     if let Some(next_profile_names) = observe_dynamic_profile(
         &mut profile_runtime,
-        profile_input_rx.as_ref(),
         dynamic_profiles.then_some(session.profile_store()),
         &first_chunk,
         terminal,
@@ -684,6 +692,11 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             profile_runtime.as_mut(),
             next_profile_names,
         );
+        // The two rules are not handed the same text of a read: a control
+        // that holds a line feed is taken out for the session rule only.
+        // So it can select a profile here that startup detection did not.
+        auto_detect_pending =
+            auto_detect_pending && should_continue_auto_detect(options, session.profile_names());
     }
     prepare_layout_state(&mut session, &chunk_filter, &first_chunk);
     session
@@ -768,20 +781,8 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             session.letter_written_ahead = Some(letter);
         }
         input_bytes += read;
-        if let Some(next_profile_names) = observe_dynamic_profile(
-            &mut profile_runtime,
-            profile_input_rx.as_ref(),
-            dynamic_profiles.then_some(session.profile_store()),
-            &chunk,
-            terminal,
-        ) {
-            apply_automatic_profile_switch(
-                &mut session,
-                writer,
-                &trace,
-                profile_runtime.as_mut(),
-                next_profile_names,
-            );
+        if observe_typed_input(&mut profile_runtime, profile_input_rx.as_ref(), terminal) {
+            auto_detect_pending = false;
         }
         if auto_detect_pending && detection_sample.len() < AUTO_DETECT_SAMPLE_LIMIT {
             detection_sample.extend_from_slice(chunk.bytes());
@@ -794,10 +795,11 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
             ) {
                 bytes_since_auto_detect = 0;
                 auto_detect_bytes_scanned += detection_sample.len();
-                let next_profile_names = select_profile_names_with_store(
+                let next_profile_names = select_profile_names(
                     options,
                     session.profile_store(),
                     &detection_sample,
+                    later_hints_count,
                 )?;
                 if next_profile_names.as_slice() != session.profile_names() {
                     if apply_automatic_profile_switch(
@@ -809,6 +811,11 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
                     ) {
                         auto_detect_pending =
                             should_continue_auto_detect(options, session.profile_names());
+                        // The session rule starts from them, as it does
+                        // from the profiles of the first read.
+                        if let Some(runtime) = profile_runtime.as_mut() {
+                            runtime.start_from(session.profile_names().to_vec());
+                        }
                     } else {
                         auto_detect_pending = false;
                         session.report_current();
@@ -818,6 +825,24 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
                     session.report_current();
                 }
             }
+        }
+        // The session rule sees the read after startup detection, as it
+        // sees the first read.
+        if let Some(next_profile_names) = observe_dynamic_profile(
+            &mut profile_runtime,
+            dynamic_profiles.then_some(session.profile_store()),
+            &chunk,
+            terminal,
+        ) {
+            apply_automatic_profile_switch(
+                &mut session,
+                writer,
+                &trace,
+                profile_runtime.as_mut(),
+                next_profile_names,
+            );
+            auto_detect_pending = auto_detect_pending
+                && should_continue_auto_detect(options, session.profile_names());
         }
         if reload_watcher
             .as_mut()
@@ -867,6 +892,7 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
         &mut session,
         &mut chunk_filter,
         (auto_detect_pending && bytes_since_auto_detect > 0).then_some(&detection_sample[..]),
+        later_hints_count,
         writer,
         &trace,
         &input,
@@ -892,11 +918,13 @@ pub(super) fn highlight_stream<R: Read, W: Write>(
 /// The steps of the end of input: writes what the stream has read and still
 /// holds, closes what it left open on the terminal, and makes the reports of
 /// the end. `detection_sample` is the sample of startup detection when it
-/// has bytes that no pass has seen.
+/// has bytes that no pass has seen, and `hints_count` whether the weak
+/// hints count in the pass over it.
 fn finish_stream<W: Write>(
     session: &mut HighlightSession<'_>,
     chunk_filter: &mut ChunkFilterState,
     detection_sample: Option<&[u8]>,
+    hints_count: bool,
     writer: &mut WellFormedUtf8<&mut W>,
     trace: &IoTrace,
     input: &InputSource,
@@ -907,8 +935,12 @@ fn finish_stream<W: Write>(
     // unterminated last line still selects its profile and the tail held back
     // until `finish` is drawn with it.
     if let Some(detection_sample) = detection_sample {
-        let next_profile_names =
-            select_profile_names_with_store(options, session.profile_store(), detection_sample)?;
+        let next_profile_names = select_profile_names(
+            options,
+            session.profile_store(),
+            detection_sample,
+            hints_count,
+        )?;
         if next_profile_names.as_slice() != session.profile_names() {
             apply_automatic_profile_switch(session, writer, trace, None, next_profile_names);
         }
@@ -1717,15 +1749,17 @@ impl<'a> HighlightSession<'a> {
     }
 }
 
-fn observe_dynamic_profile(
+/// Hands the session rule what came as typed input since the last read.
+/// Returns whether a key was typed: whether one of those input reads holds
+/// more than reports of the terminal.
+fn observe_typed_input(
     runtime: &mut Option<ProfileRuntime>,
     profile_input_rx: Option<&mpsc::Receiver<Vec<u8>>>,
-    store: Option<&ProfileStore>,
-    chunk: &AnsiChunk,
     terminal: &dyn TerminalProbe,
-) -> Option<Vec<String>> {
-    let runtime = runtime.as_mut()?;
-    let store = store?;
+) -> bool {
+    let Some(runtime) = runtime.as_mut() else {
+        return false;
+    };
     terminal.note_output();
     // The ioctl runs only while a typed command is watched. The sample
     // describes who owns the terminal now, not who wrote this read.
@@ -1735,11 +1769,79 @@ fn observe_dynamic_profile(
         Foreground::Unknown
     };
     runtime.note_foreground(sample);
+    let mut key_typed = false;
     if let Some(receiver) = profile_input_rx {
         while let Ok(input) = receiver.try_recv() {
+            key_typed |= !holds_only_terminal_reports(&input);
             runtime.observe_input(&input);
         }
     }
+    key_typed
+}
+
+/// Whether an input read holds only whole reports of the terminal: what it
+/// answers a program that asked (a cursor position, its attributes, a mode,
+/// a color) and its focus changes. They come the way typed keys come and
+/// are not typed. A report that the read cut is not one, and a key next to
+/// a report makes the read a typed one. F3 with a modifier has the bytes of
+/// a cursor position report in row 1 and is read as that report.
+fn holds_only_terminal_reports(input: &[u8]) -> bool {
+    let mut rest = input;
+    while let [0x1b, introducer, body @ ..] = rest {
+        let end = match introducer {
+            // CSI: parameter bytes, intermediate bytes, one final byte.
+            b'[' => {
+                let parameters = body
+                    .iter()
+                    .take_while(|byte| (0x30..=0x3f).contains(*byte))
+                    .count();
+                let final_at = parameters
+                    + body[parameters..]
+                        .iter()
+                        .take_while(|byte| (0x20..=0x2f).contains(*byte))
+                        .count();
+                let report = match body.get(final_at) {
+                    // Focus in and out.
+                    Some(b'I' | b'O') => parameters == 0,
+                    // A cursor position, a status, a window size.
+                    Some(b'R' | b'n' | b't') => parameters > 0,
+                    // No key starts its parameters with `?` or `>`: device
+                    // attributes, a mode, the keyboard flags.
+                    Some(0x40..=0x7e) => matches!(body[0], b'?' | b'>'),
+                    _ => false,
+                };
+                if !report {
+                    return false;
+                }
+                final_at + 1
+            }
+            // OSC, DCS, PM, APC: a string, as a color is answered in, up to
+            // BEL or ST.
+            b']' | b'P' | b'^' | b'_' => {
+                let Some(end) = body.iter().position(|byte| matches!(byte, 0x07 | 0x1b)) else {
+                    return false;
+                };
+                match body[end..] {
+                    [0x07, ..] => end + 1,
+                    [0x1b, b'\\', ..] => end + 2,
+                    _ => return false,
+                }
+            }
+            _ => return false,
+        };
+        rest = &body[end..];
+    }
+    rest.is_empty()
+}
+
+fn observe_dynamic_profile(
+    runtime: &mut Option<ProfileRuntime>,
+    store: Option<&ProfileStore>,
+    chunk: &AnsiChunk,
+    terminal: &dyn TerminalProbe,
+) -> Option<Vec<String>> {
+    let runtime = runtime.as_mut()?;
+    let store = store?;
     let transition = runtime.observe_output(chunk.visible_bytes(), store);
     if transition.is_none() && runtime.completion_due() {
         // A key typed at the watched command's prompt came with this read.
@@ -13249,6 +13351,564 @@ mod tests {
         ]);
 
         assert_eq!(switches, [(prompt_read, "generic, cisco".to_string())]);
+    }
+
+    /// Hands the stream one of `reads` per read. Before the read whose
+    /// number, counted from 1, an entry of `typed` names, the input read
+    /// of that entry reaches the channel of typed keys.
+    struct KeysThenRead<'a> {
+        reads: std::iter::Enumerate<std::slice::Iter<'a, &'a [u8]>>,
+        typed: &'a [(usize, &'a [u8])],
+        keys: std::sync::mpsc::Sender<Vec<u8>>,
+    }
+
+    impl Read for KeysThenRead<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let Some((index, read)) = self.reads.next() else {
+                return Ok(0);
+            };
+            for (before, input) in self.typed {
+                if *before == index + 1 {
+                    self.keys.send(input.to_vec()).expect("keys");
+                }
+            }
+            buffer[..read.len()].copy_from_slice(read);
+            Ok(read.len())
+        }
+    }
+
+    /// What a wrapped command on a terminal makes the stream write for
+    /// `reads` and the input reads of `typed`, with the profiles of `store`,
+    /// and each profile switch with the number of the read it came in. The
+    /// stream is given the channel of typed keys, as the command line gives
+    /// it for a wrapped command, so the profiles follow the session.
+    fn wrapped_session_writes(
+        store: crate::profiles::ProfileStore,
+        reads: &[&[u8]],
+        typed: &[(usize, &[u8])],
+    ) -> (Vec<u8>, Vec<(usize, String)>) {
+        session_writes(store, reads, typed, true)
+    }
+
+    /// The same; without `follows`, as with `--no-dynamic-profile`: the
+    /// profiles do not follow the session.
+    fn session_writes(
+        store: crate::profiles::ProfileStore,
+        reads: &[&[u8]],
+        typed: &[(usize, &[u8])],
+        follows: bool,
+    ) -> (Vec<u8>, Vec<(usize, String)>) {
+        let config = tempfile::NamedTempFile::new().expect("config file");
+        std::fs::write(config.path(), "rules: []\n").expect("empty overlay writes");
+        let options = crate::cli::args::Options {
+            config: Some(config.path().to_path_buf()),
+            force_rgb: true,
+            no_dynamic_profile: !follows,
+            ..Default::default()
+        };
+        let profile_names =
+            crate::cli::profile_selection::select_profile_names_with_store(&options, &store, b"")
+                .expect("profiles select");
+        let session = super::HighlightSession::new(&options, store, true, profile_names)
+            .expect("session builds");
+        let input = super::InputSource {
+            interactive: true,
+            pty_fd: None,
+            idle_fd: None,
+            recent_input: None,
+            terminal: None,
+            holdback: Some(std::sync::Arc::new(|| false)),
+        };
+        let trace_file = tempfile::NamedTempFile::new().expect("trace");
+        let trace = super::IoTrace::open(Some(trace_file.path())).expect("trace opens");
+        let (keys, typed_rx) = std::sync::mpsc::channel();
+        let mut output = Vec::new();
+        super::highlight_stream(
+            KeysThenRead {
+                reads: reads.iter().enumerate(),
+                typed,
+                keys,
+            },
+            &mut output,
+            super::PreparedSession { session },
+            input,
+            None,
+            trace,
+            Some(typed_rx),
+        )
+        .expect("highlight_stream succeeds");
+
+        let mut read = 0;
+        let mut switches = Vec::new();
+        let trace_text = std::fs::read_to_string(trace_file.path()).expect("read trace");
+        for line in trace_text.lines() {
+            let mut fields = line.split_whitespace();
+            let _time = fields.next();
+            match fields.next() {
+                Some("OUT") => read += 1,
+                Some("PROFILE") => {
+                    let names: Vec<u8> = fields
+                        .map(|hex| u8::from_str_radix(hex, 16).expect("hex byte"))
+                        .collect();
+                    switches.push((read, String::from_utf8(names).expect("profile names")));
+                }
+                _ => {}
+            }
+        }
+        (output, switches)
+    }
+
+    /// The same with the built-in profiles and no typed key.
+    fn first_output_writes(reads: &[&[u8]]) -> (Vec<u8>, Vec<(usize, String)>) {
+        wrapped_session_writes(crate::profiles::ProfileStore::builtin(), reads, &[])
+    }
+
+    /// The first output of `bash --norc --noprofile -i` with `PS1='router# '`
+    /// on macOS: readline's meta-key mode and the prompt, two writes.
+    const FIRST_PROMPT: &[u8] = b"\x1b[?1034hrouter# ";
+    const FIRST_PROMPT_COLORED: &str = "\x1b[?1034h\x1b[38;2;255;255;255mrouter# \x1b[39m";
+
+    // A wrapped shell's first output is drawn the same whether its two
+    // writes come in one read or in two.
+    #[test]
+    fn the_first_prompt_of_a_wrapped_shell_is_drawn_the_same_however_its_reads_are_cut() {
+        let one = first_output_writes(&[FIRST_PROMPT]);
+        let two = first_output_writes(&[&FIRST_PROMPT[..8], &FIRST_PROMPT[8..]]);
+
+        assert_eq!(String::from_utf8_lossy(&one.0), FIRST_PROMPT_COLORED);
+        assert_eq!(
+            String::from_utf8_lossy(&two.0),
+            FIRST_PROMPT_COLORED,
+            "profile switches by read: {:?}",
+            two.1
+        );
+    }
+
+    /// What `output` shows. A space is the same on the screen inside a
+    /// color and after it, and which of the two is written depends on
+    /// where a read ends.
+    fn shown(output: &[u8]) -> String {
+        String::from_utf8_lossy(output).replace(" \x1b[39m", "\x1b[39m ")
+    }
+
+    // The same for every place a read can end, and for one byte per read.
+    #[test]
+    fn the_first_prompt_of_a_wrapped_shell_has_the_same_colors_wherever_a_read_ends() {
+        for stream in [FIRST_PROMPT, b"hello\r\nrouter# "] {
+            let one = shown(&first_output_writes(&[stream]).0);
+            assert!(one.contains("\x1b[38;2;255;255;255mrouter#"), "{one:?}");
+            for cut in 1..stream.len() {
+                let two = first_output_writes(&[&stream[..cut], &stream[cut..]]);
+                assert_eq!(shown(&two.0), one, "a read ends after byte {cut}");
+            }
+            let bytes: Vec<&[u8]> = stream.chunks(1).collect();
+            assert_eq!(
+                shown(&first_output_writes(&bytes).0),
+                one,
+                "one byte per read"
+            );
+        }
+    }
+
+    // A line of text in a read of its own does not end the start: the prompt
+    // in the next read is still found at first sight.
+    #[test]
+    fn a_line_before_the_first_prompt_in_its_own_read_does_not_end_the_start() {
+        let one = first_output_writes(&[b"hello\r\nrouter# "]);
+        let two = first_output_writes(&[b"hello\r\n", b"router# "]);
+
+        assert_eq!(one.1, [(1, "generic, cisco".to_string())]);
+        assert_eq!(two.1, [(2, "generic, cisco".to_string())]);
+        assert_eq!(
+            String::from_utf8_lossy(&two.0),
+            String::from_utf8_lossy(&one.0)
+        );
+    }
+
+    /// The built-in profiles and a user profile that has a `detection` hint
+    /// and nothing else to be found by.
+    fn store_with_a_hint_only_profile() -> crate::profiles::ProfileStore {
+        let mut store = crate::profiles::ProfileStore::builtin();
+        store
+            .try_insert_user_profile(
+                "custom-router".to_string(),
+                vec!["generic".to_string()],
+                vec!["customos".to_string()],
+                Vec::new(),
+            )
+            .expect("metadata within limits");
+        store
+    }
+
+    // Where the profiles follow the session, a weak `detection` hint in a
+    // read after the first selects nothing, with or without a typed key, as
+    // before the start went on over later reads.
+    #[test]
+    fn a_hint_in_a_later_read_selects_nothing_where_the_profiles_follow_the_session() {
+        let lines: [&[u8]; 2] = [b"welcome\r\n", b"CustomOS 1.0\r\n"];
+        // The last line has no end: the pass at the end of input sees it.
+        let cut_short: [&[u8]; 2] = [b"welcome\r\n", b"CustomOS 1.0"];
+
+        for reads in [lines, cut_short] {
+            let (_, switches) =
+                wrapped_session_writes(store_with_a_hint_only_profile(), &reads, &[]);
+            assert_eq!(switches, []);
+            let (_, switches) =
+                wrapped_session_writes(store_with_a_hint_only_profile(), &reads, &[(2, b"x")]);
+            assert_eq!(switches, []);
+        }
+        // A hint word of a built-in profile is no different.
+        let (_, switches) = first_output_writes(&[b"welcome\r\n", b"ios\r\n"]);
+        assert_eq!(switches, []);
+    }
+
+    // In the first read a hint selects, as it did.
+    #[test]
+    fn a_hint_in_the_first_read_selects_where_the_profiles_follow_the_session() {
+        let (_, switches) = wrapped_session_writes(
+            store_with_a_hint_only_profile(),
+            &[b"CustomOS 1.0\r\n", b"welcome\r\n"],
+            &[],
+        );
+
+        assert_eq!(switches, [(1, "generic, custom-router".to_string())]);
+    }
+
+    // Where the profiles do not follow the session, a hint in a later read
+    // selects, as it did: in a pass over the reads and at the end of input.
+    #[test]
+    fn a_hint_in_a_later_read_selects_where_the_profiles_do_not_follow_the_session() {
+        for reads in [
+            [&b"welcome\r\n"[..], b"CustomOS 1.0\r\n"],
+            [&b"welcome\r\n"[..], b"CustomOS 1.0"],
+        ] {
+            let (_, switches) =
+                session_writes(store_with_a_hint_only_profile(), &reads, &[], false);
+            assert_eq!(switches, [(2, "generic, custom-router".to_string())]);
+        }
+    }
+
+    /// `zsh -f` with PS1='user@host %1~ %# ' in a directory named `ios`, as
+    /// it writes it: its mark for a line without an end, the prompt, a mode.
+    fn local_prompt_with_a_hint_word() -> [Vec<u8>; 3] {
+        [
+            [
+                &b"\x1b[1m\x1b[7m%\x1b[27m\x1b[1m\x1b[0m"[..],
+                &[b' '; 99],
+                b"\r \r",
+            ]
+            .concat(),
+            b"\r\x1b[0m\x1b[27m\x1b[24m\x1b[Juser@host ios % ".to_vec(),
+            b"\x1b[K\x1b[?2004h".to_vec(),
+        ]
+    }
+
+    /// What the stream writes, and each profile switch, for that shell when
+    /// its prompt comes after the first read, a device reached from it
+    /// behind a wrapper (a single Fortinet prompt and no banner) and the
+    /// way back to the shell.
+    fn session_from_a_local_prompt_with_a_hint_word() -> (Vec<u8>, Vec<(usize, String)>) {
+        let [mark, prompt, mode] = local_prompt_with_a_hint_word();
+        let reads: [&[u8]; 11] = [
+            &mark,
+            &prompt,
+            &mode,
+            b"fw\r\n",
+            b"FW-EDGE # ",
+            b"show version\r\nport1 is up 192.0.2.1\r\nFW-EDGE # ",
+            b"\r\nFW-EDGE # ",
+            b"exit\r\nConnection to fw closed.\r\n",
+            &mark,
+            &prompt,
+            &mode,
+        ];
+        let typed: [(usize, &[u8]); 4] = [
+            (4, b"fw\r"),
+            (6, b"show version\r"),
+            (7, b"\r"),
+            (8, b"exit\r"),
+        ];
+        wrapped_session_writes(crate::profiles::ProfileStore::builtin(), &reads, &typed)
+    }
+
+    // A hint word in the local shell's own prompt gives the session no
+    // vendor to start from: the shell is taken for the local shell its
+    // prompt has the shape of, and a device behind a wrapper is still found
+    // from there. Before the start went on over later reads the session had
+    // `generic` where it now has `generic, linux-unix`: nothing was selected
+    // at the prompt, and the way back went to `generic`.
+    #[test]
+    fn a_hint_word_in_the_local_prompt_in_a_later_read_selects_no_vendor() {
+        let (_, switches) = session_from_a_local_prompt_with_a_hint_word();
+
+        assert_eq!(
+            switches,
+            [
+                (2, "generic, linux-unix".to_string()),
+                (5, "generic, fortinet".to_string()),
+                (8, "generic, linux-unix".to_string()),
+            ]
+        );
+    }
+
+    // That session is drawn as it was before: the shell's own lines plain,
+    // the device's lines in the colors of Fortinet.
+    #[test]
+    fn a_hint_word_in_the_local_prompt_in_a_later_read_leaves_the_session_drawn_as_it_was() {
+        let (output, _) = session_from_a_local_prompt_with_a_hint_word();
+        let shell = String::from_utf8(local_prompt_with_a_hint_word().concat()).expect("text");
+
+        assert_eq!(
+            String::from_utf8_lossy(&output),
+            [
+                shell.as_str(),
+                "fw\r\n",
+                "\x1b[38;2;255;255;255mFW-EDGE # \x1b[39mshow version\r\n",
+                "\x1b[38;2;0;153;255mport1 \x1b[39mis \x1b[38;2;0;255;0mup ",
+                "\x1b[38;2;0;255;255m192.0.2.1\r\n",
+                "\x1b[38;2;255;255;255mFW-EDGE # \x1b[39m\r\n",
+                "\x1b[38;2;255;255;255mFW-EDGE # \x1b[39mexit\r\n",
+                "Connection to fw closed.\r\n",
+                shell.as_str(),
+            ]
+            .concat()
+        );
+    }
+
+    // A strong signal in a later read before any key selects its vendor at
+    // first sight, and the vendor is the baseline: the line that closes a
+    // connection takes nothing away.
+    #[test]
+    fn a_strong_signal_in_a_later_read_before_any_key_selects_the_baseline() {
+        let (_, switches) = wrapped_session_writes(
+            crate::profiles::ProfileStore::builtin(),
+            &[
+                b"\x1b[?1034h",
+                b"Cisco Nexus Operating System (NX-OS) Software\r\n",
+                b"sw1# ",
+                b"exit\r\nConnection to sw1 closed.\r\n$ ",
+            ],
+            &[(4, b"exit\r")],
+        );
+
+        assert_eq!(switches, [(2, "generic, cisco".to_string())]);
+    }
+
+    // The start ends with the first profile found, whichever rule finds
+    // it. A line that selects the local shell, in the first read or in a
+    // later one, decides before a device prompt that follows it.
+    #[test]
+    fn a_profile_found_before_the_prompt_ends_the_start() {
+        let line: &[u8] = b"To run a command as administrator, use sudo.\r\n";
+
+        let first = first_output_writes(&[line, b"router# "]);
+        let later = first_output_writes(&[b"\x1b[?1034h", line, b"router# "]);
+
+        assert_eq!(first.1, [(1, "generic, linux-unix".to_string())]);
+        assert_eq!(later.1, [(2, "generic, linux-unix".to_string())]);
+        assert!(first.0.ends_with(b"router# "));
+        assert!(later.0.ends_with(b"router# "));
+    }
+
+    // After the first prompt the session goes on the same, whichever read
+    // the prompt came in: the profile found at the start is the baseline,
+    // so the line that closes a connection does not take it away.
+    #[test]
+    fn a_session_goes_on_the_same_after_a_first_prompt_in_its_own_read() {
+        for prompt in [&b"router# "[..], b"FW-EDGE # "] {
+            let first = [&b"\x1b[?1034h"[..], prompt].concat();
+            let second_prompt = [&b"12:00 UTC\r\n"[..], prompt].concat();
+            let rest: [&[u8]; 6] = [
+                b"show clock\r\n",
+                &second_prompt,
+                b"exit\r\n",
+                b"Connection to sw1 closed.\r\n",
+                b"Gi0/1 is up\r\n",
+                b"$ ",
+            ];
+            let one_read: Vec<&[u8]> = [&first[..]].into_iter().chain(rest).collect();
+            let two_reads: Vec<&[u8]> =
+                [&first[..8], &first[8..]].into_iter().chain(rest).collect();
+
+            let one = wrapped_session_writes(
+                crate::profiles::ProfileStore::builtin(),
+                &one_read,
+                &[(2, b"show clock\r"), (4, b"exit\r")],
+            );
+            let two = wrapped_session_writes(
+                crate::profiles::ProfileStore::builtin(),
+                &two_reads,
+                &[(3, b"show clock\r"), (5, b"exit\r")],
+            );
+
+            let names = |switches: &[(usize, String)]| -> Vec<String> {
+                switches.iter().map(|(_, names)| names.clone()).collect()
+            };
+            assert_eq!(names(&one.1).len(), 1, "{:?}", one.1);
+            assert_eq!(names(&two.1), names(&one.1));
+            assert_eq!(
+                String::from_utf8_lossy(&two.0),
+                String::from_utf8_lossy(&one.0)
+            );
+        }
+    }
+
+    // What a terminal answers a program, and its focus changes, come the
+    // way typed keys come. They do not end the start.
+    #[test]
+    fn a_report_of_the_terminal_before_the_first_prompt_does_not_end_the_start() {
+        let reports: [(&str, &[u8]); 6] = [
+            ("cursor position", b"\x1b[24;1R"),
+            ("device attributes", b"\x1b[?62;22c"),
+            ("background color, ST", b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
+            ("background color, BEL", b"\x1b]11;rgb:0000/0000/0000\x07"),
+            ("focus in", b"\x1b[I"),
+            ("focus out", b"\x1b[O"),
+        ];
+        for (name, report) in reports {
+            let (output, switches) = wrapped_session_writes(
+                crate::profiles::ProfileStore::builtin(),
+                &[&FIRST_PROMPT[..8], &FIRST_PROMPT[8..]],
+                &[(2, report)],
+            );
+            assert_eq!(switches, [(2, "generic, cisco".to_string())], "{name}");
+            assert_eq!(
+                String::from_utf8_lossy(&output),
+                FIRST_PROMPT_COLORED,
+                "{name}"
+            );
+        }
+    }
+
+    // A typed key ends the start: what comes after it is judged by the
+    // session rule, which wants a prompt like this one twice, as before.
+    #[test]
+    fn a_key_typed_before_the_first_prompt_leaves_the_prompt_to_the_session_rule() {
+        let plain = |reads: &[&[u8]], typed: &[(usize, &[u8])], case: &str| {
+            let (output, switches) =
+                wrapped_session_writes(crate::profiles::ProfileStore::builtin(), reads, typed);
+            assert_eq!(switches, [], "{case}");
+            // A colored prompt ends in the bytes that end its color.
+            assert!(output.ends_with(b"router# "), "{case}");
+        };
+        let two: [&[u8]; 2] = [&FIRST_PROMPT[..8], &FIRST_PROMPT[8..]];
+        plain(&two, &[(1, b"x")], "a key before the first output");
+        plain(&two, &[(2, b"x")], "a key before the prompt");
+        plain(&two, &[(2, b"\x1b[A")], "an arrow key before the prompt");
+        plain(
+            &two,
+            &[(2, b"\x1b[24;1Rx")],
+            "a report and a key in one input read",
+        );
+        plain(
+            &[b"Password: ", b"\r\n", b"router# "],
+            &[(2, b"secret\r")],
+            "a password",
+        );
+
+        // The first read is judged at first sight, key or not, as before.
+        let (output, switches) = wrapped_session_writes(
+            crate::profiles::ProfileStore::builtin(),
+            &[FIRST_PROMPT],
+            &[(1, b"x")],
+        );
+        assert_eq!(switches, [(1, "generic, cisco".to_string())]);
+        assert_eq!(String::from_utf8_lossy(&output), FIRST_PROMPT_COLORED);
+    }
+
+    // A profile that the session rule selects in the first read ends the
+    // start. The prompt has a line feed inside a color control: the session
+    // rule is handed the read without the control and sees a Fortinet
+    // prompt, startup detection keeps the line feed and sees none. The
+    // later passes of startup detection do not take the profile away; the
+    // line that closes the connection does.
+    #[test]
+    fn a_profile_the_session_rule_selects_in_the_first_read_ends_the_start() {
+        let (_, switches) = first_output_writes(&[
+            b"FW-EDGE\x1b[1\nm # ",
+            b"aaa\r\n",
+            b"bbb\r\n",
+            b"Gi0/1 is up\r\n",
+            b"exit\r\nConnection to fw closed.\r\n",
+            b"$ ",
+        ]);
+
+        assert_eq!(
+            switches,
+            [
+                (1, "generic, fortinet".to_string()),
+                (5, "generic".to_string())
+            ]
+        );
+    }
+
+    // A profile that the session rule selects first ends the start as
+    // well: startup detection, which passes over the same output later,
+    // does not add to it.
+    #[test]
+    fn a_profile_the_session_rule_selects_first_ends_the_start() {
+        // No line ends, so each rule looks every 4096 bytes: the session
+        // rule from the first byte, startup detection from the end of the
+        // first read, which it has already searched.
+        let filler = vec![b'x'; 3000];
+        let banner = [&b" JUNOS 22.4R3 "[..], &[b'x'; 1200]].concat();
+        let (_, switches) = wrapped_session_writes(
+            crate::profiles::ProfileStore::builtin(),
+            &[&filler, &banner, b"\r\nsw1# "],
+            &[],
+        );
+
+        assert_eq!(switches, [(2, "generic, juniper".to_string())]);
+    }
+
+    // What ends the start of a session is any input read but one that
+    // holds only whole reports of the terminal.
+    #[test]
+    fn only_whole_reports_of_the_terminal_are_not_typed_keys() {
+        let reports: [(&str, &[u8]); 14] = [
+            ("cursor position", b"\x1b[24;1R"),
+            ("cursor position with the page", b"\x1b[?24;1;1R"),
+            ("device attributes", b"\x1b[?62;22c"),
+            ("secondary device attributes", b"\x1b[>0;276;0c"),
+            ("status", b"\x1b[0n"),
+            ("a mode", b"\x1b[?2026;2$y"),
+            ("keyboard flags", b"\x1b[?1u"),
+            ("window size", b"\x1b[8;24;80t"),
+            ("background color, ST", b"\x1b]11;rgb:0000/0000/0000\x1b\\"),
+            ("foreground color, BEL", b"\x1b]10;rgb:ffff/ffff/ffff\x07"),
+            ("a capability", b"\x1bP1+r544e=787465726d\x1b\\"),
+            ("focus in", b"\x1b[I"),
+            ("focus out", b"\x1b[O"),
+            ("two reports in one read", b"\x1b[I\x1b[24;1R"),
+        ];
+        for (name, report) in reports {
+            assert!(super::holds_only_terminal_reports(report), "{name}");
+        }
+
+        let typed: [(&str, &[u8]); 19] = [
+            ("a letter", b"x"),
+            ("Enter", b"\r"),
+            ("Ctrl-C", b"\x03"),
+            ("Escape", b"\x1b"),
+            ("Alt and a letter", b"\x1bx"),
+            ("an arrow", b"\x1b[A"),
+            ("an arrow in application mode", b"\x1bOA"),
+            ("Delete", b"\x1b[3~"),
+            ("Ctrl and an arrow", b"\x1b[1;5C"),
+            ("F1 with Shift", b"\x1b[1;2P"),
+            ("F3 in the older form of the keyboard protocol", b"\x1b[R"),
+            ("Tab of the keypad with Ctrl", b"\x1b[1;5I"),
+            ("a key in the keyboard protocol", b"\x1b[97u"),
+            ("a paste", b"\x1b[200~ls\x1b[201~"),
+            ("a mouse click", b"\x1b[<0;10;5M"),
+            ("a report a read cut", b"\x1b[24;1"),
+            ("a color answer a read cut", b"\x1b]11;rgb:0000"),
+            ("a report, then a key", b"\x1b[24;1Rx"),
+            ("a key, then a report", b"x\x1b[I"),
+        ];
+        for (name, input) in typed {
+            assert!(!super::holds_only_terminal_reports(input), "{name}");
+        }
     }
 }
 

@@ -917,6 +917,23 @@ impl ProfileStore {
 
     pub(crate) fn detect_profiles_with_lowercase(&self, sample: &str, lower: &str) -> Vec<String> {
         let hint_matches = self.detection_matcher.matching_profiles(lower.as_bytes());
+        self.detect_profiles_where(sample, lower, |profile_index| hint_matches[profile_index])
+    }
+
+    /// Detects profiles as [`Self::detect_profiles`] does, but their weak
+    /// `detection` hints do not count: only what is known by shape does, a
+    /// strong signal or a startup prompt.
+    pub(crate) fn detect_profiles_without_hints(&self, sample: &str) -> Vec<String> {
+        let lower = sample.to_ascii_lowercase();
+        self.detect_profiles_where(sample, &lower, |_profile_index| false)
+    }
+
+    fn detect_profiles_where(
+        &self,
+        sample: &str,
+        lower: &str,
+        hint_matched: impl Fn(usize) -> bool,
+    ) -> Vec<String> {
         let mut detected: Vec<String> = self
             .profiles
             .iter()
@@ -926,7 +943,7 @@ impl ProfileStore {
                     && profile.matches_startup_detection(
                         sample,
                         lower,
-                        hint_matches[*profile_index],
+                        hint_matched(*profile_index),
                     )
             })
             .map(|(_profile_index, (name, _profile))| name.clone())
@@ -2038,6 +2055,44 @@ mod tests {
         assert!(
             cisco_from_weak_hint.contains(&"cisco".to_string()),
             "Negative signals must not block weak detection hints"
+        );
+    }
+
+    // Without the weak hints a profile is found by what has its shape only:
+    // a strong signal or its startup prompt, which a negative signal blocks
+    // as it does with the hints.
+    #[test]
+    fn detection_without_hints_finds_strong_signals_and_startup_prompts_only() {
+        let store = ProfileStore::builtin();
+
+        // Hint words, and a local prompt that holds one.
+        let hints = "line protocol is up\ncommit check\n";
+        assert_eq!(
+            store.detect_profiles(hints),
+            ["generic", "juniper", "cisco"]
+        );
+        assert_eq!(store.detect_profiles_without_hints(hints), ["generic"]);
+        let local_prompt = "user@host ios % ";
+        assert_eq!(
+            store.detect_profiles(local_prompt),
+            ["generic", "cisco", "linux-unix"]
+        );
+        assert_eq!(
+            store.detect_profiles_without_hints(local_prompt),
+            ["generic", "linux-unix"]
+        );
+
+        assert_eq!(
+            store.detect_profiles_without_hints("Cisco Nexus Operating System (NX-OS) Software\n"),
+            ["generic", "cisco"]
+        );
+        assert_eq!(
+            store.detect_profiles_without_hints("sw1# "),
+            ["generic", "cisco"]
+        );
+        assert_eq!(
+            store.detect_profiles_without_hints("CoreSW#\nArubaOS-CX Version 10.13\n"),
+            ["generic", "arubacx"]
         );
     }
 

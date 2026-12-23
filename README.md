@@ -189,6 +189,27 @@ terminal profile:
 ptty /bin/zsh
 ```
 
+A wrapped session starts from the profile PrismTTY finds at the start of its
+output. In the first piece of output it reads, a login banner, a hint word of a
+profile or a single prompt is enough, as in piped input. After that piece the
+search goes on until the first key you type or the first profile found, over
+64 KiB of output at most. There a prompt and a banner that names a system still
+select at first sight, but a hint word of a vendor's profile or of a user
+profile does not: a word such as `ios` in the directory name of your prompt
+gives the session no vendor, and the shell is recognized as a local shell. A
+word that names a system on its own is more than a hint: `junos`, `nx-os`,
+`pan-os` and the like select their vendor wherever they stand, in a directory
+or host name too. The profile found is the one the session keeps and returns
+to. To start in a profile whatever the output says, name it with `-p NAME`.
+What the terminal answers a program, such as a cursor position or a color, and
+its focus changes are not keys. A local shell whose own prompt looks like a
+device prompt (`sh-3.2# ` is taken for Cisco) starts in that vendor's colors
+where the prompt stands alone on its line, as bash writes it; `-p generic` or
+`--no-auto-detect` avoids that. zsh writes a mark before its prompt on the same
+line: such a prompt of zsh, and any prompt that comes after the first key, as
+after a password or after typing ahead, falls under the rules for a running
+session, which for most vendors want a login banner or the prompt twice.
+
 From inside that shell, run normal `ssh`, `telnet`, or console-wrapper commands.
 PrismTTY dynamically switches profiles from observed login banners and prompts,
 then keeps the selected remote profile locked for the session. Normal command
@@ -705,7 +726,10 @@ rules:
 Profiles under `~/.config/prismtty/profiles.d/` are first-class profiles: they
 appear in `profiles list`, can be shown with `profiles show`, can inherit built-in
 or other user profiles, and participate in auto-detection through their
-`detection` hints.
+`detection` hints. In a wrapped interactive session the hints are used on the
+first piece of output PrismTTY reads only; in later output they select nothing.
+To start such a session in a user profile, name it with `-p NAME`, or run with
+`--no-dynamic-profile`, which keeps looking as piped input does.
 
 Built-in profiles are bundled data-driven profile files compiled into the binary.
 Their private runtime detection metadata is intentionally not part of the public
@@ -813,7 +837,8 @@ private `negative_signals` that block only startup prompt matcher detection; wea
 `detection` hints, strong banner signals, and runtime prompt transitions are not
 blocked by those exclusions.
 
-Interactive dynamic mode keeps built-in vendor selection conservative. After a
+After the start of the session, described with the recommended workflow above,
+interactive dynamic mode keeps built-in vendor selection conservative. After a
 specific profile such as `generic, cisco` or `generic, juniper` is selected,
 normal command output cannot add another vendor profile. Strong login banners
 can still switch profiles, and typed nested remote commands can switch after

@@ -164,6 +164,18 @@ pub(super) fn select_profile_names_with_store(
     store: &ProfileStore,
     sample: &[u8],
 ) -> Result<Vec<String>, CliError> {
+    select_profile_names(options, store, sample, true)
+}
+
+/// The profiles for `sample` as [`select_profile_names_with_store`] selects
+/// them. Where `hints_count` is false, the weak `detection` hints of the
+/// profiles select nothing: only a strong signal or a startup prompt does.
+pub(super) fn select_profile_names(
+    options: &Options,
+    store: &ProfileStore,
+    sample: &[u8],
+    hints_count: bool,
+) -> Result<Vec<String>, CliError> {
     Ok(if !options.profiles.is_empty() {
         options.profiles.clone()
     } else if options.no_auto_detect {
@@ -175,7 +187,11 @@ pub(super) fn select_profile_names_with_store(
         DETECTION_SAMPLE_LENGTHS.with(|lengths| lengths.borrow_mut().push(sample.len()));
         let visible_sample = strip_ansi(sample);
         let sample_text = String::from_utf8_lossy(&visible_sample);
-        store.detect_profiles(&sample_text)
+        if hints_count {
+            store.detect_profiles(&sample_text)
+        } else {
+            store.detect_profiles_without_hints(&sample_text)
+        }
     })
 }
 
