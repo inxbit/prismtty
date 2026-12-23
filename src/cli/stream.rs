@@ -13625,6 +13625,25 @@ mod tests {
         );
     }
 
+    // The default prompt of a root bash is the local shell's: it selects
+    // no vendor and is drawn as it came, whichever read it comes in.
+    #[test]
+    fn the_default_prompt_of_a_root_bash_selects_no_vendor() {
+        for prompt in [&b"sh-3.2# "[..], b"bash-5.2# "] {
+            let stream = [&b"\x1b[?1034h"[..], prompt].concat();
+            let one = first_output_writes(&[&stream]);
+            let two = first_output_writes(&[&stream[..8], &stream[8..]]);
+
+            for (output, switches) in [one, two] {
+                assert_eq!(
+                    String::from_utf8_lossy(&output),
+                    String::from_utf8_lossy(&stream)
+                );
+                assert_eq!(switches, []);
+            }
+        }
+    }
+
     /// What `output` shows. A space is the same on the screen inside a
     /// color and after it, and which of the two is written depends on
     /// where a read ends.

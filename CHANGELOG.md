@@ -2,6 +2,28 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- The default prompt of a root bash is no longer taken for the prompt of a
+  Cisco device. That prompt is the shell's name and version (`\s-\v\$ `), so
+  a root shell shows `sh-3.2# ` or `bash-5.2# `, which has the shape of a Cisco
+  prompt: a name and `#`. Since 0.2.1 a wrapped root bash was drawn in Cisco's
+  colors: in most starts from its second prompt on, and since 1.7.6 from its
+  first prompt in every start where no key comes before it. Now a prompt whose
+  name is `sh-` or `bash-` and a version of two numbers (`sh-3.2#`,
+  `bash-5.2#`, also with `>`) is the local shell's. It selects no vendor at the
+  start of a session or later, and the session stays in the profile it has, as
+  with the `bash-5.2$ ` of a user who is not root. A device reached from such a
+  shell is found as from any other shell, and the shell's own lines are plain
+  again when the connection closes; on 1.7.6 that whole session was in Cisco's
+  colors. The Aruba CX profile uses the same prompt rule and changes with it.
+  Still taken for a device, as before: every other prompt of a name and `#` or
+  `>`, such as `myhost# `, and a name of another form, such as `bash-5#`,
+  `bash-5.2.21#` or `sh-3.2(config)#`. `-p generic` or `--no-auto-detect`
+  avoids that.
+
 ## 1.7.6 - 2026-12-23
 
 ### Fixed
