@@ -7401,6 +7401,19 @@ mod tests {
     #[cfg(target_os = "macos")]
     const OBSERVED_STOP_SETTLE: Duration = Duration::from_millis(50);
 
+    /// How many times in all `judged_probe_run` starts a probe when a run
+    /// was not judged: the probe got past its stop though its
+    /// parent had not seen the stop and had sent no continue, so something
+    /// else continued it (the tooling of `PROBE_STOP_SETTLE`, late) between
+    /// two looks of the parent.
+    #[cfg(target_os = "macos")]
+    const PROBE_RUNS: u32 = 3;
+
+    /// The exit code of a probe that never finishes, once it is past its
+    /// stop and has waited for its parent in vain.
+    #[cfg(target_os = "macos")]
+    const PROBE_GAVE_UP: libc::c_int = 77;
+
     #[cfg(target_os = "macos")]
     static CAUGHT_SIGCONT_COUNT: std::sync::atomic::AtomicUsize =
         std::sync::atomic::AtomicUsize::new(0);
@@ -7704,7 +7717,7 @@ mod tests {
             std::thread::sleep(Duration::from_secs(2));
             // SAFETY: this test-only last resort prevents a red-run child
             // from surviving an unbounded parent helper.
-            unsafe { libc::_exit(77) }
+            unsafe { libc::_exit(PROBE_GAVE_UP) }
         });
         // SAFETY: the parent helper observes this exact child stop and sends
         // one continue before applying its completion deadline.
@@ -7716,8 +7729,49 @@ mod tests {
         }
     }
 
+    /// Runs `probe`, which stops itself, continues it once it is seen
+    /// stopped, and returns what it printed. A run in which something else
+    /// continued the probe before this parent saw it stopped is not judged
+    /// and is made again with a new probe (see `judged_probe_run`).
     #[cfg(target_os = "macos")]
     fn run_stopped_sigcont_probe(probe: &str, state: &str, finish_limit: Duration) -> String {
+        judged_probe_run(state, || {
+            stopped_sigcont_probe_run(probe, state, finish_limit)
+        })
+    }
+
+    /// Makes `run` until it is judged, `PROBE_RUNS` times in all, and returns
+    /// its result: a result always comes from a run whose stop the parent
+    /// saw.
+    #[cfg(target_os = "macos")]
+    fn judged_probe_run<T>(state: &str, mut run: impl FnMut() -> Option<T>) -> T {
+        for attempt in 1..=PROBE_RUNS {
+            if let Some(result) = run() {
+                return result;
+            }
+            eprintln!(
+                "probe {state}: run {attempt} of {PROBE_RUNS} is not judged: the probe got past \
+                 its stop before its parent saw the stop or sent a continue"
+            );
+        }
+        panic!(
+            "probe {state}: something other than its parent continued the probe in each of \
+             {PROBE_RUNS} runs before the parent saw it stopped, so none of them is a verdict"
+        );
+    }
+
+    /// One run of `run_stopped_sigcont_probe`: what the probe printed, or
+    /// `None` when the run is not judged.
+    #[cfg(target_os = "macos")]
+    #[allow(
+        clippy::zombie_processes,
+        reason = "the raw waitpid that saw the probe end has reaped it"
+    )]
+    fn stopped_sigcont_probe_run(
+        probe: &str,
+        state: &str,
+        finish_limit: Duration,
+    ) -> Option<String> {
         use std::io::Read;
         use std::os::fd::AsRawFd;
         use std::os::unix::process::CommandExt;
@@ -7812,9 +7866,17 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
-        if ended_before_stop.is_some() {
+        if let Some(status) = ended_before_stop {
             drain(&mut stdout, &mut stdout_bytes);
             drain(&mut stderr, &mut stderr_bytes);
+            // A probe gets past its stop only when it is continued, and
+            // ends this way only past its stop. This parent saw no stop and
+            // sent no continue, so something else ended the stop between
+            // two of its looks. A probe that fails on its own (it did not
+            // stop, so nothing continued it) ends with another status.
+            if libc::WIFEXITED(status) && matches!(libc::WEXITSTATUS(status), 0 | PROBE_GAVE_UP) {
+                return None;
+            }
             panic!(
                 "probe {state} ended before its supervised stop: status={ended_before_stop:?} stdout={} stderr={}",
                 String::from_utf8_lossy(&stdout_bytes),
@@ -7889,7 +7951,7 @@ mod tests {
             "probe {state}: status={status:?} stdout={printed} stderr={}",
             String::from_utf8_lossy(&stderr_bytes)
         );
-        printed
+        Some(printed)
     }
 
     #[cfg(target_os = "macos")]
@@ -7918,15 +7980,25 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn stopped_sigcont_probe_fails_within_its_completion_limit() {
-        let started = Instant::now();
-        let result = std::panic::catch_unwind(|| {
-            run_stopped_sigcont_probe(
-                "sigcont_stopped_probe_that_never_finishes",
-                "parked",
-                Duration::from_millis(200),
-            )
+        // The time is that of the judged run alone: a run that is not judged
+        // lasts until its probe gives up.
+        let (panic, elapsed) = judged_probe_run("parked", || {
+            let started = Instant::now();
+            let result = std::panic::catch_unwind(|| {
+                stopped_sigcont_probe_run(
+                    "sigcont_stopped_probe_that_never_finishes",
+                    "parked",
+                    Duration::from_millis(200),
+                )
+            });
+            match result {
+                Ok(None) => None,
+                Ok(Some(printed)) => {
+                    panic!("non-finishing probe unexpectedly succeeded: {printed}")
+                }
+                Err(panic) => Some((panic, started.elapsed())),
+            }
         });
-        let panic = result.expect_err("non-finishing probe unexpectedly succeeded");
         let message = panic
             .downcast_ref::<String>()
             .map(String::as_str)
@@ -7937,9 +8009,8 @@ mod tests {
             "wrong bounded failure: {message}"
         );
         assert!(
-            started.elapsed() < PROBE_STOP_SETTLE + Duration::from_secs(1),
-            "probe completion limit was not enforced: {:?}",
-            started.elapsed()
+            elapsed < PROBE_STOP_SETTLE + Duration::from_secs(1),
+            "probe completion limit was not enforced: {elapsed:?}"
         );
     }
 
@@ -9269,6 +9340,70 @@ mod tests {
                 .reassert_with(|_| panic!("raw mode applied outside a session"))
                 .expect("continue outside a session is a no-op");
         }
+    }
+
+    /// The cooked mode saved at the start goes back on the terminal only
+    /// while the wrapper owns the terminal: from a background job it would
+    /// overwrite the settings of the job in the foreground. A termination
+    /// meets a wrapper that is in the background and still holds that mode
+    /// only when it is handled before the continue that follows an
+    /// uncatchable stop, which a test of the whole wrapper cannot arrange.
+    /// The probe has a controlling terminal whose mode differs from the
+    /// saved one in ECHO. It gives the terminal to another job of its
+    /// session, restores, takes the terminal back and restores again.
+    #[test]
+    fn the_saved_cooked_mode_is_restored_only_in_the_foreground() {
+        use std::os::unix::process::CommandExt;
+
+        let probe = "the_saved_cooked_mode_is_restored_only_in_the_foreground";
+        if probe_state(probe).is_some() {
+            let echo = || super::terminal_attrs(0).expect("terminal mode").c_lflag & libc::ECHO;
+            let mut saved = super::terminal_attrs(0).expect("terminal mode");
+            let on_terminal = saved.c_lflag & libc::ECHO;
+            saved.c_lflag ^= libc::ECHO;
+            let state = super::RawModeState {
+                stdin_fd: 0,
+                original: saved,
+                raw: saved,
+                fatal_restore: false,
+                fatal_snapshot_id: 0,
+                snapshot_stale: false,
+            };
+            let mut job = std::process::Command::new("sleep")
+                .arg("5")
+                .process_group(0)
+                .spawn()
+                .expect("start the other job");
+            // SAFETY: tcsetpgrp has no memory-safety preconditions; the group is that of
+            // the child just started, in this probe's session.
+            assert_eq!(unsafe { libc::tcsetpgrp(0, job.id() as libc::pid_t) }, 0);
+            super::restore_cooked_mode_in_foreground(&state).expect("restore in the background");
+            let left_alone = echo() == on_terminal;
+            // SAFETY: plain signal calls on a stack-local set, and tcsetpgrp as above.
+            // SIGTTOU is blocked so that the probe can take the terminal back.
+            unsafe {
+                let mut ttou = std::mem::zeroed::<libc::sigset_t>();
+                libc::sigemptyset(&mut ttou);
+                libc::sigaddset(&mut ttou, libc::SIGTTOU);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &ttou, std::ptr::null_mut());
+                assert_eq!(libc::tcsetpgrp(0, libc::getpgrp()), 0);
+            }
+            super::restore_cooked_mode_in_foreground(&state).expect("restore in the foreground");
+            let restored = echo() != on_terminal;
+            job.kill().expect("end the other job");
+            job.wait().expect("reap the other job");
+            println!("background left alone={left_alone} foreground restored={restored}");
+            return;
+        }
+
+        let (status, output, _, timed_out) = run_raw_fatal_probe(probe);
+        let printed = String::from_utf8_lossy(&output);
+        assert!(!timed_out && status.success(), "{status:?}: {printed}");
+        assert!(
+            printed.contains("background left alone=true foreground restored=true"),
+            "the saved mode went on a terminal the probe did not own, or did not go on one it \
+             owned: {printed}"
+        );
     }
 
     // The outer terminal can be resized after the PTY is opened and before the

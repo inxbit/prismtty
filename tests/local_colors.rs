@@ -44,6 +44,21 @@ const NUDGE_EVERY: Duration = Duration::from_secs(1);
 #[cfg(target_os = "macos")]
 const QUIET_AFTER_REPAIR: Duration = Duration::from_secs(1);
 
+/// How often `judge_session` starts one session of a test at most.
+const START_TRIES: u32 = 3;
+/// What bash writes when its child's `setpgid` failed as a job started:
+/// "child setpgid (PID to PID): Operation not permitted".
+const JOB_START_FAILED: &str = "child setpgid (";
+/// The file in a session's directory to which a test sends the shell's
+/// stderr while a background job starts.
+const START_ERRORS: &str = "start.err";
+
+thread_local! {
+    /// Whether a session this thread's test has ended showed
+    /// `JOB_START_FAILED`; see `judge_session`.
+    static JOB_START_SPOILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// How long, in seconds, a fake that leaves the shell's jobs lives at most
 /// (the orphan, the helper's process, the Python clients), so a test that
 /// stopped early leaves nothing running for good. It is past the sum of
@@ -276,6 +291,57 @@ fn shells() -> Vec<(Kind, PathBuf)> {
     found
 }
 
+/// Runs `body`, one session of a test, with each shell installed here.
+fn each_shell(body: impl Fn(Kind, PathBuf)) {
+    for (kind, shell) in shells() {
+        judge_session(|| body(kind, shell.clone()));
+    }
+}
+
+/// Runs one session of a test and takes its verdict, with one exception:
+/// a session that fails and in which bash wrote `JOB_START_FAILED` is not
+/// judged. It is started again, `START_TRIES` times in all at most. A
+/// session that passes is a pass whatever bash wrote, and one that fails
+/// without that line is the verdict at once.
+///
+/// The reason is macOS with bash 3.2, not PrismTTY. When bash starts a
+/// job, its child and bash itself both call `setpgid` for the child, and
+/// when the two calls meet, one of them fails with EPERM. If it is the
+/// child's, the child writes that line and runs the command, and the
+/// command can then stay in the shell's own process group for good, while
+/// the terminal is given to the group named by its pid. A client started
+/// so reads the terminal from the background of the session leader's
+/// group and gets EIO; a job started so counts as one more process of the
+/// shell's group and keeps the colors. The test then fails on what it did
+/// not set up. Most starts with that line end well, and every start seen
+/// to end so had the line. It is rare, and frequent while another process
+/// asks the system about every process, as a process viewer does. No fake
+/// can avoid it: it is in that group before its first line runs.
+fn judge_session(session: impl Fn()) {
+    for tries in 1..=START_TRIES {
+        JOB_START_SPOILED.set(false);
+        let Err(failure) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(&session)) else {
+            return;
+        };
+        if !JOB_START_SPOILED.get() {
+            std::panic::resume_unwind(failure);
+        }
+        let test = thread::current();
+        let test = test.name().unwrap_or("local_colors");
+        if tries == START_TRIES {
+            eprintln!(
+                "{test}: bash's start of a job failed in each of {START_TRIES} sessions \
+                 (\"{JOB_START_FAILED}\"), so none of them is a verdict"
+            );
+            std::panic::resume_unwind(failure);
+        }
+        eprintln!(
+            "{test}: session {tries} of {START_TRIES} failed after bash's start of a job \
+             failed in it (\"{JOB_START_FAILED}\"): not judged, starting it again"
+        );
+    }
+}
+
 struct Session {
     child: Box<dyn portable_pty::Child + Send + Sync>,
     writer: Box<dyn Write + Send>,
@@ -485,6 +551,14 @@ impl Session {
     /// command's output (`\r\n ESC[?2004l \r`); bash 3.2 and zsh do not.
     fn plain_lines(&self) -> String {
         self.plain_text().replace('\r', "")
+    }
+
+    /// Whether bash wrote `JOB_START_FAILED`, to the terminal or to
+    /// `START_ERRORS`; see `judge_session`.
+    fn job_start_failed(&self) -> bool {
+        let hidden = std::fs::read_to_string(self.dir.path().join(START_ERRORS));
+        self.plain_text().contains(JOB_START_FAILED)
+            || hidden.is_ok_and(|text| text.contains(JOB_START_FAILED))
     }
 
     /// Waits until `needle` has appeared `count` times in the output.
@@ -1176,6 +1250,9 @@ fn record_processes(wrapper: u32, log: PathBuf) -> Arc<std::sync::atomic::Atomic
 
 impl Drop for Session {
     fn drop(&mut self) {
+        if self.job_start_failed() {
+            JOB_START_SPOILED.set(true);
+        }
         if let Some(recording) = &self.recording {
             recording.store(false, std::sync::atomic::Ordering::Relaxed);
             // A failed test keeps its trace, its process log and its screen.
@@ -1248,9 +1325,48 @@ fn cat_long_log(session: &mut Session) {
     );
 }
 
+/// `judge_session` itself, with no shell: which failed sessions it starts
+/// again, and when it stops.
+#[test]
+fn a_failed_session_is_started_again_only_after_bash_s_start_of_a_job_failed() {
+    let runs = std::cell::Cell::new(0);
+    // A session whose first `spoiled` runs show bash's line, as a
+    // `Session` records it when it ends, and whose first `failing` runs
+    // fail. Returns whether `judge_session` failed.
+    let fails = |spoiled: u32, failing: u32| {
+        runs.set(0);
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            judge_session(|| {
+                runs.set(runs.get() + 1);
+                if runs.get() <= spoiled {
+                    JOB_START_SPOILED.set(true);
+                }
+                assert!(runs.get() > failing, "this session fails");
+            });
+        }))
+        .is_err()
+    };
+    let always = START_TRIES + 1;
+    // A pass is a pass, with the line or without it.
+    assert_eq!((fails(0, 0), runs.get()), (false, 1));
+    assert_eq!((fails(always, 0), runs.get()), (false, 1));
+    // A failure without the line is the verdict at once.
+    assert_eq!((fails(0, always), runs.get()), (true, 1));
+    // A failure with the line is not: the next session decides, also by
+    // failing without the line.
+    assert_eq!((fails(1, 1), runs.get()), (false, 2));
+    assert_eq!((fails(1, always), runs.get()), (true, 2));
+    // The last session allowed decides in any case.
+    assert_eq!(
+        (fails(always, START_TRIES - 1), runs.get()),
+        (false, START_TRIES)
+    );
+    assert_eq!((fails(always, always), runs.get()), (true, START_TRIES));
+}
+
 #[test]
 fn a_long_local_log_s_colors_end_when_its_job_is_gone() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         cat_long_log(&mut session);
         let prompts = session.prompts();
@@ -1263,14 +1379,14 @@ fn a_long_local_log_s_colors_end_when_its_job_is_gone() {
             session.name(),
             session.reports()
         );
-    }
+    });
 }
 
 #[test]
 fn a_device_reached_after_job_control_is_turned_off_keeps_its_colors() {
     // Design review 78's `nojob` witness: the client runs in the shell's
     // own group and shows the laptop's prompt.
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         cat_long_log(&mut session);
         let off = match kind {
@@ -1291,12 +1407,12 @@ fn a_device_reached_after_job_control_is_turned_off_keeps_its_colors() {
             session.reports()
         );
         session.run("exit", prompts + 5);
-    }
+    });
 }
 
 #[test]
 fn a_device_reached_with_exec_keeps_its_colors() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         cat_long_log(&mut session);
         let prompts = session.prompts();
@@ -1310,14 +1426,14 @@ fn a_device_reached_with_exec_keeps_its_colors() {
             session.name(),
             session.reports()
         );
-    }
+    });
 }
 
 #[test]
 fn a_device_client_that_stops_itself_keeps_its_colors() {
     // Review 78's `selfstop` witness: the shell's prompt comes back while
     // the client is stopped, then `fg` resumes it.
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         cat_long_log(&mut session);
         let prompts = session.prompts();
@@ -1342,7 +1458,7 @@ fn a_device_client_that_stops_itself_keeps_its_colors() {
             session.reports()
         );
         session.type_keys(b"exit\r");
-    }
+    });
 }
 
 /// A KNOWN LIMIT, pinned so that any change to it is seen: a client that
@@ -1352,7 +1468,7 @@ fn a_device_client_that_stops_itself_keeps_its_colors() {
 #[test]
 fn known_limit_a_client_that_detaches_from_its_job_is_colored_as_local_output() {
     for mode in ["single", "double_exec"] {
-        for (kind, shell) in shells() {
+        each_shell(|kind, shell| {
             let mut session = Session::start(kind, &shell, mode);
             let prompts = session.prompts();
             // The log is larger than the terminal holds, so cat is still
@@ -1391,7 +1507,7 @@ fn known_limit_a_client_that_detaches_from_its_job_is_colored_as_local_output() 
                 "{} {mode}: the still-connected client's answer is drawn as local output",
                 session.name()
             );
-        }
+        });
     }
 }
 
@@ -1404,7 +1520,7 @@ fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
     // waits at a gate until the test has typed what it types first. The
     // colors change back once.
     for typed_ahead in [true, false] {
-        for (kind, shell) in shells() {
+        each_shell(|kind, shell| {
             let mut session = Session::start_with(
                 kind,
                 &shell,
@@ -1450,7 +1566,7 @@ fn a_device_reached_through_an_alias_switches_back_once_when_it_closes() {
                 .position(|report| report == "generic, juniper")
                 .expect("juniper")..];
             assert_eq!(after, ["generic, juniper", "generic"], "{name}");
-        }
+        });
     }
 }
 
@@ -1468,7 +1584,7 @@ fn a_device_left_over_a_shared_ssh_connection_gives_the_colors_back() {
             "Shared connection to sw1 closed.",
         ),
     ] {
-        for (kind, shell) in shells() {
+        each_shell(|kind, shell| {
             let mut session = Session::start_with(kind, &shell, "single", env);
             let name = format!("{} {close:?}", session.name());
             let prompts = session.prompts();
@@ -1498,7 +1614,7 @@ fn a_device_left_over_a_shared_ssh_connection_gives_the_colors_back() {
                 "{name}: {:?}",
                 session.reports()
             );
-        }
+        });
     }
 }
 
@@ -1524,7 +1640,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
             "cat long.log; { ciscohost &; }",
         ),
     ] {
-        for (kind, shell) in shells() {
+        each_shell(|kind, shell| {
             let mut session =
                 Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
             let name = format!("{} {form}", session.name());
@@ -1565,7 +1681,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
                 "{name}: once the client is gone: {:?}",
                 session.reports()
             );
-        }
+        });
     }
 }
 
@@ -1575,7 +1691,7 @@ fn a_client_put_in_the_background_and_brought_forward_keeps_its_colors() {
 #[test]
 fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
     for form in ["silent", "disown", "nohup", "stopped"] {
-        for (kind, shell) in shells() {
+        each_shell(|kind, shell| {
             let mut session = Session::start_traced(kind, &shell);
             let name = format!("{} {form}", session.name());
             let prompts = session.prompts();
@@ -1626,7 +1742,7 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
                 session.reports(),
                 session.tail()
             );
-        }
+        });
     }
 }
 
@@ -1634,7 +1750,7 @@ fn a_job_left_behind_keeps_the_colors_until_it_is_gone() {
 /// keep the colors.
 #[test]
 fn a_background_job_that_has_ended_does_not_keep_the_colors() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         let starting = session.plain_text().len();
         session.run_until("quickjob & cat long.log; echo LOGGED", "LOGGED");
@@ -1653,14 +1769,14 @@ fn a_background_job_that_has_ended_does_not_keep_the_colors() {
             session.reports(),
             session.tail()
         );
-    }
+    });
 }
 
 /// Design review 88: after the laptop's colors came back, a client put in
 /// the background and brought forward is detected like any command.
 #[test]
 fn a_client_put_in_the_background_after_the_restore_gets_its_colors() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
         session.run_until("cat long.log; echo LOGGED", "LOGGED");
         session.type_keys(b"echo BACK$((40+2))\r");
@@ -1688,21 +1804,21 @@ fn a_client_put_in_the_background_after_the_restore_gets_its_colors() {
             session.reports()
         );
         session.type_keys(b"exit\r");
-    }
+    });
 }
 
 /// Design review 95, rule 7: a prompt's helper is not a child of the shell
 /// (powerlevel10k's helpers have parent 1), so it does not keep the colors.
 #[test]
 fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start_traced(kind, &shell);
         // Started in the background, as a prompt starts its helper: never
         // in the foreground.
         let starting = session.plain_text().len();
         // The shell's stderr is off the terminal while the job starts, as
         // in `the_colors_are_back_at_the_next_line_after_a_background_job_ended`.
-        session.run_until("{ helper & } 2>/dev/null; echo HELPED", "HELPED");
+        session.run_until("{ helper & } 2>start.err; echo HELPED", "HELPED");
         session.wait_pid("helper.pid");
         session.wait_redrawn_after(starting, "done");
         session.run_until("cat long.log; echo LOGGED", "LOGGED");
@@ -1716,7 +1832,7 @@ fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
             session.reports(),
             session.tail()
         );
-    }
+    });
 }
 
 /// Design review 95: a pipeline put in the background whose first process,
@@ -1724,7 +1840,7 @@ fn a_prompt_helper_whose_parent_has_exited_does_not_keep_the_colors() {
 /// it keeps the colors, and `fg` answers in them.
 #[test]
 fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
         // `sh -c` gives the client the terminal as its input; zsh would
         // otherwise join the pipe and the terminal (MULTIOS).
@@ -1779,7 +1895,7 @@ fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
             session.name(),
             session.reports()
         );
-    }
+    });
 }
 
 /// Known limit, design review 95: a process whose parent has exited, as
@@ -1789,13 +1905,13 @@ fn a_pipeline_whose_first_process_has_exited_keeps_the_colors() {
 /// laptop's colors.
 #[test]
 fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start_traced(kind, &shell);
         let prompts = session.prompts();
         let starting = session.plain_text().len();
         // The shell's stderr is off the terminal while the job starts, as
         // in `the_colors_are_back_at_the_next_line_after_a_background_job_ended`.
-        session.type_keys(b"cat long.log; { orphantalker & } 2>/dev/null\r");
+        session.type_keys(b"cat long.log; { orphantalker & } 2>start.err\r");
         session.wait_pid("orphan.pid");
         session.wait_job_gone();
         session.wait_for(session.prompt(), prompts + 1);
@@ -1822,7 +1938,7 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
             session.reports(),
             session.tail()
         );
-    }
+    });
 }
 
 /// Design review 95: a background job of the shell that ends while the
@@ -1836,7 +1952,7 @@ fn known_limit_a_job_whose_parent_has_exited_is_colored_as_local_output() {
 /// `a_job_at_an_idle_prompt_is_listed_once_and_the_next_key_checks_again`.
 #[test]
 fn the_colors_are_back_at_the_next_line_after_a_background_job_ended() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         if kind == Kind::Zsh {
             // As bash does: the job's end is told at the next prompt, not
@@ -1844,13 +1960,14 @@ fn the_colors_are_back_at_the_next_line_after_a_background_job_ended() {
             session.run_until("setopt no_notify; echo QUIET", "QUIET");
         }
         let prompts = session.prompts();
-        // The job starts with the shell's stderr off the terminal. On macOS
-        // bash 3.2's child can fail its setpgid (EPERM) when bash's own call
-        // runs at the same time, and its "child setpgid" line, landing after
-        // the prompt, leaves the next line unchecked, as
+        // The job starts with the shell's stderr off the terminal, in
+        // `START_ERRORS`. On macOS bash 3.2's child can fail its setpgid
+        // (EPERM) when bash's own call runs at the same time, and its
+        // "child setpgid" line, landing after the prompt, leaves the next
+        // line unchecked, as
         // `a_line_typed_after_output_that_followed_the_prompt_is_not_checked`
-        // pins.
-        session.type_keys(b"cat long.log; { gatejob & } 2>/dev/null\r");
+        // pins. The file keeps the line for `judge_session`.
+        session.type_keys(b"cat long.log; { gatejob & } 2>start.err\r");
         session.wait_pid("job.pid");
         session.wait_for(session.prompt(), prompts + 1);
         // Makes it likely that the quiet check, 250 ms after the prompt,
@@ -1868,7 +1985,7 @@ fn the_colors_are_back_at_the_next_line_after_a_background_job_ended() {
             session.reports(),
             session.tail()
         );
-    }
+    });
 }
 
 /// Known limit, accepted 2026-12-01 (review 99, experiment A): a client
@@ -1878,7 +1995,7 @@ fn the_colors_are_back_at_the_next_line_after_a_background_job_ended() {
 /// the log's colors were never ended.
 #[test]
 fn known_limit_a_client_started_after_the_restore_is_colored_once_it_identifies_itself() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         session.run_until("cat long.log; echo LOGGED", "LOGGED");
         // The log switched to Cisco; then the quiet check brought the
@@ -1925,7 +2042,7 @@ fn known_limit_a_client_started_after_the_restore_is_colored_once_it_identifies_
         session.type_keys(b"exit\r");
         session.wait_for("Connection to ciscohost closed.", 1);
         session.wait_for(session.prompt(), prompts + 1);
-    }
+    });
 }
 
 /// Design review 95, item 1: a client that shows nothing it can be known
@@ -1934,7 +2051,7 @@ fn known_limit_a_client_started_after_the_restore_is_colored_once_it_identifies_
 /// in Cisco only because the log's colors were never ended.
 #[test]
 fn a_quiet_client_started_in_the_background_after_the_restore_answers_in_the_laptop_s_colors() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start_with(kind, &shell, "single", &[("FAKE_SSH_QUIET", "1")]);
         session.run_until("cat long.log; echo LOGGED", "LOGGED");
         session.type_keys(b"echo BACK$((40+2))\r");
@@ -1960,7 +2077,7 @@ fn a_quiet_client_started_in_the_background_after_the_restore_answers_in_the_lap
             session.reports()
         );
         session.type_keys(b"exit\r");
-    }
+    });
 }
 
 /// Design review 95: however the shell brings a background client forward
@@ -1969,7 +2086,7 @@ fn a_quiet_client_started_in_the_background_after_the_restore_answers_in_the_lap
 #[test]
 fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
     for form in ["fg %N", "fg %ssh", "%N", "bg"] {
-        for (kind, shell) in shells() {
+        each_shell(|kind, shell| {
             let mut session =
                 Session::start_with(kind, &shell, "single", &[("FAKE_SSH_CISCO", "1")]);
             let name = format!("{} {form}", session.name());
@@ -2026,7 +2143,7 @@ fn every_way_of_bringing_a_background_client_forward_keeps_its_colors() {
                 session.reports()
             );
             session.type_keys(b"exit\r");
-        }
+        });
     }
 }
 
@@ -2066,7 +2183,7 @@ fn a_zpty_worker_does_not_keep_the_colors() {
 /// in the laptop's colors.
 #[test]
 fn known_limit_a_child_that_leaves_the_session_is_colored_as_local_output() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         session.run_until("echo $$ > shell.pid; echo NOTED", "NOTED");
         let shell_pid = session.wait_pid("shell.pid");
@@ -2109,7 +2226,7 @@ fn known_limit_a_child_that_leaves_the_session_is_colored_as_local_output() {
             session.name(),
             session.reports()
         );
-    }
+    });
 }
 
 /// Known limit, design review 95: a line whose first key comes when other
@@ -2121,7 +2238,7 @@ fn known_limit_a_child_that_leaves_the_session_is_colored_as_local_output() {
 /// prompt, ends.
 #[test]
 fn a_line_typed_after_output_that_followed_the_prompt_is_not_checked() {
-    for (kind, shell) in shells() {
+    each_shell(|kind, shell| {
         let mut session = Session::start(kind, &shell, "single");
         if kind == Kind::Zsh {
             // As bash does by default: a job's end is told at the next
@@ -2170,5 +2287,5 @@ fn a_line_typed_after_output_that_followed_the_prompt_is_not_checked() {
             session.reports(),
             session.tail()
         );
-    }
+    });
 }
