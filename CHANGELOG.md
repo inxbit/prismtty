@@ -2,6 +2,52 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Fixed
+
+- Since 0.2.1, a wrapped interactive session could start in different colors
+  from one run to the next although the program wrote the same bytes. PrismTTY
+  looked for a device at first sight only in the first piece of output it read.
+  A shell whose first write holds no text (bash writes a terminal mode before
+  its prompt) could have its prompt in the first piece or in the second. In the
+  first piece a prompt such as `router# ` was colored and its profile stayed
+  for the session. In the second it was judged by the rule for a running
+  session, which wants such a prompt twice: the first prompt stayed plain and
+  the session began as `generic`. For bash that was so in most starts. Now the
+  start of a wrapped session goes on after the first piece of output, until the
+  first key you type or the first profile found, whichever comes first, over
+  64 KiB of output at most. In that later output a prompt, of a device or of a
+  shell, and a banner that names a system (`Cisco Nexus Operating System`)
+  select at first sight as in the first piece, and the profile found is the one
+  the session starts from and returns to. The hint words of a vendor's profile
+  or of a user profile (their `detection` lists) do not select there: they
+  count in the first piece of output only, as before, so that a word such as
+  `ios` in the directory name of a local prompt gives the session no vendor. A
+  local shell whose prompt holds such a word is now recognized as a local shell
+  also when its prompt comes after the first piece of output. A word that names
+  a system on its own is more than a hint: `junos`, `nx-os`, `pan-os` and the
+  like select their vendor wherever they stand, also in a directory or host
+  name of a local prompt, as before. To start in a profile whatever the output
+  says, name it: `-p NAME`. What the terminal answers a program (a cursor
+  position, its attributes, a color) and its focus changes do not count as
+  keys. What this costs: a wrapped local shell whose own prompt looks like a
+  device prompt and stands alone on its line, as bash writes it, starts in that
+  vendor's colors at its first prompt, and the session returns to that vendor.
+  The `sh-3.2# ` of a root shell is taken for Cisco in every start; before,
+  most starts took it for Cisco from its second prompt on. zsh writes a mark
+  before its prompt on the same line: there such a prompt is judged as before
+  (`router# ` is plain at first and Cisco from the second prompt on).
+  `-p generic` or `--no-auto-detect` avoids that. Also still so: the first
+  profile found decides, so a login line that selects the local shell, read
+  before a device prompt, leaves that prompt plain; and where a word of a
+  `detection` list stands in the first piece of output in one start and not in
+  the next, the two starts still differ. Unchanged: `--no-dynamic-profile`,
+  `--profile`, `--no-auto-detect`, piped input (there the hint words count as
+  before), and a session where a key comes before the first prompt (a password,
+  typing ahead): that prompt is still judged by the rule for a running session.
+  Both READMEs describe the start of a wrapped session.
+
 ## 1.7.5 - 2026-12-22
 
 ### Security

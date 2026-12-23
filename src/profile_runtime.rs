@@ -590,6 +590,20 @@ impl ProfileRuntime {
         self.active_profiles.clone()
     }
 
+    /// Makes `profiles` the baseline and the active profiles and forgets a
+    /// prompt noted once: startup detection found them in a later read,
+    /// before the first typed key. The output read so far is kept. The
+    /// stack and what goes with it (the evidence of the active profiles, a
+    /// prompt of a parent, a switch to take back) are not touched: where
+    /// this is called no profile was selected and no key was typed, so they
+    /// are as [`Self::new`] makes them.
+    pub(crate) fn start_from(&mut self, profiles: Vec<String>) {
+        self.baseline_locked = !is_generic_profile_set(&profiles);
+        self.baseline_profiles = profiles.clone();
+        self.active_profiles = profiles;
+        self.clear_pending_prompt();
+    }
+
     #[cfg(test)]
     pub(crate) fn stack_len(&self) -> usize {
         self.stack.len()
@@ -3489,6 +3503,36 @@ mod tests {
 
         assert_eq!(changed, Some(names(&["generic", "linux-unix"])));
         assert_eq!(runtime.active_profiles(), names(&["generic", "linux-unix"]));
+    }
+
+    // Profiles that startup detection finds after the first read are the
+    // baseline as those of the first read are.
+    #[test]
+    fn start_from_makes_the_profiles_the_baseline_that_new_makes_them() {
+        let store = ProfileStore::builtin();
+        let cisco = names(&["generic", "cisco"]);
+        let begun = ProfileRuntime::new(cisco.clone());
+        let mut later = ProfileRuntime::new(names(&["generic"]));
+        // A prompt the session rule has noted once is not half a switch
+        // any more.
+        assert_eq!(later.observe_output(b"hello\r\nrouter# ", &store), None);
+        assert_eq!(later.pending_prompt_hits, 1);
+
+        later.start_from(cisco.clone());
+
+        assert_eq!(later.active_profiles, begun.active_profiles);
+        assert_eq!(later.baseline_profiles, begun.baseline_profiles);
+        assert_eq!(later.baseline_locked, begun.baseline_locked);
+        assert_eq!(later.active_evidence, begun.active_evidence);
+        assert_eq!(later.pending_prompt_profiles, begun.pending_prompt_profiles);
+        assert_eq!(later.pending_prompt_hits, begun.pending_prompt_hits);
+        assert_eq!(later.stack_len(), 0);
+        // The line that closes a connection takes no baseline away.
+        assert_eq!(
+            later.observe_output(b"exit\r\nConnection to sw1 closed.\r\n$ ", &store),
+            None
+        );
+        assert_eq!(later.active_profiles(), cisco);
     }
 
     #[test]
