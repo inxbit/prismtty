@@ -22,9 +22,12 @@ rules:
   # In this rule and the next, a number takes its digits all at once (`++`,
   # `*+`): what follows it cannot start with a digit, so giving one back
   # never matches. Given back one at a time, a number of 33,400 digits or
-  # more used up the match limit when the rule got the whole line at once.
-  # The number before `/` did not: PCRE2 takes it whole by itself. Its `++`
-  # is there so that the rule does not depend on that.
+  # more after `ethernet1/` or `ae` (PCRE2 with or without JIT), a unit of
+  # 33,400 or more (with JIT; 100,000 without), or a number of 50,001 or
+  # more after `tunnel.`, `loopback.` or `vsys` (with JIT; 100,000 without)
+  # used up the match limit when the rule got the whole line at once. The
+  # number before `/` did not: PCRE2 takes it whole by itself. Its `++` is
+  # there so that the rule does not depend on that.
   - description: PAN-OS interface
     regex: '(?i)\b(ethernet\d++/\d++(\.\d++)?|ae\d++(\.\d++)?|tunnel\.\d++|loopback\.\d++)\b'
     color: f#0099ff

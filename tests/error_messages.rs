@@ -243,6 +243,14 @@ fn a_reload_refused_for_a_bad_profiles_d_file_names_the_file() {
     fs::write(&mine, profile("gam(ma", "f#00ff00")).expect("profile writes");
     reload();
     let after_bad_rule = line("alpha one\n");
+    // One line more than the 64 that may start with %TAG.
+    let tag_lines: String = (0..65)
+        .map(|n| format!("%TAG !h{n}! tag:example.com,2026:\n"))
+        .collect();
+    let tagged = format!("{tag_lines}---\n{}", profile("alpha", "f#00ff00"));
+    fs::write(&mine, tagged).expect("profile writes");
+    reload();
+    let after_tag_lines = line("alpha one\n");
     drop(line);
     drop(stdin);
     let output = session.wait_with_output().expect("prismtty exits");
@@ -250,13 +258,15 @@ fn a_reload_refused_for_a_bad_profiles_d_file_names_the_file() {
     assert!(before.contains("\u{1b}["), "{before:?}");
     assert_eq!(after_bad_style, before);
     assert_eq!(after_bad_rule, before);
+    assert_eq!(after_tag_lines, before);
     assert_eq!(output.status.code(), Some(0));
     let refused = "prismtty: reload ignored; keeping last known good configuration";
     assert_eq!(
         String::from_utf8_lossy(&output.stderr),
         format!(
             "{refused}: in {p}: rule 'word' has invalid style: expected 6 hex digits in '#00ff0'\n\
-             {refused}: in {p}: {COMPILE_ERROR}\n",
+             {refused}: in {p}: {COMPILE_ERROR}\n\
+             {refused}: failed to parse YAML in {p}: YAML has more than 64 lines that start with %TAG\n",
             p = mine.display()
         )
     );

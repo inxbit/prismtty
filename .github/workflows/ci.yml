@@ -153,6 +153,17 @@ jobs:
       - run: cargo fmt --check
       - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo test --locked
+      - name: Test a match in front of its search with the bundled PCRE2
+        # Without its fix this test fails only with a PCRE2 that reports such
+        # a match: 10.42 and 10.46 do, 10.50 refuses it. Which one the system
+        # library is depends on the runner image, so this run builds the copy
+        # that the pcre2-sys of Cargo.lock carries (10.46). It has a target
+        # directory of its own, outside the cache, so the steps around it
+        # build nothing again.
+        if: runner.os == 'Linux'
+        env:
+          PCRE2_SYS_STATIC: "1"
+        run: cargo test --locked --target-dir "${RUNNER_TEMP}/static-pcre2" --test cli a_rule_whose_match_starts_in_front
       - name: Verify generated completions
         run: |
           cargo run --locked --features completion-generation --bin gen-completions
@@ -160,6 +171,9 @@ jobs:
       - name: Privacy scan
         run: bash scripts/privacy-scan.sh
       - name: Verify static site and release policies
+        # The release script tests give each of their 16 runs up to 300
+        # seconds, so a script that hangs would hold this step for 80 minutes.
+        timeout-minutes: 20
         run: node --test tests/*.test.mjs
       - name: Verify Homebrew formula generator
         run: |

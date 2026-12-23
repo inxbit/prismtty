@@ -1481,6 +1481,30 @@ rules:
     }
 
     #[test]
+    fn a_line_of_a_value_that_starts_with_the_text_of_a_tag_directive_is_counted() {
+        // The count is made on the text, which does not show whether a line
+        // starts inside a value. A quoted description that goes on at the
+        // start of 64 lines with `%TAG` loads, one with 65 such lines is
+        // refused, and with a space in front of each line any number loads.
+        let rule = |lines: usize, indent: &str| {
+            format!(
+                "rules:\n  - description: \"up\n{}\"\n    regex: x\n    color: bold\n",
+                format!("{indent}%TAG-3-UPDOWN\n").repeat(lines)
+            )
+        };
+        let tags = |config: &PrismConfig| config.rules[0].description.matches("%TAG").count();
+
+        let config = PrismConfig::from_chromaterm_yaml(&rule(64, "")).expect("64 lines parse");
+        assert_eq!(tags(&config), 64);
+        let message = PrismConfig::from_chromaterm_yaml(&rule(65, ""))
+            .expect_err("65 lines that start with %TAG must be rejected")
+            .to_string();
+        assert_eq!(message, TOO_MANY_TAG_LINES);
+        let config = PrismConfig::from_chromaterm_yaml(&rule(200, " ")).expect("200 lines parse");
+        assert_eq!(tags(&config), 200);
+    }
+
+    #[test]
     fn only_what_aliases_add_is_charged_for_expansion() {
         let description = "d".repeat(super::MAX_EXPANDED_YAML_BYTES + 1);
         let config = PrismConfig::from_chromaterm_yaml(&format!(

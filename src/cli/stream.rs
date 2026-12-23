@@ -3559,9 +3559,12 @@ mod tests {
     // character has waited, as the text typed at a prompt, without the
     // color the program gave it. After a release, at the provisional end of
     // input or on a quiet source, it is drawn with the output it waits for.
-    // The quiet-source case is staged: the stand-in says "quiet" while the
-    // next read waits in the pipe, which one descriptor in a session does
-    // not do as far as a review could tell. The provisional end is reached.
+    // The quiet-source case is staged: the stand-in says "quiet" although
+    // output waited behind the read before it. One descriptor answers so
+    // only when that output is gone by then: a command that flushes the
+    // output queue of its terminal (TCOFLUSH) takes it away, and it has to
+    // do so in the moment between the two questions. The provisional end is
+    // reached.
     #[test]
     fn a_quiet_release_starts_the_wait_of_what_it_leaves_held_again() {
         crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));

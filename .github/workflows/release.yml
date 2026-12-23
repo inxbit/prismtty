@@ -93,6 +93,9 @@ jobs:
           git diff --exit-code completions/
 
       - name: Verify static site and release policies
+        # The release script tests give each of their 16 runs up to 300
+        # seconds, so a script that hangs would hold this step for 80 minutes.
+        timeout-minutes: 20
         run: node --test tests/*.test.mjs
 
       - name: Package

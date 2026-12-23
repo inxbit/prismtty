@@ -30,10 +30,11 @@ rules:
     color: f#00bfff
   # Each number takes its digits all at once (`++`): what follows a number
   # cannot start with a digit, so giving one back never matches. Given back
-  # one at a time, a last number or a unit of 25,000 digits or more used up
-  # the match limit when the rule got the whole line at once. A number
-  # before `/` did not: PCRE2 takes it whole by itself. Its `++` is there so
-  # that the rule does not depend on that.
+  # one at a time, a last number of 25,000 digits or more with PCRE2
+  # without JIT (33,400 with JIT), or a unit of 50,000 or more with either,
+  # used up the match limit when the rule got the whole line at once. A
+  # number before `/` did not: PCRE2 takes it whole by itself. Its `++` is
+  # there so that the rule does not depend on that.
   - description: Juniper interface
     regex: '(?i)\b(((fe|ge|xe|et|gr|ip|lt|lsq|mt|sp|vcp)-\d++/\d++/\d++)|(((b)?me|em|fab|fxp|fti|lo|pp(d|e)?|st|swfab)[0-2])|((dsc|gre|ipip|irb|jsrv|lsi|mtun|pimd|pime|tap|vlan|vme|vtep)\.\d++)|((ae|reth)\d++))(\.\d++)?(?![.\d/])\b'
     color: f#0099ff
