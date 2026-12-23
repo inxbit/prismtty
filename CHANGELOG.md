@@ -47,6 +47,52 @@ All notable changes to PrismTTY are documented here.
   before), and a session where a key comes before the first prompt (a password,
   typing ahead): that prompt is still judged by the rule for a running session.
   Both READMEs describe the start of a wrapped session.
+- In a wrapped session, the line after a command line could be drawn
+  without the colors of the rules when the command line ended in a control
+  sequence that was cut short in front of its line feed, such as `ESC [ 3`
+  and then the line feed, as binary data or a cut log line can leave it.
+  The line feed is then inside the control. PrismTTY read line ends from
+  text only, so when the prompt had been read on its own, with no output
+  waiting after it, it took the next line for more of the typed command
+  and passed it through as typed. A terminal runs a line feed inside a CSI
+  or an escape sequence, so the command line now ends there and the next
+  line is output: it gets the colors of the rules also when the prompt
+  was read on its own or the command was typed, as it already did when
+  the prompt, the command and the output came in one read. What you may
+  notice: that line now has the colors of the rules and keeps the
+  program's own, and when a read ends inside a word of it, the word is
+  drawn once its rest has come, or 250 ms after the last read, and about
+  half a second after it was read at the latest while more output keeps
+  coming, as on every line of output. Before, such a part of a word was
+  drawn at once, without colors. Four things remain: with a cursor move
+  on the command line, the colors of the next line still depend on how
+  the reads fall, as they do when the line ends in the text; a read that
+  holds nothing in front of such a control but a cursor move ends no
+  line, and neither does a read that starts with such a control when the
+  control is a cursor move itself (the first letter of the next line ends
+  it, and with one of `A` to `H` or with `f` it is one); a command line
+  that was not typed, as in a replayed session, does not always end
+  there: behind another such command line in the same read it ends only
+  at a color or style sequence (SGR) that holds the line feed, where it
+  ended before too; and a word of the next line that stops for longer
+  than that wait is drawn in two parts and without colors, as on every
+  line of output. Two things can be plain now that had the colors of the
+  rules before. What follows such a command line is output now, and a
+  read of output that holds a cursor move is written as it came, all of
+  it. Before, such a read was still taken for the typed line and cut at
+  its first line end, so the lines behind that could get their colors.
+  They are plain now, as they are after a command line that ends in the
+  text. The same holds for one more line: in a read after such a command
+  line, a command line that was not typed, that stands behind another
+  such control in its read and that ends in an SGR holding the line feed
+  ended there before and does not now, so the line after it is plain
+  when a read cuts it.
+  A line feed in the text of a window title or of another string control
+  ends no line, as before, and neither does a carriage return, a vertical
+  tab or a form feed inside a control. This was seen under `--sanitize`,
+  which drops a lone `C2` in front of such a prompt, and it happened
+  without the flag too. Only colors and that wait change: no byte that
+  `--sanitize` or `--strip-ansi` removes is kept.
 
 ### Documentation
 

@@ -307,6 +307,17 @@ thread_local! {
         const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// Test hooks, counted in test builds only and not behind a `cfg`
+    /// attribute, for the reason given above. How often a line was read on
+    /// this thread to tell whether it is a prompt, or a prompt and a
+    /// command, and how many tokens the line tracker walked for the marks
+    /// of a rewrite: tests hold both to numbers that do not grow with the
+    /// controls of a read that run a line feed.
+    static PROMPT_LINE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static REWRITE_WALK_TOKENS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Called once, before any output is read. The value must not change during a
 /// run: the tokenizer and both escape scanners read it, and they have to
 /// agree on where a string ends.
@@ -1602,9 +1613,7 @@ impl StreamingHighlighter {
                 self.line_redrawn_so_far(),
             ))
         {
-            let Some(prefix_len) =
-                prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
-            else {
+            let Some((prefix_len, at_control)) = self.command_line_prefix_len(&combined) else {
                 // The read ends in what looks like a prompt and a typed
                 // command. While more output waits, the line goes on in it:
                 // it is held, at most 512 bytes, and judged with the rest,
@@ -1636,7 +1645,11 @@ impl StreamingHighlighter {
             let prompt = combined.prefix(prefix_len);
             let remainder = AnsiChunk::new(combined.bytes[prefix_len..].to_vec());
             let mut output = self.emit_prompt_echo_passthrough(prompt.bytes());
-            self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
+            // The line up to a control that runs a line feed was read as a
+            // prompt, or a prompt and a command. The line tracker does not
+            // read a line for a command at such a control itself, so it is
+            // told, and told again with what follows that line.
+            self.observe_command_line_chunk(&AnsiChunk::new(output.clone()), at_control, false);
 
             let split_at = interactive_split_at_chunk(
                 &remainder,
@@ -1649,15 +1662,13 @@ impl StreamingHighlighter {
             self.pending_from_interactive_split = false;
 
             output.extend(self.highlight_output_chunk(&processed));
-            self.observe_interactive_visible_chunk(&processed);
+            self.observe_command_line_chunk(&processed, false, at_control);
             self.reset_interactive_overlay_after_prompt_tail(&mut output);
             return output;
         }
 
         if self.passthrough_single_byte_chunks && self.prompt_echo_passthrough {
-            let Some(prefix_len) =
-                prompt_echo_line_prefix_len(combined.bytes(), &self.visible_line_tail)
-            else {
+            let Some((prefix_len, at_control)) = self.command_line_prefix_len(&combined) else {
                 let keep = flushable_pending_len(combined.bytes());
                 if self.hold_for_color_removal(&combined, keep) {
                     return Vec::new();
@@ -1671,7 +1682,10 @@ impl StreamingHighlighter {
             let prompt = combined.prefix(prefix_len);
             let remainder = AnsiChunk::new(combined.bytes[prefix_len..].to_vec());
             let mut output = self.emit_prompt_echo_passthrough(prompt.bytes());
-            self.observe_interactive_visible_chunk(&AnsiChunk::new(output.clone()));
+            // As in the cut above: a bracketed-paste-off in the line ends
+            // the typing for the tracker, which then does not end the line
+            // at the control by itself.
+            self.observe_command_line_chunk(&AnsiChunk::new(output.clone()), at_control, false);
 
             let split_at = interactive_split_at_chunk(
                 &remainder,
@@ -1684,7 +1698,7 @@ impl StreamingHighlighter {
             self.pending_from_interactive_split = false;
 
             output.extend(self.highlight_output_chunk(&processed));
-            self.observe_interactive_visible_chunk(&processed);
+            self.observe_command_line_chunk(&processed, false, at_control);
             self.reset_interactive_overlay_after_prompt_tail(&mut output);
             return output;
         }
@@ -2171,6 +2185,26 @@ impl StreamingHighlighter {
         }
     }
 
+    /// How much of `chunk` is the rest of the command line that the stream
+    /// is on, and whether it ends in a control inside which the terminal
+    /// runs a line feed: up to such a control, or as far as
+    /// [`prompt_echo_line_prefix_len`] says. A control that is still open
+    /// where the chunk ends is no end of the line yet: it waits for its
+    /// rest, or for the end of input, as on every other path.
+    fn command_line_prefix_len(&self, chunk: &AnsiChunk) -> Option<(usize, bool)> {
+        prompt_echo_control_line_feed_prefix_len(
+            &chunk.tokens,
+            &self.visible_line_tail,
+            self.prompt_echo_passthrough,
+        )
+        .filter(|end| *end <= flushable_pending_len(chunk.bytes()))
+        .map(|end| (end, true))
+        .or_else(|| {
+            prompt_echo_line_prefix_len(chunk.bytes(), &self.visible_line_tail)
+                .map(|end| (end, false))
+        })
+    }
+
     /// Whether an earlier read moved back over the current line or went up a
     /// row on it, so the color planner reads the line as one a program
     /// redraws in place.
@@ -2269,8 +2303,11 @@ impl StreamingHighlighter {
     /// Walks the chunk's tokens in stream order, because order decides the
     /// outcome: a cursor-back after a `\r` leaves the line rewritten, the same
     /// two controls the other way round do not.
-    fn observe_line_rewrite_controls(&mut self, input: &AnsiChunk) {
-        for token in &input.tokens {
+    fn observe_line_rewrite_controls(&mut self, tokens: &[Token]) {
+        if cfg!(test) {
+            REWRITE_WALK_TOKENS.with(|walked| walked.set(walked.get() + tokens.len()));
+        }
+        for token in tokens {
             match token {
                 Token::Ansi(bytes) => {
                     if is_in_place_line_edit_sequence(bytes) {
@@ -2296,11 +2333,26 @@ impl StreamingHighlighter {
     }
 
     fn observe_interactive_visible_chunk(&mut self, input: &AnsiChunk) {
+        self.observe_command_line_chunk(input, false, false);
+    }
+
+    /// [`Self::observe_interactive_visible_chunk`] for what a cut of
+    /// [`Self::push_combined_chunk`] hands over. `ends_at_its_control` says
+    /// that it is a line that the cut read as a prompt, or a prompt and a
+    /// command, up to the control that runs a line feed at its end
+    /// ([`Self::command_line_prefix_len`]). `follows_such_a_line` says that
+    /// it is what the read holds behind such a line.
+    fn observe_command_line_chunk(
+        &mut self,
+        input: &AnsiChunk,
+        ends_at_its_control: bool,
+        follows_such_a_line: bool,
+    ) {
         if !self.passthrough_single_byte_chunks {
             return;
         }
 
-        self.observe_line_rewrite_controls(input);
+        self.observe_line_rewrite_controls(&input.tokens);
 
         if contains_bracketed_paste_disable_tokens(&input.tokens) {
             self.prompt_echo_passthrough = false;
@@ -2315,31 +2367,90 @@ impl StreamingHighlighter {
             return;
         }
 
-        for byte in input.visible_bytes() {
-            match *byte {
-                b'\r' => {
-                    let command_echo_was_submitted =
-                        contains_prompt_echo_in_visible_line(&self.visible_line_tail);
-                    self.visible_line_tail.clear();
-                    if command_echo_was_submitted {
+        // Without the cut at its control, what follows such a line was
+        // typed text up to the first line end in the text. An SGR that holds
+        // a line feed is taken out of typed text, and its line feed stays
+        // behind as text and ends the line. So such an SGR ends the line in
+        // that stretch here too; the line is not read for it.
+        let typed_before = if follows_such_a_line {
+            input
+                .tokens
+                .iter()
+                .position(is_text_with_a_line_end)
+                .unwrap_or(input.tokens.len())
+        } else {
+            0
+        };
+
+        let mut command_line_end = None;
+        let mut read_for_a_prompt = false;
+        for (index, token) in input.tokens.iter().enumerate() {
+            let text = match token {
+                Token::Text(text) => text.as_slice(),
+                // The terminal runs this line feed where it stands, so a
+                // command line ends there as it does at one in the text: a
+                // line that a command is typed on, or a prompt with nothing
+                // typed after it. A program can write such a control after
+                // every byte, so what is asked here is small: a line is read
+                // for a prompt at the first such control after text on it,
+                // not at a later one, and never for a prompt and a command:
+                // the cut that hands such a line over has read it, and says
+                // so.
+                Token::Ansi(bytes)
+                    if control_runs_a_line_feed(bytes)
+                        && (self.prompt_echo_passthrough
+                            || ends_at_its_control
+                            || (index < typed_before && sgr_parameters(bytes).is_some())
+                            || (!self.visible_line_tail.is_empty()
+                                && !std::mem::replace(&mut read_for_a_prompt, true)
+                                && looks_like_prompt_tail(&self.visible_line_tail))) =>
+                {
+                    command_line_end = Some(index);
+                    b"\n"
+                }
+                Token::Ansi(_) => continue,
+            };
+            for byte in text {
+                match *byte {
+                    b'\r' => {
+                        let command_echo_was_submitted =
+                            contains_prompt_echo_in_visible_line(&self.visible_line_tail);
+                        self.visible_line_tail.clear();
+                        read_for_a_prompt = false;
+                        if command_echo_was_submitted {
+                            self.prompt_echo_passthrough = false;
+                        }
+                    }
+                    b'\n' => {
+                        self.visible_line_tail.clear();
+                        read_for_a_prompt = false;
                         self.prompt_echo_passthrough = false;
                     }
-                }
-                b'\n' => {
-                    self.visible_line_tail.clear();
-                    self.prompt_echo_passthrough = false;
-                }
-                byte => {
-                    self.visible_line_tail.push(byte);
-                    if self.visible_line_tail.len() > 512 {
-                        let overflow = self.visible_line_tail.len() - 512;
-                        self.visible_line_tail.drain(..overflow);
+                    byte => {
+                        self.visible_line_tail.push(byte);
+                        if self.visible_line_tail.len() > 512 {
+                            let overflow = self.visible_line_tail.len() - 512;
+                            self.visible_line_tail.drain(..overflow);
+                        }
                     }
                 }
             }
         }
 
-        if redraws_prompt_echo {
+        // The marks of a rewrite go with the line that such a control ended;
+        // the controls from the last one on set those of the new line. One
+        // walk from there, however many lines end so: the loop above does
+        // not read the marks.
+        if let Some(index) = command_line_end {
+            self.line_rewritten_in_place = false;
+            self.line_went_up = false;
+            self.observe_line_rewrite_controls(&input.tokens[index..]);
+        }
+
+        // A line that the cut ended at its control has ended where this part
+        // ends: a cursor move in the part, or the control itself when it is
+        // one, redraws nothing of a line that a command is still typed on.
+        if redraws_prompt_echo && !ends_at_its_control {
             self.prompt_echo_passthrough = true;
             return;
         }
@@ -2914,6 +3025,9 @@ fn prompt_echo_sgr_bounds(
 }
 
 fn looks_like_prompt_tail(line: &[u8]) -> bool {
+    if cfg!(test) {
+        PROMPT_LINE_READS.with(|reads| reads.set(reads.get() + 1));
+    }
     prompt_tail_before(line, &[])
 }
 
@@ -3072,6 +3186,55 @@ fn leading_prompt_terminator_len(bytes: &[u8], previous_visible_tail: &[u8]) -> 
         [b'\n', ..] => Some(1),
         _ => None,
     }
+}
+
+/// The length of a command line that ends in a control inside which the
+/// terminal runs a line feed ([`control_runs_a_line_feed`]): the line goes on
+/// from `previous_visible_tail` with the first of `tokens`, and ends with
+/// that control, which stays whole. What follows the control is on a new
+/// line. `typed` says that the line is one a command is being typed on.
+/// `None` when a CR or LF in the text comes before such a control, where
+/// [`prompt_echo_line_prefix_len`] decides, or when the line up to the
+/// control is no such line: not `typed`, and neither a prompt nor a prompt
+/// and a command. `None` also when a cursor move stands between the control
+/// and the next CR or LF in the text of `tokens`: what follows a cut at the
+/// control would hold the cursor move and be written without rule colors as
+/// a whole, the lines behind that CR or LF too, so the cut is left to
+/// [`prompt_echo_line_prefix_len`] there as well.
+fn prompt_echo_control_line_feed_prefix_len(
+    tokens: &[Token],
+    previous_visible_tail: &[u8],
+    typed: bool,
+) -> Option<usize> {
+    let mut line = previous_visible_tail.to_vec();
+    let mut end = 0;
+    for (index, token) in tokens.iter().enumerate() {
+        end += token.as_bytes().len();
+        match token {
+            Token::Text(text) if text.iter().any(|byte| is_line_end(*byte)) => return None,
+            Token::Text(text) => line.extend_from_slice(text),
+            Token::Ansi(bytes) if control_runs_a_line_feed(bytes) => {
+                let rest = &tokens[index + 1..];
+                let line_end = rest.iter().position(is_text_with_a_line_end);
+                if line_end.is_some_and(|line_end| {
+                    contains_cursor_positioning_sequence_tokens(&rest[..line_end])
+                }) {
+                    return None;
+                }
+                return (typed
+                    || looks_like_prompt_tail(&line)
+                    || contains_prompt_echo_in_visible_line(&line))
+                .then_some(end);
+            }
+            Token::Ansi(_) => {}
+        }
+    }
+    None
+}
+
+/// Whether `token` is text with a CR or LF in it.
+fn is_text_with_a_line_end(token: &Token) -> bool {
+    matches!(token, Token::Text(text) if text.iter().any(|byte| is_line_end(*byte)))
 }
 
 fn prompt_echo_cr_prefix_len(bytes: &[u8], previous_visible_tail: &[u8]) -> Option<usize> {
@@ -3240,6 +3403,9 @@ fn is_cursor_up_sequence(bytes: &[u8]) -> bool {
 }
 
 fn contains_prompt_echo_in_visible_line(line: &[u8]) -> bool {
+    if cfg!(test) {
+        PROMPT_LINE_READS.with(|reads| reads.set(reads.get() + 1));
+    }
     for prompt_end in 1..line.len().min(MAX_PROMPT_TAIL_BYTES + 1) {
         if !is_prompt_tail_candidate_end(&line[..prompt_end]) {
             continue;
@@ -5545,6 +5711,32 @@ fn control_runs_a_line_end(bytes: &[u8]) -> bool {
         // Cut short before its final byte.
         None => false,
     }
+}
+
+/// Reports whether the terminal runs an LF inside the control token `bytes`.
+/// As [`control_runs_a_line_end`] says, a VT parser executes an LF that it
+/// meets in the escape, CSI and intermediate states, and in the payload of a
+/// string an LF is data: of a string only the bytes in front of its
+/// introducer are run. Unlike there, the control need not be whole or one
+/// whose run is certain: however it goes on after the LF (a final byte, CAN
+/// or SUB, another ESC, a byte from 80 to FF), the terminal has run the LF
+/// by then, and a terminal that takes a C1 introducer for text takes the LF
+/// after it for text, where it is a line feed as well.
+fn control_runs_a_line_feed(bytes: &[u8]) -> bool {
+    let run = match bytes.first() {
+        Some(0x1b) => {
+            let introducer = skip_escape_state_controls(bytes, 1);
+            match bytes.get(introducer) {
+                Some(b']' | b'P' | b'X' | b'^' | b'_') => &bytes[..introducer],
+                _ => bytes,
+            }
+        }
+        _ => match c1_control_at(bytes, 0) {
+            Some((control, _)) if is_c1_string_escape_start(control) => &[],
+            _ => bytes,
+        },
+    };
+    run.contains(&b'\n')
 }
 
 /// Reports whether `bytes` is a control that fills cells with blanks in the
@@ -11040,6 +11232,544 @@ rules:
                 vec!["", "router# \u{1b}[39mshow"],
                 vec!["", "router# \u{1b}[39mshow", ""],
             ]
+        );
+    }
+
+    // The smallest form of the fault, with no flag and no read loop: a read
+    // that ends in a prompt, then a command line that ends in an unfinished
+    // CSI in front of its line feed, and a line of output. The two reads are
+    // drawn as the same bytes are in one read.
+    #[test]
+    fn the_line_after_an_unfinished_csi_and_its_line_feed_is_colored_in_two_reads_as_in_one() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let drawn = |reads: &[&[u8]]| {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = Vec::new();
+            for read in reads {
+                output.extend(stream.push(read));
+            }
+            output.extend(stream.finish());
+            output
+        };
+        let one_read = drawn(&[b"$ ls=\x1b[3\nzan error here\r\n"]);
+        assert_eq!(
+            String::from_utf8_lossy(&one_read),
+            "$ ls=\u{1b}[3\nzan \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&drawn(&[b"$ ", b"ls=\x1b[3\nzan error here\r\n"])),
+            String::from_utf8_lossy(&one_read)
+        );
+    }
+
+    // A terminal runs a line feed that it meets inside a CSI or an escape
+    // sequence, however the sequence goes on after it, so a command line that
+    // ends in an unfinished control in front of its line feed ends there.
+    // What comes after that control is output on a new line, and gets the
+    // colors it gets when the prompt, the command and the output come in one
+    // read, wherever the reads fall after the prompt. The typed command stays
+    // as typed.
+    #[test]
+    fn a_line_feed_run_inside_a_control_ends_the_command_line() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let drawn = |reads: &[&[u8]]| {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = Vec::new();
+            for read in reads {
+                output.extend(stream.push(read));
+            }
+            output.extend(stream.finish());
+            output
+        };
+        let next_line = b"an \x1b[38;2;255;0;0merror \x1b[39mhere\r\n".as_slice();
+        for control in [
+            b"\x1b[3\nz".as_slice(),
+            b"\x1b[3\r\nz",
+            b"\x1b\n7",
+            b"\x1b(\nB",
+            b"\x1b\n]0;title\x07",
+            b"\xc2\x9b3\nz",
+            // Cut short after the line feed: by CAN, by another escape.
+            b"\x1b[3\n\x18",
+            b"\x1b[3\n\x1b\\",
+            b"\x1b\n\x1b\\",
+        ] {
+            let command = [b"ls error=", control].concat();
+            let output = [&command, b"an error here\r\n".as_slice()].concat();
+            let one_read = drawn(&[&[b"$ ", output.as_slice()].concat()]);
+            assert!(
+                one_read.ends_with(next_line),
+                "one read: {:?}",
+                String::from_utf8_lossy(&one_read)
+            );
+            let as_typed = [b"$ ", command.as_slice(), next_line].concat();
+            for reads in [
+                [b"$ ".as_slice(), &output].as_slice(),
+                &[b"$ ", b"ls error=", &output[9..]],
+                &[b"$ ", &command, b"an error here\r\n"],
+                &[
+                    b"$ ",
+                    &[&command, b"an er".as_slice()].concat(),
+                    b"ror here\r\n",
+                ],
+            ] {
+                assert_eq!(
+                    String::from_utf8_lossy(&drawn(reads)),
+                    String::from_utf8_lossy(&as_typed),
+                    "{reads:02x?}"
+                );
+            }
+        }
+        // A command line that was redrawn without its prompt ends there too.
+        let redrawn = drawn(&[
+            b"$ ",
+            b"ls",
+            b"\r\x1b[2Cshow version",
+            b" error=\x1b[3\nzan error here\r\n",
+        ]);
+        assert!(
+            redrawn.ends_with(&[b" error=\x1b[3\nz", next_line].concat()),
+            "{:?}",
+            String::from_utf8_lossy(&redrawn)
+        );
+        // A line end in the text in front of the control ends the command
+        // line first. A read with a cursor move is not cut at its lines, and
+        // is drawn as it was, whole.
+        let moved = b"ls\r\n\x1b[31mred error\x1b[0m\x1b[2C=\x1b[3\nzmore error\r\n";
+        assert_eq!(
+            String::from_utf8_lossy(&drawn(&[b"$ ", moved])),
+            String::from_utf8_lossy(&[b"$ ", moved.as_slice()].concat())
+        );
+        // In the payload of a string a line feed moves nothing: the command
+        // line goes on behind the string.
+        for string in [
+            b"\x1b]0;a\nb\x07".as_slice(),
+            b"\x1bPa\nb\x1b\\",
+            b"\x1b_a\nb\x1b\\",
+            b"\x1b^a\nb\x1b\\",
+            b"\x1bXa\nb\x1b\\",
+            b"\x1b\r]0;a\nb\x07",
+            b"\xc2\x9d0;a\nb\x07",
+            b"\xc2\x90a\nb\x1b\\",
+        ] {
+            let rest = [b"ls=", string, b"an error here\r\n"].concat();
+            assert_eq!(
+                String::from_utf8_lossy(&drawn(&[b"$ ", &rest])),
+                String::from_utf8_lossy(&[b"$ ", rest.as_slice()].concat())
+            );
+        }
+        // A line of output that holds such a control is no command line: it
+        // and the line after it are drawn as they were.
+        assert_eq!(
+            String::from_utf8_lossy(&drawn(&[
+                b"a->b error=\x1b[3\nzrouter# ",
+                b"show error\r\n"
+            ])),
+            "a->b \u{1b}[38;2;255;0;0merror\u{1b}[39m=\u{1b}[3\nzrouter# \
+             show \u{1b}[38;2;255;0;0merror\r\n\u{1b}[39m"
+        );
+    }
+
+    // Only a line feed ends the command line there. A CR alone inside a
+    // control goes back to the start of the same row, and a VT or an FF is no
+    // line end in the text either (some terminals draw them, as
+    // `control_runs_a_line_end` says): the command line goes on behind such
+    // a control as it did.
+    #[test]
+    fn a_cr_a_vt_or_an_ff_alone_inside_a_control_does_not_end_the_command_line() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        for control in [
+            b"\x1b[3\rz".as_slice(),
+            b"\x1b[3\x0bz",
+            b"\x1b[3\x0cz",
+            b"\x1b\r7",
+            b"\x1b\x0b7",
+            b"\x1b\x0c7",
+        ] {
+            let rest = [b"ls=", control, b"an error here\r\n"].concat();
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = stream.push(b"$ ");
+            output.extend(stream.push(&rest));
+            output.extend(stream.finish());
+            assert_eq!(
+                String::from_utf8_lossy(&output),
+                String::from_utf8_lossy(&[b"$ ", rest.as_slice()].concat()),
+                "{control:02x?}"
+            );
+        }
+    }
+
+    // A control with a line feed inside that is still open where the read
+    // ends is no end of the command line yet. It waits for its rest, and the
+    // end of input writes it as it writes every control left unfinished:
+    // without its ESC, and not at all when a string follows it.
+    #[test]
+    fn a_control_still_open_at_the_end_of_a_read_does_not_end_the_command_line() {
+        let highlighter = Highlighter::from_config(PrismConfig::default()).expect("no rules");
+        for (unfinished, at_the_end) in [
+            (b"\x1b[3\n".as_slice(), b"^[3\n".as_slice()),
+            (b"\x1b[3\n\x1b[", b"^[3\n^["),
+            (b"\x1b[3\n\x1b]0;t", b""),
+        ] {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            assert_eq!(stream.push(b"$ "), b"$ ");
+            assert_eq!(stream.push(&[b"ls=", unfinished].concat()), b"ls=");
+            assert_eq!(
+                String::from_utf8_lossy(&stream.finish()),
+                String::from_utf8_lossy(at_the_end),
+                "{unfinished:02x?}"
+            );
+        }
+    }
+
+    /// How often a line is read for a prompt, and how many tokens are walked
+    /// for the marks of a rewrite, while `input` goes through an interactive
+    /// stream in reads of 1024 bytes, as a terminal gives them.
+    fn line_reads_and_tokens_walked(input: &[u8]) -> (usize, usize) {
+        let highlighter = Highlighter::from_config(PrismConfig::default()).expect("no rules");
+        let mut stream = StreamingHighlighter::new_interactive(highlighter);
+        super::PROMPT_LINE_READS.with(|reads| reads.set(0));
+        super::REWRITE_WALK_TOKENS.with(|walked| walked.set(0));
+        for read in input.chunks(1024) {
+            stream.push(read);
+        }
+        stream.finish();
+        (
+            super::PROMPT_LINE_READS.with(std::cell::Cell::get),
+            super::REWRITE_WALK_TOKENS.with(std::cell::Cell::get),
+        )
+    }
+
+    // A program can write a control with a line feed in it after every byte.
+    // The line is not read again for a prompt at each of them: a read costs
+    // a few readings, eight at most here, whatever stands on the line and
+    // however many such controls it holds. Each input is a line and then
+    // 3000 times a text and the control; reading the line at every control
+    // is 3000 readings and more.
+    #[test]
+    fn a_line_is_not_read_for_a_prompt_again_at_every_control_that_runs_a_line_feed() {
+        for (line, text, control) in [
+            (b"#".repeat(400), b"".as_slice(), b"\x1b\n7".as_slice()),
+            (b"%".repeat(400), b"", b"\x1b\n7"),
+            (b"x".repeat(400), b"", b"\x1b\n7"),
+            (b"#".repeat(179), b"", b"\x1b\n7"),
+            (b"%".repeat(179), b"", b"\x1b\n7"),
+            (b"x".repeat(179), b" ", b"\x1b\n7"),
+            (Vec::new(), b"# ", b"\x1b(\nB"),
+            (Vec::new(), b"#", b"\x1b\n7"),
+            (Vec::new(), b" ", b"\x1b\n7"),
+            (Vec::new(), b"x", b"\x1b[3\nm"),
+        ] {
+            let input = [line.as_slice(), &[text, control].concat().repeat(3000)].concat();
+            let reads = input.len().div_ceil(1024);
+            let (line_reads, _) = line_reads_and_tokens_walked(&input);
+            assert!(
+                line_reads <= 12 * reads,
+                "{line_reads} readings of the line in {reads} reads of {} bytes of the line, \
+                 then {text:?} and {control:02x?} 3000 times",
+                line.len()
+            );
+        }
+    }
+
+    // A read can hold many command lines that each end in such a control: a
+    // prompt and the control, over and over. Each takes the marks of a
+    // rewrite with it, and the controls after the last one set those of the
+    // new line: that is one walk over the rest of the read, not one for each
+    // line. A line of this input is a text and a control, two tokens, and no
+    // token is walked more than twice.
+    #[test]
+    fn the_rest_of_a_read_is_not_walked_again_at_every_command_line_that_ends_in_a_control() {
+        for line in [
+            b"$ \x1b[\nm".as_slice(),
+            b"host# \x1b\n7",
+            b"a% \x1b\n7",
+            b"$ ls\x1b\n7",
+        ] {
+            let (_, walked) = line_reads_and_tokens_walked(&line.repeat(3000));
+            assert!(
+                walked <= 2 * 2 * 3000,
+                "{walked} tokens walked for 3000 times {line:02x?}"
+            );
+        }
+    }
+
+    // The marks of a rewrite after a read with more than one command line
+    // are those of the line that the read ends on: an edit of an earlier
+    // line went with that line, an edit after the last control stays.
+    #[test]
+    fn an_edit_marks_the_line_it_is_on_in_a_read_with_more_than_one_command_line() {
+        let highlighter = Highlighter::from_config(PrismConfig::default()).expect("no rules");
+        for (read, rewritten) in [
+            (b"$ \x1b\n7$ \x1b[D\x1b\n7$ \x1b\n7".as_slice(), false),
+            (b"$ \x1b\n7$ \x1b\n7\x1b[D$ \x1b\n7", false),
+            (b"$ \x1b\n7$ \x1b\n7$ \x1b\n7\x1b[D", true),
+        ] {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            stream.push(read);
+            assert_eq!(stream.line_rewritten_in_place, rewritten, "{read:02x?}");
+        }
+    }
+
+    // A prompt with nothing typed after it ends at such a control too, also
+    // when no read ended at the prompt: the prompt and the control come in
+    // one read, or more output waited when the prompt was read. The line
+    // after it is output and gets the colors of the rules.
+    #[test]
+    fn a_prompt_with_nothing_typed_ends_at_a_control_that_runs_a_line_feed() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let drawn = |reads: &[&[u8]], waiting: &[usize]| {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = Vec::new();
+            for (index, read) in reads.iter().enumerate() {
+                stream.set_output_waits(waiting.contains(&index));
+                output.extend(stream.push(read));
+            }
+            output.extend(stream.finish());
+            String::from_utf8_lossy(&output).into_owned()
+        };
+        let colored = "$ \u{1b}[3\nzan \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n";
+        assert_eq!(drawn(&[b"$ \x1b[3\nzan error here\r\n"], &[]), colored);
+        assert_eq!(drawn(&[b"$ \x1b[3\nz", b"an error here\r\n"], &[]), colored);
+        assert_eq!(
+            drawn(&[b"$ ", b"\x1b[3\nz", b"an error here\r\n"], &[0]),
+            colored,
+            "more output waited when the prompt was read"
+        );
+        assert_eq!(
+            drawn(&[b"host", b"> \x1b[3\nz", b"an error here\r\n"], &[]),
+            colored.replace("$ ", "host> "),
+            "the prompt came in two reads"
+        );
+        // The line is read for a prompt at the first such control after
+        // text on it: a control in front of the prompt, or one on a line of
+        // output before it in the same read, does not use that reading up.
+        let line_after = "an \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n";
+        for read in [
+            b"\x1b\n7$ \x1b[3\nz".as_slice(),
+            b"up\x1b\n7 to date\r\n$ \x1b[3\nz",
+        ] {
+            let drawn = drawn(&[read, b"an error here\r\n"], &[]);
+            assert!(drawn.ends_with(line_after), "{read:02x?}: {drawn:?}");
+        }
+    }
+
+    // The cut that reads a line as a prompt, or a prompt and a command, up
+    // to a control that runs a line feed says so to the line tracker, which
+    // does not read the line for a command itself: the prompt, the command
+    // and the control come in one read here, and the rest of the next line
+    // in another. Whatever else the cut hands over with the line, the line
+    // ends there: a control that is also a cursor move (`ESC [ 3 LF B`),
+    // with no text in front of it in that read, or a bracketed-paste-off
+    // between the command and the control.
+    #[test]
+    fn a_line_that_the_cut_read_as_a_command_line_ends_at_its_control() {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let drawn = |reads: &[&[u8]], waiting: &[usize]| {
+            let mut stream = StreamingHighlighter::new_interactive(highlighter.clone());
+            let mut output = Vec::new();
+            for (index, read) in reads.iter().enumerate() {
+                stream.set_output_waits(waiting.contains(&index));
+                output.extend(stream.push(read));
+            }
+            output.extend(stream.finish());
+            String::from_utf8_lossy(&output).into_owned()
+        };
+        let line_after = "an \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n";
+        assert_eq!(
+            drawn(&[b"$ ls\x1b[3\nzan err", b"or here\r\n"], &[]),
+            format!("$ ls\u{1b}[3\nz{line_after}")
+        );
+        // More output waited when the prompt was read, so no command is
+        // typed on it for the tracker; the cut of the next read reads it.
+        assert_eq!(
+            drawn(&[b"$ ", b"\x1b[3\nBan err", b"or here\r\n"], &[0]),
+            format!("$ \u{1b}[3\nB{line_after}")
+        );
+        assert_eq!(
+            drawn(&[b"$ ls\x1b[?2004l\x1b[3\nzan err", b"or here\r\n"], &[]),
+            format!("$ ls\u{1b}[?2004l\u{1b}[3\nz{line_after}")
+        );
+    }
+
+    /// What an interactive stream with one rule, `error` in red, writes for
+    /// `reads`. `waiting` lists the reads at which more output waited.
+    fn drawn_with_an_error_rule(reads: &[&[u8]], waiting: &[usize]) -> String {
+        let config = PrismConfig::from_chromaterm_yaml(
+            "rules:\n  - description: error\n    regex: error\n    color: f#ff0000\n",
+        )
+        .expect("config parses");
+        let highlighter = Highlighter::from_config(config).expect("rules compile");
+        let mut stream = StreamingHighlighter::new_interactive(highlighter);
+        let mut output = Vec::new();
+        for (index, read) in reads.iter().enumerate() {
+            stream.set_output_waits(waiting.contains(&index));
+            output.extend(stream.push(read));
+        }
+        output.extend(stream.finish());
+        String::from_utf8_lossy(&output).into_owned()
+    }
+
+    // The cut of a line that a command is typed on says the same to the
+    // tracker. A bracketed-paste-off ends the typing for the tracker, so
+    // with one in front of the control in the same part the tracker does
+    // not end the line there by itself: after a command typed letter by
+    // letter and after a prompt that was read alone, each with a control
+    // that is no SGR and with one that is. After the prompt read alone the
+    // SGR is a reset: one that sets something is taken out of the typed
+    // text there, and its line feed stays behind as text.
+    #[test]
+    fn a_typed_line_ends_at_its_control_after_a_bracketed_paste_off_in_the_same_part() {
+        let line_after = "an \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n";
+        for control in ["\u{1b}[3\nz", "\u{1b}[\n1m"] {
+            let part = format!("\u{1b}[?2004l{control}an err");
+            assert_eq!(
+                drawn_with_an_error_rule(
+                    &[b"$ ", b"l", b"s", part.as_bytes(), b"or here\r\n"],
+                    &[]
+                ),
+                format!("$ ls\u{1b}[?2004l{control}{line_after}"),
+                "typed letter by letter"
+            );
+        }
+        for control in ["\u{1b}[3\nz", "\u{1b}[\nm"] {
+            let part = format!("ls\u{1b}[?2004l{control}an err");
+            assert_eq!(
+                drawn_with_an_error_rule(&[b"$ ", part.as_bytes(), b"or here\r\n"], &[]),
+                format!("$ ls\u{1b}[?2004l{control}{line_after}"),
+                "the prompt was read alone"
+            );
+        }
+    }
+
+    // An SGR that holds a line feed is taken out of typed text, and its
+    // line feed stays behind as text and ends the line. Without the cut at
+    // a control that runs a line feed, what follows such a control in its
+    // read was typed text up to the first line end in the text, so a
+    // command line there ended at such an SGR. It still does: the tracker
+    // ends the line at an SGR that holds a line feed in that stretch, with
+    // no reading of the line. The SGR is a CSI of seven or of eight bits,
+    // and the line feed stands anywhere in it.
+    #[test]
+    fn an_sgr_that_holds_a_line_feed_ends_a_command_line_behind_a_line_that_ended_at_its_control() {
+        let line_after = "an \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n";
+        for sgr in ["\u{1b}[\n1m", "\u{9b}3\nm", "\u{1b}[1;\n3m"] {
+            let part = format!("\u{1b}\n7host> ={sgr}");
+            assert_eq!(
+                drawn_with_an_error_rule(&[b"$ ", part.as_bytes(), b"an err", b"or here\r\n"], &[]),
+                format!("$ {part}{line_after}"),
+                "the next line in reads of its own"
+            );
+        }
+        let two_lines = "ls\u{1b}[3\nzhost> ls\u{1b}[\n1m";
+        let part = format!("{two_lines}an err");
+        assert_eq!(
+            drawn_with_an_error_rule(&[b"$ ", part.as_bytes(), b"or here\r\n"], &[]),
+            format!("$ {two_lines}{line_after}"),
+            "the prompt was read alone"
+        );
+        let part = format!("$ {two_lines}an err");
+        assert_eq!(
+            drawn_with_an_error_rule(&[part.as_bytes(), b"or here\r\n"], &[]),
+            format!("$ {two_lines}{line_after}"),
+            "the prompt and both lines in one read"
+        );
+        // On a line of output such an SGR ends nothing, as before. Here the
+        // line holds `->` in front of what looks like a prompt and a
+        // command: read from the SGR on, it would be a command line, and
+        // the rest of the word would be typed text.
+        assert_eq!(
+            drawn_with_an_error_rule(&[b"a->b \x1b[\n1mok host> echo err", b"or here\r\n"], &[]),
+            "a->b \u{1b}[\n1mok host> echo \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n"
+        );
+        // Behind the first line end in the text, the read holds lines of
+        // output again: the line of the tracker goes on over such an SGR
+        // there. The cursor move keeps the last line of the read from being
+        // held back for the next read.
+        let highlighter = Highlighter::from_config(PrismConfig::default()).expect("no rules");
+        let mut stream = StreamingHighlighter::new_interactive(highlighter);
+        stream.push(b"$ ");
+        stream.push(b"ls\x1b[3\nzvalue\r\n\x1b[1Ga->b \x1b[\n1mok");
+        assert_eq!(stream.visible_line_tail, b"a->b ok");
+    }
+
+    // A control that runs a line feed can be a cursor move itself
+    // (`ESC [ 3 LF E`). The part that the cut hands over ends at it, so its
+    // cursor move redraws nothing of a line that goes on: the line has
+    // ended there, and the next one is not typed on. A CR alone starts the
+    // next line here, or nothing does, and a cursor move in front of the
+    // control on the command line changes nothing either.
+    #[test]
+    fn a_line_that_ends_at_a_cursor_move_with_a_line_feed_inside_is_not_typed_on_again() {
+        let line_after = "an \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n";
+        for control in ["\u{1b}[3\nE", "\u{1b}[3\nH", "\u{1b}[3\nG", "\u{1b}[3\nB"] {
+            let part = format!("ls{control}\ran err");
+            assert_eq!(
+                drawn_with_an_error_rule(&[b"$ ", part.as_bytes(), b"or here\r\n"], &[]),
+                format!("$ ls{control}\r{line_after}")
+            );
+        }
+        assert_eq!(
+            drawn_with_an_error_rule(&[b"$ ", b"ls\x1b[3\nE", b"an err", b"or here\r\n"], &[]),
+            format!("$ ls\u{1b}[3\nE{line_after}"),
+            "the next line in reads of its own"
+        );
+        assert_eq!(
+            drawn_with_an_error_rule(&[b"$ ", b"ls\x1b[2D\x1b[3\nzan err", b"or here\r\n"], &[]),
+            format!("$ ls\u{1b}[2D\u{1b}[3\nz{line_after}"),
+            "a cursor move in front of the control"
+        );
+    }
+
+    // With a cursor move between the control and a line end in the text of
+    // the same read, the cut is at that line end, where it was without the
+    // cut at the control: the rest of the read behind the control holds the
+    // cursor move, and is written without rule colors as a whole, the
+    // lines of output behind the line end too. With no line end in the text
+    // behind the cursor move, the cut stays at the control.
+    #[test]
+    fn a_cursor_move_between_the_control_and_a_line_end_leaves_the_cut_at_the_line_end() {
+        let line_after = "an \u{1b}[38;2;255;0;0merror \u{1b}[39mhere\r\n";
+        assert_eq!(
+            drawn_with_an_error_rule(&[b"$ ", b"\x1b(\n7\x1b[1Gx\r\nan error here\r\n"], &[]),
+            format!("$ \u{1b}(\n7\u{1b}[1Gx\r\n{line_after}"),
+            "the prompt was read alone"
+        );
+        assert_eq!(
+            drawn_with_an_error_rule(
+                &[b"$ ", b"l", b"s", b"\x1b[3\nz\x1b[1Gx\r\nan error here\r\n"],
+                &[]
+            ),
+            format!("$ ls\u{1b}[3\nz\u{1b}[1Gx\r\n{line_after}"),
+            "typed letter by letter"
+        );
+        assert_eq!(
+            drawn_with_an_error_rule(
+                &[b"$ ", b"ls\x1b(\nB\x1b[1G", b"an err", b"or here\r\n"],
+                &[]
+            ),
+            format!("$ ls\u{1b}(\nB\u{1b}[1G{line_after}"),
+            "no line end in the text behind the cursor move"
         );
     }
 
