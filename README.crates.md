@@ -162,12 +162,14 @@ or host name too. The profile found is the one the session keeps and returns
 to. To start in a profile whatever the output says, name it with `-p NAME`.
 What the terminal answers a program, such as a cursor position or a color, and
 its focus changes are not keys. A local shell whose own prompt looks like a
-device prompt (`sh-3.2# ` is taken for Cisco) starts in that vendor's colors
+device prompt (`myhost# ` is taken for Cisco) starts in that vendor's colors
 where the prompt stands alone on its line, as bash writes it; `-p generic` or
-`--no-auto-detect` avoids that. zsh writes a mark before its prompt on the same
-line: such a prompt of zsh, and any prompt that comes after the first key, as
-after a password or after typing ahead, falls under the rules for a running
-session, which for most vendors want a login banner or the prompt twice.
+`--no-auto-detect` avoids that. The default prompt of a root bash, the shell's
+name and version as in `sh-3.2# ` or `bash-5.2# `, is the local shell's and
+selects no vendor. zsh writes a mark before its prompt on the same line: such a
+prompt of zsh, and any prompt that comes after the first key, as after a
+password or after typing ahead, falls under the rules for a running session,
+which for most vendors want a login banner or the prompt twice.
 
 From inside that shell, run normal `ssh`, `telnet`, or console-wrapper commands.
 PrismTTY dynamically switches profiles from observed login banners and prompts,

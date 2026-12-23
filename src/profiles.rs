@@ -1371,10 +1371,26 @@ fn looks_like_cisco_prompt_line(line: &str) -> bool {
     let body = &prompt[..marker];
     !body.contains('@')
         && !body.contains(':')
+        && !is_default_bash_prompt_body(body)
         && body.bytes().all(is_cisco_prompt_byte)
         && prompt[marker + 1..]
             .bytes()
             .all(|byte| byte.is_ascii_alphabetic() || matches!(byte, b' ' | b'\t'))
+}
+
+/// The default prompt of bash is the shell's name and version (`\s-\v\$ `):
+/// `sh-3.2# ` or `bash-5.2# ` for root. That is the local shell, not a device.
+fn is_default_bash_prompt_body(body: &str) -> bool {
+    let Some(version) = body
+        .strip_prefix("bash-")
+        .or_else(|| body.strip_prefix("sh-"))
+    else {
+        return false;
+    };
+    let is_number = |part: &str| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit());
+    version
+        .split_once('.')
+        .is_some_and(|(major, minor)| is_number(major) && is_number(minor))
 }
 
 fn looks_like_arista_prompt(sample: &str) -> bool {
@@ -2025,6 +2041,49 @@ mod tests {
             assert!(
                 store.detect_profiles(sample).contains(&cisco),
                 "{sample:?} is a Cisco prompt"
+            );
+        }
+    }
+
+    // The default prompt of bash is the shell's name and version
+    // (`\s-\v\$ `), with `#` for root: `sh-3.2# ` or `bash-5.2# `. That is
+    // the local shell, not a device. The shapes next to it stay a device's.
+    #[test]
+    fn the_default_prompt_of_a_root_bash_is_not_a_device_prompt() {
+        let store = ProfileStore::builtin();
+        let cisco = "cisco".to_string();
+
+        for sample in [
+            "sh-3.2# \n",
+            "bash-5.2# \n",
+            "bash-5.2#\n",
+            "sh-5.3# ls -l\n",
+            "\x1b[?1034hbash-4.4# \n",
+        ] {
+            assert!(
+                !store.detect_profiles(sample).contains(&cisco),
+                "{sample:?} is the local shell"
+            );
+            assert!(
+                !store.matches_device_prompt(sample),
+                "{sample:?} is no device prompt"
+            );
+        }
+        for sample in [
+            "sh-3.2(config)#\n",
+            "bash-5#\n",
+            "bash-5.2.21#\n",
+            "sh-3.x#\n",
+            "nash-3.2#\n",
+            "sh-core-3#\n",
+        ] {
+            assert!(
+                store.detect_profiles(sample).contains(&cisco),
+                "{sample:?} is a Cisco prompt"
+            );
+            assert!(
+                store.matches_device_prompt(sample),
+                "{sample:?} is a device prompt"
             );
         }
     }
