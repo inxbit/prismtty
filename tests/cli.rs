@@ -4560,6 +4560,20 @@ fn traced_run_under_file_size_limit(
     args: &[&str],
     stdin: Stdio,
 ) -> std::process::Output {
+    traced_command_under_file_size_limit(dir, limit, trace, args, stdin)
+        .output()
+        .expect("ptty runs")
+}
+
+/// The command that [`traced_run_under_file_size_limit`] runs.
+#[cfg(unix)]
+fn traced_command_under_file_size_limit(
+    dir: &std::path::Path,
+    limit: u64,
+    trace: &std::path::Path,
+    args: &[&str],
+    stdin: Stdio,
+) -> StdCommand {
     use std::os::unix::process::CommandExt;
 
     let config = dir.join("empty.yml");
@@ -4597,7 +4611,7 @@ fn traced_run_under_file_size_limit(
             Ok(())
         });
     }
-    ptty.output().expect("ptty runs")
+    ptty
 }
 
 // A write past the caller's file size limit (`ulimit -f`) fails and raises
@@ -4682,6 +4696,97 @@ fn stdin_mode_trace_stops_at_the_callers_file_size_limit() {
         fs::read_to_string(&trace).expect("trace reads"),
         format!("{}\n{marker}", "-".repeat(4096 - marker.len() - 1))
     );
+}
+
+// A trace write that fails, as on a full disk, is reported once on standard
+// error, and the session goes on. The failed write is staged without a full
+// disk: on macOS the trace path `/dev/fd/N` opens the caller's descriptor
+// again, at its position. Here that is a file opened without append and
+// placed below or at the caller's file size limit, in a caller that ignores
+// SIGXFSZ. The trace counts the length of the file, which is 0, and the
+// system counts the position.
+//
+// Ten bytes below the limit, with output that makes one trace line longer
+// than the limit: the line that ends the trace is cut at the limit and the
+// rest is refused with "File too large". The file is then as long as the
+// limit, and that length alone keeps every later line out.
+//
+// At the limit, with output that makes three short trace lines: the first
+// line is refused whole and the file stays empty, so its length would let
+// the two later lines try again, each with a warning of its own. That there
+// is one warning is the end of the trace that PrismTTY sets after a failed
+// write. The unit test
+// `a_failed_trace_write_gives_one_warning_and_ends_the_trace` of
+// src/cli/trace.rs holds the same on Linux as well.
+#[test]
+#[cfg(target_os = "macos")]
+fn a_failed_trace_write_is_reported_once_and_the_session_goes_on() {
+    use std::io::{Seek, SeekFrom};
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+
+    const LIMIT: u64 = 4096;
+    // Where the descriptor is placed, the lines of output, and the length of
+    // the trace file afterwards.
+    for (place, count, left) in [(LIMIT - 10, 400, LIMIT), (LIMIT, 5, 0)] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let input = temp.path().join("input.txt");
+        let lines: String = (0..count)
+            .map(|n| format!("line {n} of output\n"))
+            .collect();
+        fs::write(&input, &lines).expect("input writes");
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(temp.path().join("trace.log"))
+            .expect("trace file opens");
+        file.seek(SeekFrom::Start(place)).expect("seek");
+        let fd = file.as_raw_fd();
+        let trace = format!("/dev/fd/{fd}");
+
+        let mut ptty = traced_command_under_file_size_limit(
+            temp.path(),
+            LIMIT,
+            std::path::Path::new(&trace),
+            &[],
+            Stdio::from(fs::File::open(&input).expect("input opens")),
+        );
+        // SAFETY: fcntl and signal are system calls on values prepared before
+        // the fork; they run in the forked child before exec and allocate
+        // nothing. The descriptor is closed on exec unless the flag is
+        // cleared, and an ignored signal stays ignored over exec.
+        unsafe {
+            ptty.pre_exec(move || {
+                if libc::fcntl(fd, libc::F_SETFD, 0) != 0
+                    || libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let output = ptty.output().expect("ptty runs");
+
+        assert_eq!(output.status.code(), Some(0), "at {place}: {output:?}");
+        assert!(
+            output.stdout == lines.as_bytes(),
+            "at {place}: the output was cut"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&output.stderr),
+            format!(
+                "prismtty: tracing stopped; cannot write to trace file {trace}: File too large (os error 27)\n"
+            ),
+            "at {place}"
+        );
+        assert_eq!(
+            file.metadata().expect("trace file stats").len(),
+            left,
+            "at {place}"
+        );
+    }
 }
 
 #[test]
@@ -6379,6 +6484,9 @@ fn stdin_mode_names_a_rule_the_unfinished_last_line_switches_off() {
 // The run is a child with a time limit, because a search that never ends
 // cannot be stopped inside this process, and its files are no pipes: a pipe
 // made here could be inherited by a child of another test and never end.
+// The limit is 20 s: on a loaded machine a run with nothing wrong has taken
+// more than 5 s, and a search that never ends grows by about 250 MiB a
+// second, so the limit is not higher.
 #[test]
 fn a_rule_whose_match_starts_in_front_of_its_search_is_switched_off_and_named() {
     use std::time::Instant;
@@ -6423,7 +6531,7 @@ fn a_rule_whose_match_starts_in_front_of_its_search_is_switched_off_and_named() 
             .stderr(fs::File::create(&stderr_path).expect("stderr file"))
             .spawn()
             .expect("prismtty starts");
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(20);
         let status = loop {
             if let Some(status) = child.try_wait().expect("child state") {
                 break status;
@@ -6432,7 +6540,7 @@ fn a_rule_whose_match_starts_in_front_of_its_search_is_switched_off_and_named() 
                 child.kill().expect("stop prismtty");
                 child.wait().expect("reap prismtty");
                 panic!(
-                    "{regex:?} on {input:?}: prismtty did not end within 5 s and was stopped; \
+                    "{regex:?} on {input:?}: prismtty did not end within 20 s and was stopped; \
                      it had written {:?}",
                     String::from_utf8_lossy(&fs::read(&stdout_path).expect("read stdout"))
                 );

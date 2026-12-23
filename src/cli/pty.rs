@@ -3429,9 +3429,10 @@ fn give_end_of_input_if_missing(master: RawFd, slave: RawFd) {
     if attrs.c_lflag & libc::ICANON == 0 || eof[0] == libc::_POSIX_VDISABLE {
         return;
     }
-    // The write must not block. No test holds this guard: nothing else
-    // writes to the master of a session with no terminal on stdin, so a test
-    // has no way to make it unwritable.
+    // The write must not block. Nothing else writes to the master of a
+    // session with no terminal on stdin, so there the master takes the byte.
+    // A test holds this guard on macOS with the master of a second PTY whose
+    // input queue is full.
     let mut writable = libc::pollfd {
         fd: master,
         events: libc::POLLOUT,
@@ -5603,7 +5604,9 @@ fn in_the_background_of_its_terminal() -> bool {
 
 /// Whether this process group is the foreground job of the terminal on `fd`,
 /// or `None` when that cannot be told: `fd` is not this process's controlling
-/// terminal, or the terminal has no foreground job.
+/// terminal, or the terminal has no foreground job. macOS goes on naming a
+/// foreground job whose processes have all ended: that is `Some(false)`
+/// here, not `None`.
 fn owns_terminal(fd: RawFd) -> Option<bool> {
     // SAFETY: tcgetpgrp and getpgrp have no memory-safety preconditions.
     let (foreground, own) = unsafe { (libc::tcgetpgrp(fd), libc::getpgrp()) };
@@ -8694,6 +8697,35 @@ mod tests {
             (b"a\xc2\x9b1\x85b", b"a\x85b"),
         ] {
             assert_eq!(utf8_local_echo().push(typed), echoed, "{typed:02x?}");
+        }
+
+        // Every byte behind `ESC [ 1`, in both locales: the skip goes on
+        // with a byte from 20 to 3F, so the `m` after it ends the CSI and
+        // nothing is echoed. A byte from 40 to 7E ends the CSI as its final
+        // byte: it is not echoed and the `m` after it is. Any other byte
+        // ends the skip in front of itself: what is echoed is what that byte
+        // and the `m` give when they are typed alone.
+        for byte in 0..=u8::MAX {
+            let typed = [0x1b, b'[', b'1', byte, b'm'];
+            let alone = [byte, b'm'];
+            for (echoed, echoed_alone) in [
+                (
+                    super::local_echo_bytes(&typed),
+                    super::local_echo_bytes(&alone),
+                ),
+                (
+                    utf8_local_echo().push(&typed),
+                    utf8_local_echo().push(&alone),
+                ),
+            ] {
+                if (0x20..=0x3f).contains(&byte) {
+                    assert!(echoed.is_empty(), "{typed:02x?} {echoed:02x?}");
+                } else if (0x40..=0x7e).contains(&byte) {
+                    assert_eq!(echoed, b"m", "{typed:02x?} {echoed:02x?}");
+                } else {
+                    assert_eq!(echoed, echoed_alone, "{typed:02x?} {echoed:02x?}");
+                }
+            }
         }
     }
 
@@ -13740,6 +13772,68 @@ mod tests {
             (read, packet[0] & libc::TIOCPKT_IOCTL as u8),
             (1, libc::TIOCPKT_IOCTL as u8),
             "the packet does not report a change of the mode"
+        );
+    }
+
+    // The end of input is written only to a master that takes a byte at
+    // once: a write that waited would hold the reader of the session's
+    // output. A master in line mode takes no byte while lines fill its input
+    // queue. One PTY shows those lines as input that waits, which ends the
+    // test for a missing end of input earlier, so the state is staged with
+    // two: the master whose queue is full, and the slave of another PTY,
+    // which is quiet. Nothing is done to that master: no byte is written and
+    // EXTPROC is not switched, which a master in packet mode would report.
+    // Once its queue is empty the same call gives the end of input. The test
+    // holds that the guard is there and refuses a master with no room; it
+    // does not hold that the guard never waits.
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn end_of_input_is_not_written_to_a_master_that_takes_no_byte() {
+        use std::os::fd::AsRawFd;
+
+        use nix::sys::termios::{SetArg, tcgetattr, tcsetattr};
+
+        let (master, full_slave) = end_of_input_pty();
+        let (_quiet_master, quiet_slave) = end_of_input_pty();
+        let (master_fd, quiet_fd) = (master.as_raw_fd(), quiet_slave.as_raw_fd());
+        // No echo: what the master reports below is then a packet.
+        let mut mode = tcgetattr(&full_slave).expect("mode");
+        mode.local_flags.remove(LocalFlags::ECHO);
+        tcsetattr(&full_slave, SetArg::TCSANOW, &mode).expect("no echo");
+        super::set_fd_nonblocking(master_fd).expect("nonblocking master");
+        let line = [&[b'x'; 99][..], b"\n"].concat();
+        let refused = (0..64).find_map(|_| nix::unistd::write(&master, &line).err());
+        assert_eq!(
+            refused,
+            Some(nix::errno::Errno::EAGAIN),
+            "the master still takes bytes after 64 lines"
+        );
+        let packets: libc::c_int = 1;
+        // SAFETY: TIOCPKT reads one c_int through the pointer, which is valid
+        // for the call.
+        let packet_mode = unsafe { libc::ioctl(master_fd, libc::TIOCPKT, &packets) };
+        assert_eq!(packet_mode, 0, "packet mode on the master");
+
+        super::give_end_of_input_if_missing(master_fd, quiet_fd);
+        assert_eq!(
+            super::poll_input([master_fd], 200).expect("poll the master"),
+            [0],
+            "EXTPROC was switched on a master that takes no byte"
+        );
+
+        // Empty the queue: the lines, then what the last write left of one.
+        let mut lines = 0;
+        while let Some(read) = slave_read(&full_slave) {
+            lines += read.iter().filter(|byte| **byte == b'\n').count();
+        }
+        assert!(lines > 0, "no line filled the queue");
+        nix::unistd::write(&master, b"\n").expect("end the line that was cut");
+        while slave_read(&full_slave).is_some() {}
+        super::give_end_of_input_if_missing(master_fd, quiet_fd);
+        assert_eq!(
+            slave_read(&full_slave),
+            Some(Vec::new()),
+            "no end of input once the master takes a byte"
         );
     }
 

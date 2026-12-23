@@ -602,6 +602,8 @@ std::thread_local! {
     static REMOVAL_MONITOR_FAILURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     static DIRECTORY_IDENTITY_UNREADABLE: std::cell::Cell<bool> =
         const { std::cell::Cell::new(false) };
+    static RUNTIME_DIR_MISSING_HOOK: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+        std::cell::RefCell::new(None);
 }
 
 #[cfg(test)]
@@ -614,6 +616,21 @@ fn set_pid_dir_ready_hook_for_test(hook: impl FnOnce() + 'static) {
 #[cfg(test)]
 fn pid_dir_ready_for_test() {
     let hook = PID_DIR_READY_HOOK.with(|slot| slot.borrow_mut().take());
+    if let Some(hook) = hook {
+        hook();
+    }
+}
+
+#[cfg(test)]
+fn set_runtime_dir_missing_hook_for_test(hook: impl FnOnce() + 'static) {
+    RUNTIME_DIR_MISSING_HOOK.with(|slot| {
+        assert!(slot.borrow_mut().replace(Box::new(hook)).is_none());
+    });
+}
+
+#[cfg(test)]
+fn runtime_dir_missing_for_test() {
+    let hook = RUNTIME_DIR_MISSING_HOOK.with(|slot| slot.borrow_mut().take());
     if let Some(hook) = hook {
         hook();
     }
@@ -783,6 +800,8 @@ fn open_runtime_dir(dir: &Path, origin: DirOrigin) -> io::Result<Directory> {
                 // there after the look above or because that look failed on
                 // a missing name in front of a `..`, is an existing
                 // directory: it keeps its mode and is checked as one.
+                #[cfg(test)]
+                runtime_dir_missing_for_test();
                 let created = match fs::DirBuilder::new().mode(0o700).create(dir) {
                     Ok(()) => true,
                     Err(error) if error.kind() == io::ErrorKind::AlreadyExists => false,
@@ -1490,13 +1509,18 @@ mod tests {
         path: &std::path::Path,
         baseline: Option<super::ReloadBaseline>,
     ) -> super::ReloadWatcher {
-        let candidate = super::monitored_registration_candidate(
-            path,
-            super::DirOrigin::Default,
-            std::process::id(),
-            None,
-        )
-        .expect("pid file registers with a removal monitor");
+        watcher_with_origin(path, super::DirOrigin::Default, baseline)
+    }
+
+    #[cfg(unix)]
+    fn watcher_with_origin(
+        path: &std::path::Path,
+        origin: super::DirOrigin,
+        baseline: Option<super::ReloadBaseline>,
+    ) -> super::ReloadWatcher {
+        let candidate =
+            super::monitored_registration_candidate(path, origin, std::process::id(), None)
+                .expect("pid file registers with a removal monitor");
         let super::RegistrationCandidate {
             runtime_dir,
             pid_file,
@@ -1508,7 +1532,7 @@ mod tests {
         super::ReloadWatcher::new(
             super::RuntimeRegistration {
                 dir: path.to_path_buf(),
-                origin: super::DirOrigin::Default,
+                origin,
                 runtime_dir,
                 pid_file,
                 registered_at,
@@ -2238,6 +2262,108 @@ mod tests {
         assert_eq!(mode(&runtime), 0o755);
     }
 
+    // Another program can make the name between the look that finds nothing
+    // and the mkdir. Such a directory was not made here: it keeps its mode
+    // and is checked like one that was there from the start. A file or a
+    // link put there is refused.
+    #[cfg(unix)]
+    #[test]
+    fn user_supplied_runtime_dir_made_between_the_look_and_the_mkdir_keeps_its_mode() {
+        use std::path::Path;
+
+        // What puts something at the name of the directory.
+        type Make = Box<dyn FnOnce(&Path)>;
+
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let full_mode = |path: &Path| {
+            let metadata = std::fs::metadata(path).expect("metadata reads");
+            format!("{:o}", metadata.permissions().mode() & 0o7777)
+        };
+        // Registers a session in a directory that is missing at the look;
+        // `make` puts something at its name before the mkdir.
+        let register = |runtime: &Path, make: Make| {
+            let made = std::rc::Rc::new(std::cell::Cell::new(false));
+            super::set_runtime_dir_missing_hook_for_test({
+                let (runtime, made) = (runtime.to_path_buf(), made.clone());
+                move || {
+                    make(&runtime);
+                    made.set(true);
+                }
+            });
+            let result = super::register_pid_file(runtime, super::DirOrigin::Override, 123)
+                .map(|_| ())
+                .map_err(|error| error.to_string());
+            assert!(
+                made.get(),
+                "nothing was made between the look and the mkdir"
+            );
+            result
+        };
+
+        for (name, mode, accepted) in [
+            ("private", 0o700, true),
+            ("readable", 0o755, true),
+            ("shared", 0o777, false),
+            ("sticky", 0o1777, false),
+        ] {
+            let runtime = temp.path().join(name);
+            let result = register(
+                &runtime,
+                Box::new(move |path| {
+                    std::fs::create_dir(path).expect("directory creates");
+                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+                        .expect("mode set");
+                }),
+            );
+            let refused = format!(
+                "runtime directory is writable by other users: {} (set PRISMTTY_RUNTIME_DIR to a private directory)",
+                runtime.display()
+            );
+            assert_eq!(
+                result,
+                if accepted { Ok(()) } else { Err(refused) },
+                "{name}"
+            );
+            assert_eq!(full_mode(&runtime), format!("{mode:o}"), "{name}");
+            assert_eq!(
+                runtime.join(super::PID_DIR_NAME).exists(),
+                accepted,
+                "{name}"
+            );
+        }
+
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).expect("target directory creates");
+        let link_target = target.clone();
+        let makers: [(&str, Make); 2] = [
+            (
+                "file",
+                Box::new(|path| std::fs::write(path, "").expect("file writes")),
+            ),
+            (
+                "link",
+                Box::new(move |path| symlink(&link_target, path).expect("link creates")),
+            ),
+        ];
+        for (name, make) in makers {
+            let runtime = temp.path().join(name);
+            assert_eq!(
+                register(&runtime, make),
+                Err(format!(
+                    "runtime path is not a directory: {}",
+                    runtime.display()
+                )),
+                "{name}"
+            );
+        }
+        assert!(
+            std::fs::read_dir(&target)
+                .expect("target directory reads")
+                .next()
+                .is_none()
+        );
+    }
+
     // An empty override is no directory at all. Both the session and the
     // reload request say so instead of passing on the error of a path lookup
     // that has no path to name.
@@ -2792,6 +2918,41 @@ mod tests {
         watcher.next_removed_check = std::time::Instant::now();
         watcher.next_reopen_attempt = std::time::Instant::now();
         assert!(watcher.reload_requested());
+    }
+
+    // A session started with a directory named with a final slash; the
+    // directory is deleted and a link to another directory is put at its
+    // name. Through 1.7.4 the session registered again behind the link,
+    // because the name it kept still ended in the slash. The name is kept
+    // without it, so this later look sees the link as well and refuses it.
+    #[cfg(unix)]
+    #[test]
+    fn reload_watcher_does_not_reopen_a_user_supplied_runtime_dir_through_a_link() {
+        let temp = tempfile::tempdir().expect("tempdir creates");
+        let target = temp.path().join("target");
+        std::fs::create_dir(&target).expect("target directory creates");
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o700))
+            .expect("mode set");
+        let place = temp.path().join("runtime");
+        let mut value = place.clone().into_os_string();
+        value.push("/");
+        let runtime = super::runtime_dir_override(&value);
+        let mut watcher = watcher_with_origin(&runtime, super::DirOrigin::Override, None);
+        assert!(place.join(super::PID_DIR_NAME).is_dir());
+
+        std::fs::remove_dir_all(&place).expect("runtime directory removes");
+        symlink(&target, &place).expect("link creates");
+        watcher.next_removed_check = std::time::Instant::now();
+
+        assert!(!watcher.reload_requested());
+        assert!(
+            std::fs::read_dir(&target)
+                .expect("target directory reads")
+                .next()
+                .is_none(),
+            "the session registered behind the link"
+        );
+        assert!(watcher.runtime_removed, "the removal was not seen");
     }
 
     #[cfg(unix)]

@@ -514,6 +514,18 @@ test('a package list that fails to download fails the update', () => {
 // `timeout --kill-after=30 600` allows.
 // `starts` holds the second, counted from the script's start, at which each
 // try began, and `elapsed` the time on the clock when the script ended.
+//
+// Two things end a script that would not end by itself, and each fails the
+// test with its own message. A script that goes on trying past the end of its
+// window, as one that reads the real clock would, is ended by the stand-in
+// timeout: after `mostTries` tries it reports success without running the
+// command, so the script's loop ends. That is counted in tries, not in
+// seconds, so the load on the machine does not move it. A script that waits
+// for something, or goes round without a try, is stopped after
+// `realTimeLimitSeconds` of real time. A run that takes 1.6 s was stopped at
+// 20 s on a machine with a load average of 76 to 102, so that limit is wide.
+const mostTries = 100;
+const realTimeLimitSeconds = 300;
 function installPackages({
   updateFailures = 0,
   installFailures = 0,
@@ -543,6 +555,10 @@ function installPackages({
       date: '[[ "$*" == +%s ]]\ncat clock',
       timeout: `while [[ "$1" == -* ]]; do shift; done
 echo "timeout $1" >> calls.log
+if (( $(grep -c '^timeout ' calls.log) > ${mostTries} )); then
+  echo "too many tries" >> calls.log
+  exit 0
+fi
 echo $(( $(cat clock) - FAKE_START )) >> starts.log
 shift
 status=0
@@ -604,13 +620,20 @@ fi`,
         FAKE_CARGO_SECONDS: cargoSeconds.join(' '),
       },
       encoding: 'utf8',
-      // A script that never reaches the end of its window, as one that reads
-      // the real clock would, is stopped here instead of hanging the suite.
-      timeout: 20000,
+      timeout: realTimeLimitSeconds * 1000,
       killSignal: 'SIGKILL',
     });
     const lines = (name) =>
       existsSync(`${directory}/${name}`) ? read(`${directory}/${name}`).split('\n').filter(Boolean) : [];
+    assert.equal(
+      result.error,
+      undefined,
+      `the script did not run to its end: ${result.error?.code} (ETIMEDOUT: it was stopped after ${realTimeLimitSeconds} s of real time)`,
+    );
+    assert.ok(
+      !lines('calls.log').includes('too many tries'),
+      `the script made more than ${mostTries} tries: it does not end with its window`,
+    );
     return {
       status: result.status,
       stdout: result.stdout,

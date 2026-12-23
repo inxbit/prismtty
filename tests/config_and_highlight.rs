@@ -1352,6 +1352,8 @@ fn builtin_rules_color_the_same_spans_as_1_7_4() {
                 ("Gi1/2/3/4/5", "Gi1/2/3/4/5"),
                 ("Gi1/2x", "Gi1/2x"),
                 ("Gi/1", "Gi/1"),
+                ("Gi", "Gi"),
+                ("Gi1.x", "Gi1.x"),
             ],
         ),
         (
@@ -1365,6 +1367,8 @@ fn builtin_rules_color_the_same_spans_as_1_7_4() {
                 ("lo0.0 irb.100 reth1.5", "[lo0.0] [irb.100] [reth1.5]"),
                 ("ge-1//1", "ge-1//1"),
                 ("irb.x", "irb.x"),
+                ("ae", "ae"),
+                ("ae1.x", "ae1.x"),
             ],
         ),
         (
@@ -1395,6 +1399,7 @@ fn builtin_rules_color_the_same_spans_as_1_7_4() {
                 ("Et1/2/3/4", "[Et1/2/3]/4"),
                 ("Et1.2.3", "[Et1.2].3"),
                 ("Et1/x", "[Et1]/x"),
+                ("Et", "Et"),
             ],
         ),
         (

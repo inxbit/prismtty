@@ -48,8 +48,8 @@ examples that preserve only the token shape needed to reproduce the issue.
   typed passwords, until the file reaches 64 MiB, or the caller's file size
   limit (`ulimit -f`) when that is smaller. The trace ends there and the
   session goes on: a write past the caller's limit would raise SIGXFSZ and
-  end the session, so PrismTTY does not ask for one. One case remains: the
-  file grows between PrismTTY's count and its write, because a second
+  end the session, so PrismTTY does not ask for one. One known case remains:
+  the file grows between PrismTTY's count and its write, because a second
   session that traces to the same file could not lock it (for example
   because the other was stopped while it held the lock) or because another
   program appends to the file. The write then reaches past the limit. macOS

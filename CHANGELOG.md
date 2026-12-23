@@ -48,6 +48,51 @@ All notable changes to PrismTTY are documented here.
   typing ahead): that prompt is still judged by the rule for a running session.
   Both READMEs describe the start of a wrapped session.
 
+### Documentation
+
+- The README now names two limits. When stdin is not a terminal, a prompt
+  that takes no notice of the end of input and reads on, such as the
+  password prompt of `zip -e` or `unzip`, waits until the session is ended.
+  And a file size limit of the caller (`ulimit -f`) that the output itself
+  reaches, as in `ptty cmd > file`, ends the session, with or without
+  `--trace-io`; until now only the 1.7.5 changelog said so. SECURITY.md now
+  says of the trace file limit that one known case remains, not that one
+  case remains.
+
+### Release and QA
+
+- Three tests of the Linux release script failed on a Mac under heavy load:
+  each gave its shell script 20 seconds of real time for a run that takes
+  about 2. A script that does not end is now found in two ways. One that
+  goes on trying past the end of its window fails the test after 100 tries,
+  which are counted and not timed. One that waits fails it after 300
+  seconds. The test of a rule whose match starts in front of its search
+  failed under such load as well: it gave PrismTTY 5 seconds for a run that
+  takes less than one, and now gives it 20. New tests hold what the
+  reviews of 1.7.5 left without one. On macOS, the end of input is not
+  written to a session whose terminal takes no byte, and a failed write to
+  the trace file prints its one warning while the session goes on. A `%TAG`
+  at the start of a continued line of a value counts toward the limit of 64
+  such lines, and a file over that limit is refused at a reload like any
+  other bad file. A runtime directory that another program makes between
+  PrismTTY's look and its own mkdir keeps its mode, and a session whose
+  runtime directory was deleted and replaced by a link does not register
+  behind the link. The local echo ends the skip of a CSI sequence at every
+  byte that is not part of one. Five more lines hold that the Cisco, Juniper
+  and Arista interface rules color a name only with the numbers that 1.7.4
+  required. The comments of the Cisco, Juniper, PAN-OS and Versa rules now
+  give the digit count of each case they name, with and without PCRE2's JIT
+  compiler, and three comments in the code are corrected. No product
+  behavior changed.
+- CI now runs the test of a rule whose match starts in front of its search a
+  second time on Linux, with the PCRE2 that the build carries (10.46).
+  Without its fix that test fails only with a PCRE2 that reports such a
+  match, and which one the system library of a runner is depends on its
+  image. The step of the CI and release workflows that runs the node tests
+  now ends after 20 minutes: the release script tests give each of their 16
+  runs up to 300 seconds, so a script that hangs held that step for up to 80
+  minutes.
+
 ## 1.7.5 - 2026-12-22
 
 ### Security

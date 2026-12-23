@@ -355,7 +355,9 @@ reads and also after it flushed the terminal's input. A prompt that accepts an
 empty answer goes on with it: a default is taken, and a new passphrase or
 password is set empty. A prompt that asks again on an empty answer gets an
 empty answer each time: one that never gives up asks without end and fills the
-output, until the session is ended. A program that reads single keys in raw
+output, until the session is ended. A prompt that takes no notice of the end
+of input and reads on, such as the password prompt of `zip -e` or `unzip`,
+waits until the session is ended. A program that reads single keys in raw
 mode cannot be given the end of input. One that stays in raw mode, such as a
 pager, waits until the session is ended. One that switches to raw mode for
 each key, such as `read -n 1` in bash, can read a stray control character
@@ -599,9 +601,10 @@ Important options:
   rendered-output diagnostics. Trace files include all keystrokes and output
   until the file reaches 64 MiB, including passwords typed during the session.
   Under a smaller file size limit of the caller (`ulimit -f`) the trace ends
-  at that limit instead, and the session goes on. If a write to the trace
-  file fails, for example on a full disk, PrismTTY prints one warning and
-  stops tracing.
+  at that limit instead, and the session goes on. A limit that the output
+  itself reaches, as in `ptty cmd > file`, ends the session, with or without
+  a trace. If a write to the trace file fails, for example on a full disk,
+  PrismTTY prints one warning and stops tracing.
 - `-R, --rgb` forces RGB color output.
 - `--pcre` is accepted for ChromaTerm compatibility; PCRE2 is always used.
 - `-b, --benchmark` prints per-rule timing and match-count data.
