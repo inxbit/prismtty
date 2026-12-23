@@ -2058,7 +2058,8 @@ mod tests {
             "bash-5.2# \n",
             "bash-5.2#\n",
             "sh-5.3# ls -l\n",
-            "\x1b[?1034hbash-4.4# \n",
+            "bash-4.4# \n",
+            "sh-3.2> \n",
         ] {
             assert!(
                 !store.detect_profiles(sample).contains(&cisco),
