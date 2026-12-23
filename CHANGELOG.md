@@ -2,7 +2,7 @@
 
 All notable changes to PrismTTY are documented here.
 
-## Unreleased
+## 1.7.7 - 2026-12-23
 
 ### Fixed
 
@@ -18,11 +18,12 @@ All notable changes to PrismTTY are documented here.
   with the `bash-5.2$ ` of a user who is not root. A device reached from such a
   shell is found as from any other shell, and the shell's own lines are plain
   again when the connection closes; on 1.7.6 that whole session was in Cisco's
-  colors. The Aruba CX profile uses the same prompt rule and changes with it.
-  Still taken for a device, as before: every other prompt of a name and `#` or
-  `>`, such as `myhost# `, and a name of another form, such as `bash-5#`,
-  `bash-5.2.21#` or `sh-3.2(config)#`. `-p generic` or `--no-auto-detect`
-  avoids that.
+  colors. Piped input with no profile named changes the same way: a line such
+  as `sh-3.2# show version` at its start no longer selects Cisco. The Aruba CX
+  profile uses the same prompt rule and changes with it. Still taken for a
+  device, as before: every other prompt of a name and `#` or `>`, such as
+  `myhost# `, and a name of another form, such as `bash-5#`, `bash-5.2.21#` or
+  `sh-3.2(config)#`. `-p generic` or `--no-auto-detect` avoids that.
 
 ## 1.7.6 - 2026-12-23
 
