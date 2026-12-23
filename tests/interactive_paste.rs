@@ -1514,6 +1514,72 @@ fn program_output_draws_a_word_while_an_unfinished_string_after_it_goes_on() {
     );
 }
 
+/// The prompt of a wrapped session is read on its own, and the command line
+/// after it ends in an unfinished CSI in front of its line feed: `ESC [ 3`,
+/// the line feed, and the `z` of the next line, which ends the control. The
+/// terminal runs that line feed, so the line after it is output and gets the
+/// color of the rule. The command cannot write its command line before the
+/// test has read the prompt back, and prismtty writes a prompt only once it
+/// has read it, so the prompt is a read of its own without a wait; in how
+/// many reads the rest comes changes nothing.
+#[test]
+fn the_line_after_a_command_line_that_ends_in_an_unfinished_csi_is_colored_on_a_terminal() {
+    let home = tempfile::tempdir().expect("scratch home");
+    let runtime = home.path().join("runtime");
+    std::fs::create_dir(&runtime).expect("runtime dir");
+    std::fs::set_permissions(
+        &runtime,
+        std::os::unix::fs::PermissionsExt::from_mode(0o700),
+    )
+    .expect("runtime dir mode");
+    let config = home.path().join("rules.yml");
+    std::fs::write(&config, rules_painting("error")).expect("config");
+    let gate = home.path().join("continue");
+    make_fifo_gate(&gate);
+    let pair = native_pty_system()
+        .openpty(PtySize {
+            rows: 24,
+            cols: 80,
+            pixel_width: 0,
+            pixel_height: 0,
+        })
+        .expect("openpty");
+    let mut builder = CommandBuilder::new(env!("CARGO_BIN_EXE_ptty"));
+    builder.env("LC_ALL", "en_US.UTF-8");
+    builder.env("HOME", home.path());
+    builder.env("XDG_CONFIG_HOME", home.path());
+    builder.env("PRISMTTY_RUNTIME_DIR", &runtime);
+    builder.env("PRISMTTY_TEST_CONTINUE", &gate);
+    builder.arg("-c");
+    builder.arg(&config);
+    builder.args(["--rgb", "--no-auto-detect", "--no-dynamic-profile"]);
+    builder.args(["sh", "-c"]);
+    builder.arg(
+        "stty raw -echo 2>/dev/null; printf '$ '; read -r _ < \"$PRISMTTY_TEST_CONTINUE\"; \
+         printf 'ls=\\033[3\\nzan error here\\r\\n'",
+    );
+    let child = pair.slave.spawn_command(builder).expect("spawn ptty");
+    drop(pair.slave);
+
+    let mut session = PtySession::new(child, &*pair.master);
+    let prompt = session
+        .capture()
+        .wait_until(Duration::from_secs(5), |out| out.ends_with(b"$ "));
+    assert!(
+        prompt.ends_with(b"$ "),
+        "the prompt was not written on its own; saw: {:?}",
+        String::from_utf8_lossy(&prompt)
+    );
+    release_fifo_gate(&gate);
+
+    let out = session.output_at_exit("ptty around a command line that ends in an unfinished CSI");
+    assert!(
+        contains_bytes(&out, b"$ ls=\x1b[3\nzan \x1b[38;2;255;0;0merror"),
+        "the line after the command line lost the color of the rule; saw: {:?}",
+        String::from_utf8_lossy(&out)
+    );
+}
+
 /// Whether the terminal reads UTF-8 decides what a raw `9B` is: in a UTF-8
 /// locale an isolated invalid byte in ordinary text, in an 8-bit one a CSI.
 /// In UTF-8 the bytes after it are text like any other, so the highlight

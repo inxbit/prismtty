@@ -3604,6 +3604,144 @@ mod tests {
         crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
     }
 
+    // A command line of a wrapped session that ends in an unfinished CSI in
+    // front of its line feed: `ESC [ 3`, the line feed, and the `z` of the
+    // next line, which ends the control. The stream carries the control to
+    // the read that completes it, with the line feed inside. The terminal
+    // runs that line feed, so the line after it is output: it has the colors
+    // of one read wherever the reads fall and however long the time between
+    // them. The reads are those of a session that drew that line without
+    // colors: under `--sanitize` the lone `C2` in front is dropped, so the
+    // line starts with `$ `, which is a prompt when no output waits after it.
+    #[test]
+    fn the_line_after_a_command_line_that_ends_in_an_unfinished_csi_is_colored_as_in_one_read() {
+        use std::time::Duration;
+
+        let lines = b"$ [2001:db8::2]:443t> interface\xc3denied\x82198.51.100.20/24/=\x1b[3\n\
+            zzfinal peer 192.0.2.1 is down, 2001:db8::1 error\n";
+        let sizes = [
+            2, 2, 1, 4, 4, 1, 1, 3, 4, 1, 2, 2, 3, 3, 4, 2, 1, 2, 2, 4, 4, 3, 1, 1, 2, 1, 1, 50,
+        ];
+        let next_line = |output: &[u8]| {
+            let start = output
+                .windows(5)
+                .position(|window| window == b"final")
+                .expect("the next line is written");
+            String::from_utf8_lossy(&output[start..]).into_owned()
+        };
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(Some(true)));
+        for (lone_c2, mode) in [
+            (true, (false, true)),
+            (false, (false, true)),
+            (false, (false, false)),
+        ] {
+            let content = [&b"\xc2"[..usize::from(lone_c2)], lines].concat();
+            let mut reads = Vec::new();
+            let mut at = 0;
+            for size in [1].iter().take(usize::from(lone_c2)).chain(&sizes) {
+                reads.push(&content[at..at + size]);
+                at += size;
+            }
+            assert_eq!(at, content.len());
+            let prompt_end = content.len() - lines.len() + 2;
+            let one_read = next_line(
+                &stream_writes_with_reads_apart(&[&content], true, None, mode, Duration::ZERO)
+                    .concat(),
+            );
+            assert!(one_read.contains("\u{1b}[38;2;0;255;255m192.0.2.1"));
+            for apart in [0, 100, 300] {
+                let apart = Duration::from_millis(apart);
+                for reads in [
+                    &reads[..],
+                    &[&content[..prompt_end], &content[prompt_end..]],
+                ] {
+                    assert_eq!(
+                        next_line(
+                            &stream_writes_with_reads_apart(reads, true, None, mode, apart)
+                                .concat()
+                        ),
+                        one_read,
+                        "lone C2 {lone_c2}, {mode:?}, {} reads {apart:?} apart",
+                        reads.len()
+                    );
+                }
+            }
+        }
+        crate::highlight::TERMINAL_READS_UTF8_IN_THIS_THREAD.with(|switch| switch.set(None));
+    }
+
+    // The same for a command that was edited while it was typed. The mark of
+    // a line rewritten in place goes with the command line: a word of the
+    // next line that a read cuts waits for its rest, as on every line of
+    // output, and is not written at once as the redraw of an edit.
+    #[test]
+    fn an_edit_of_the_command_line_leaves_no_mark_on_the_line_after_its_unfinished_csi() {
+        use std::os::fd::AsRawFd;
+        use std::time::Duration;
+
+        let pty = nix::pty::openpty(None, None).expect("openpty");
+        let next_line = |reads: &[&[u8]]| {
+            let output = stream_writes_with_reads_apart(
+                reads,
+                true,
+                Some(pty.master.as_raw_fd()),
+                (false, false),
+                Duration::ZERO,
+            )
+            .concat();
+            let start = output
+                .windows(4)
+                .position(|window| window == b"peer")
+                .expect("the next line is written");
+            String::from_utf8_lossy(&output[start..]).into_owned()
+        };
+        let one_read = next_line(&[b"$ ls=\x1b[3\nzpeer 192.0.2.1 is down\n"]);
+        assert!(one_read.contains("\u{1b}[38;2;0;255;255m192.0.2.1"));
+        for command in [b"ls".as_slice(), b"lx\x08 \x08s"] {
+            assert_eq!(
+                next_line(&[
+                    b"$ ",
+                    command,
+                    b"=\x1b[3\nzpeer 192.0",
+                    b".2.1 is do",
+                    b"wn\n"
+                ]),
+                one_read,
+                "{command:02x?}"
+            );
+        }
+    }
+
+    // When the input ends before anything ends that control, the stream
+    // writes it as it writes every unfinished control, without its ESC, with
+    // and without `--sanitize`.
+    #[test]
+    fn an_unfinished_csi_in_front_of_a_line_feed_at_the_end_of_input_is_written_without_its_esc() {
+        for mode in [(false, false), (false, true)] {
+            for reads in [
+                [b"$ ".as_slice(), b"ls=\x1b[3\n"].as_slice(),
+                &[b"$ ", b"ls", b"=\x1b[3", b"\n"],
+                &[b"$ ls=\x1b[3\n"],
+            ] {
+                assert_eq!(
+                    String::from_utf8_lossy(
+                        &stream_writes_with_reads_apart(
+                            reads,
+                            true,
+                            None,
+                            mode,
+                            std::time::Duration::ZERO
+                        )
+                        .concat()
+                    ),
+                    "$ ls=^[3\n",
+                    "{mode:?}, {} reads",
+                    reads.len()
+                );
+            }
+        }
+    }
+
     /// What the stream writes for `content` read from a file, 8192 bytes a
     /// read, with the generic profile and the flags of `mode` (strip,
     /// sanitize), when `apart` passes on the clock that a hold is measured
