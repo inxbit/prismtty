@@ -33,8 +33,11 @@ rules:
   # one at a time, a last number of 25,000 digits or more with PCRE2
   # without JIT (33,400 with JIT), or a unit of 50,000 or more with either,
   # used up the match limit when the rule got the whole line at once. A
-  # number before `/` did not: PCRE2 takes it whole by itself. Its `++` is
-  # there so that the rule does not depend on that.
+  # number that the rule wants a `/` behind (the first two of `ge-0/0/0`)
+  # was not given back: PCRE2 takes it whole by itself. Its `++` is there
+  # so that the rule does not depend on that. A last number or a unit with
+  # a `/` behind it in the text (`ae1/`, `ge-0/0/1/`, `ae1.1/`) is not such
+  # a number: the rule refuses it, and it was given back like any other.
   - description: Juniper interface
     regex: '(?i)\b(((fe|ge|xe|et|gr|ip|lt|lsq|mt|sp|vcp)-\d++/\d++/\d++)|(((b)?me|em|fab|fxp|fti|lo|pp(d|e)?|st|swfab)[0-2])|((dsc|gre|ipip|irb|jsrv|lsi|mtun|pimd|pime|tap|vlan|vme|vtep)\.\d++)|((ae|reth)\d++))(\.\d++)?(?![.\d/])\b'
     color: f#0099ff

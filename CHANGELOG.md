@@ -2,6 +2,17 @@
 
 All notable changes to PrismTTY are documented here.
 
+## Unreleased
+
+### Release and QA
+
+- A comment in the Juniper profile said that a number before `/` never used
+  up the match limit of the interface rule as it was before 1.7.5. That holds
+  for the first two numbers of `ge-0/0/0`. A last number or a unit with a `/`
+  behind it (`ae1/`, `ge-0/0/1/`, `ae1.1/`) is refused by the rule, and it
+  was given back one digit at a time like any other. The comment now says
+  so. No product behavior changed.
+
 ## 1.7.7 - 2026-12-23
 
 ### Fixed
